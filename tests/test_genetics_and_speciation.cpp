@@ -9,30 +9,14 @@
 namespace {
 
 cc::Genome make_archetype_genome(int idx) {
-    cc::Genome g{};
     switch (idx) {
         case 0:
-            g.blueprint = cc::make_autotroph_blueprint();
-            g.program = cc::make_autotroph_program();
-            g.traits.diet = 0.0f;
-            g.traits.base_r = 0.2f; g.traits.base_g = 0.85f; g.traits.base_b = 0.3f;
-            break;
+            return cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::KelpAutotroph));
         case 1:
-            g.blueprint = cc::make_grazer_blueprint();
-            g.program = cc::make_grazer_program();
-            g.traits.diet = 0.1f;
-            g.traits.base_r = 0.35f; g.traits.base_g = 0.8f; g.traits.base_b = 0.65f;
-            break;
+            return cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::AquaticGrazer));
         default:
-            g.blueprint = cc::make_predator_blueprint();
-            g.program = cc::make_predator_program();
-            g.traits.diet = 0.95f;
-            g.traits.toxin_resistance = 0.45f;
-            g.traits.base_r = 0.9f; g.traits.base_g = 0.2f; g.traits.base_b = 0.2f;
-            break;
+            return cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::AquaticHunter));
     }
-    cc::sanitize_genome(g);
-    return g;
 }
 
 cc::WorldConfig make_calm_world() {
@@ -57,20 +41,29 @@ cc::WorldConfig make_calm_world() {
 
 void test_genetic_distance_properties() {
     const cc::Genome aut = make_archetype_genome(0);
-    const cc::Genome grz = make_archetype_genome(1);
     const cc::Genome prd = make_archetype_genome(2);
 
-    // Exact identity = 0
-    CC_CHECK_NEAR(cc::compute_genome_distance(aut, aut), 0.0f, 1e-6f);
-    CC_CHECK_NEAR(cc::compute_genome_distance(prd, prd), 0.0f, 1e-6f);
-
-    // Exact symmetry
-    CC_CHECK_NEAR(cc::compute_genome_distance(aut, prd), cc::compute_genome_distance(prd, aut), 1e-6f);
-    CC_CHECK_NEAR(cc::compute_genome_distance(grz, prd), cc::compute_genome_distance(prd, grz), 1e-6f);
+    // Exact identity = 0 and exact symmetry across ALL 8 multi-habitat archetypes!
+    for (uint32_t a = 0; a < cc::kArchetypeCount; ++a) {
+        const cc::Genome ga = cc::make_archetype_genome(a);
+        CC_CHECK_NEAR(cc::compute_genome_distance(ga, ga), 0.0f, 1e-6f);
+        for (uint32_t b = a + 1U; b < cc::kArchetypeCount; ++b) {
+            const cc::Genome gb = cc::make_archetype_genome(b);
+            const float dab = cc::compute_genome_distance(ga, gb);
+            const float dba = cc::compute_genome_distance(gb, ga);
+            CC_CHECK_NEAR(dab, dba, 1e-6f);
+            CC_CHECK(dab > 0.15f);
+        }
+    }
 
     // Distinct archetypes have substantial genetic distance (> default speciation threshold 0.28)
     const float d_aut_prd = cc::compute_genome_distance(aut, prd);
-    CC_CHECK(d_aut_prd > 0.45f);
+    CC_CHECK(d_aut_prd > 0.35f);
+
+    // Aquatic vs terrestrial trait divergence produces positive traits distance.
+    cc::Genome hab_shift = aut;
+    hab_shift.traits.aquatic_terrestrial = 0.95f;
+    CC_CHECK(cc::compute_traits_distance(aut.traits, hab_shift.traits) > 0.10f);
 
     // Small single-trait tweak produces tiny distance
     cc::Genome aut_near = aut;
@@ -82,8 +75,8 @@ void test_genetic_distance_properties() {
     cc::GpProgram pa{}, pb{};
     pa.length = 1;
     pb.length = 1;
-    pa.code[0] = cc::gp_inst_ternary(cc::GpOpcode::Select, cc::O_THRUST, cc::M0, cc::M1, cc::M2);
-    pb.code[0] = cc::gp_inst_ternary(cc::GpOpcode::Select, cc::O_THRUST, cc::M0, cc::M1, cc::M3);
+    pa.code[0] = cc::gp_inst_ternary(cc::GpOpcode::Select, cc::O_GAIT_DRIVE, cc::M0, cc::M1, cc::M2);
+    pb.code[0] = cc::gp_inst_ternary(cc::GpOpcode::Select, cc::O_GAIT_DRIVE, cc::M0, cc::M1, cc::M3);
     CC_CHECK(cc::compute_program_distance(pa, pb) > 0.01f);
     CC_CHECK_NEAR(cc::compute_program_distance(pa, pb), cc::compute_program_distance(pb, pa), 1e-6f);
 }
@@ -98,46 +91,82 @@ void test_mutation_and_crossover_invariants() {
     CC_CHECK_EQ(m0, 0U);
     CC_CHECK_NEAR(cc::compute_genome_distance(g, copy), 0.0f, 1e-6f);
 
-    // Stress-test 300 sequential mutations with high rate: invariants ALWAYS hold!
+    // Stress-test 300 sequential mutations with high rate: tree & bilateral invariants ALWAYS hold!
     uint32_t total_muts = 0;
+    bool saw_hab_change = false;
+    bool saw_size_change = false;
+    const float orig_hab = g.traits.aquatic_terrestrial;
+    const uint8_t orig_cnt = g.blueprint.count;
     for (int step = 0; step < 300; ++step) {
         total_muts += cc::mutate_genome(g, rng, 2.5f);
-        CC_CHECK(g.blueprint.count >= 1U && g.blueprint.count <= cc::kMaxBodyCells);
-        CC_CHECK_EQ(g.blueprint.cells[0].q, 0);
-        CC_CHECK_EQ(g.blueprint.cells[0].r, 0);
-        CC_CHECK(g.blueprint.cells[0].type == cc::CellType::Core);
+        CC_CHECK(g.blueprint.count >= 1U && g.blueprint.count <= cc::kMaxBodySegments);
+        CC_CHECK_EQ(g.blueprint.segments[0].parent_idx, -1);
+        CC_CHECK(g.blueprint.segments[0].type == cc::OrganType::Core);
+        for (uint32_t k = 1; k < g.blueprint.count; ++k) {
+            const auto& seg = g.blueprint.segments[k];
+            CC_CHECK(seg.parent_idx >= 0 && static_cast<uint32_t>(seg.parent_idx) < k);
+            CC_CHECK(seg.type != cc::OrganType::Core);
+            CC_CHECK(std::isfinite(seg.length) && seg.length >= cc::kSegLengthMin && seg.length <= cc::kSegLengthMax);
+            CC_CHECK(std::isfinite(seg.radius_x) && seg.radius_x >= cc::kSegRadiusMin && seg.radius_x <= cc::kSegRadiusMax);
+            CC_CHECK(std::isfinite(seg.radius_y) && seg.radius_y >= cc::kSegRadiusMin && seg.radius_y <= cc::kSegRadiusMax);
+        }
+        if (g.blueprint.bilateral_symmetry) {
+            const auto sides = cc::compute_segment_sides(g.blueprint);
+            for (uint32_t k = 1; k < g.blueprint.count; ++k) {
+                if (sides[k] != 0) {
+                    const int8_t mk = cc::find_mirror_segment(g.blueprint, k);
+                    CC_CHECK(mk >= 1 && static_cast<uint32_t>(mk) < g.blueprint.count);
+                }
+            }
+        }
         CC_CHECK(g.program.length <= cc::kMaxGpInstructions);
         CC_CHECK(std::isfinite(g.traits.diet) && g.traits.diet >= 0.0f && g.traits.diet <= 1.0f);
+        CC_CHECK(std::isfinite(g.traits.aquatic_terrestrial) &&
+                 g.traits.aquatic_terrestrial >= 0.0f && g.traits.aquatic_terrestrial <= 1.0f);
+        CC_CHECK(std::isfinite(g.traits.buoyancy_bias) &&
+                 g.traits.buoyancy_bias >= -1.0f && g.traits.buoyancy_bias <= 1.0f);
         CC_CHECK(g.traits.mutation_rate >= 0.005f && g.traits.mutation_rate <= 0.45f);
         CC_CHECK(g.traits.offspring_energy_share >= 0.20f && g.traits.offspring_energy_share <= 0.65f);
+        if (std::abs(g.traits.aquatic_terrestrial - orig_hab) > 0.02f) saw_hab_change = true;
+        if (g.blueprint.count != orig_cnt) saw_size_change = true;
     }
     CC_CHECK(total_muts > 100U);
+    CC_CHECK(saw_hab_change);
+    CC_CHECK(saw_size_change);
 
-    // Stress-test 150 crossovers between distinct archetypes.
-    const cc::Genome a = make_archetype_genome(0);
-    const cc::Genome b = make_archetype_genome(2);
+    // Stress-test 150 bilateral-preserving subtree crossovers between Quadruped Grazer and Aquatic Hunter.
+    const cc::Genome a = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+    const cc::Genome b = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::AquaticHunter));
     bool saw_mixed_traits = false;
+    bool saw_mixed_habitat = false;
     for (int i = 0; i < 150; ++i) {
         const cc::Genome child = cc::crossover_genomes_raw(a, b, rng);
-        CC_CHECK(child.blueprint.count >= 1U && child.blueprint.count <= cc::kMaxBodyCells);
-        CC_CHECK(child.blueprint.cells[0].type == cc::CellType::Core);
+        CC_CHECK(child.blueprint.count >= 1U && child.blueprint.count <= cc::kMaxBodySegments);
+        CC_CHECK(child.blueprint.segments[0].type == cc::OrganType::Core);
+        CC_CHECK(child.blueprint.bilateral_symmetry);
+        const auto sides = cc::compute_segment_sides(child.blueprint);
+        for (uint32_t k = 1; k < child.blueprint.count; ++k) {
+            CC_CHECK(child.blueprint.segments[k].parent_idx >= 0 &&
+                     static_cast<uint32_t>(child.blueprint.segments[k].parent_idx) < k);
+            if (sides[k] != 0) {
+                CC_CHECK(cc::find_mirror_segment(child.blueprint, k) >= 1);
+            }
+        }
         CC_CHECK(child.program.length >= 1U && child.program.length <= cc::kMaxGpInstructions);
-        if (child.traits.diet > 0.05f && child.traits.diet < 0.90f) {
+        if (child.traits.diet > 0.08f && child.traits.diet < 0.90f) {
             saw_mixed_traits = true;
+        }
+        if (child.traits.aquatic_terrestrial > 0.15f && child.traits.aquatic_terrestrial < 0.85f) {
+            saw_mixed_habitat = true;
         }
     }
     CC_CHECK(saw_mixed_traits);
+    CC_CHECK(saw_mixed_habitat);
 
-    // Bilaterally symmetric organisms MUST be able to lose paired lateral organs via removal mutations!
+    // Bilaterally symmetric organisms MUST be able to lose paired distal segments via pruning mutations!
     {
-        cc::BodyBlueprint sym_bp{};
-        sym_bp.bilateral_symmetry = true;
-        sym_bp.cells[0] = {0, 0, cc::CellType::Core, 0, 0};
-        sym_bp.cells[1] = {0, 1, cc::CellType::Photosynthesizer, 1, 0}; // mirrors to (1, -1)
-        sym_bp.cells[2] = {-1, 1, cc::CellType::Fat, 2, 0};             // mirrors to (0, -1)
-        sym_bp.count = 3;
-        sym_bp = cc::sanitize_blueprint(sym_bp);
-        CC_CHECK_EQ(sym_bp.count, 5U);
+        cc::BodyBlueprint sym_bp = cc::make_quadruped_grazer_blueprint();
+        CC_CHECK(sym_bp.bilateral_symmetry && sym_bp.count >= 8U);
 
         bool shrank_while_symmetric = false;
         cc::Rng sym_rng(919191ULL);
@@ -225,7 +254,6 @@ void test_asexual_reproduction_guards_and_matter_conservation() {
     d.traits.mutation_rate = 0.20f;
     d.use_traits_color = true;
     d.initial_energy_ratio = 0.90f;
-    d.cell_radius = cfg.hex_cell_radius;
     d.drag_scale = cfg.linear_drag;
 
     const auto hp = sim.spawn_entity(d);
@@ -291,7 +319,6 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.traits.repro_energy_ratio = 0.80f; // asexual threshold = 0.80, sexual = 0.80 * 0.60 = 0.48
             d.use_traits_color = true;
             d.initial_energy_ratio = 0.58f;      // ABOVE sexual threshold, BELOW asexual threshold!
-            d.cell_radius = cfg.hex_cell_radius;
             d.drag_scale = cfg.linear_drag;
             return d;
         };
@@ -340,7 +367,6 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.traits = g.traits;
             d.use_traits_color = true;
             d.initial_energy_ratio = 0.90f;
-            d.cell_radius = cfg.hex_cell_radius;
             d.drag_scale = cfg.linear_drag;
             return d;
         };
@@ -375,7 +401,6 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.traits.repro_energy_ratio = 0.80f;
             d.traits.mating_preference = mating_pref;
             d.initial_energy_ratio = 0.76f; // Between 0.80*0.875 (0.70) and 0.80*1.125 (0.90)
-            d.cell_radius = cfg.hex_cell_radius;
             d.drag_scale = cfg.linear_drag;
 
             const auto h = sim.spawn_entity(d);
@@ -398,31 +423,36 @@ void test_sexual_reproduction_and_reproductive_isolation() {
         // Entity 0 (predator with Spike, m=0) kills Entity 2 (Core, j=2) before pair (1, 2) mates!
         cc::BodyBlueprint spike_bp{};
         spike_bp.count = 2;
-        spike_bp.cells[0] = {0, 0, cc::CellType::Core, 0, 0};
-        spike_bp.cells[1] = {1, 0, cc::CellType::Spike, 0, 0};
+        spike_bp.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+        cc::SegmentGene spk{};
+        spk.parent_idx = 0; spk.type = cc::OrganType::Spike; spk.attach_u = 1.0f;
+        spk.length = 4.5f; spk.radius_x = 2.5f; spk.radius_y = 2.5f;
+        spike_bp.segments[1] = spk;
         spike_bp = cc::sanitize_blueprint(spike_bp);
 
         cc::BodyBlueprint core_bp{};
         core_bp.count = 1;
-        core_bp.cells[0] = {0, 0, cc::CellType::Core, 0, 0};
+        core_bp.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+        core_bp.segments[0].radius_x = 3.0f;
+        core_bp.segments[0].radius_y = 3.0f;
         core_bp = cc::sanitize_blueprint(core_bp);
 
         cc::EntitySpawnDesc pred{};
-        pred.x = 243.0f; pred.y = 256.0f; pred.angle = 0.0f; pred.vx = 25.0f;
+        pred.x = 247.0f; pred.y = 256.0f; pred.yaw = 0.0f; pred.vx = 25.0f;
         pred.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
         pred.species_id = 1U;
         pred.use_blueprint = true; pred.blueprint = spike_bp;
-        pred.cell_radius = 4.0f; pred.initial_energy_ratio = 0.8f;
+        pred.initial_energy_ratio = 0.8f;
 
         cc::EntitySpawnDesc mate1{};
         mate1.x = 256.0f; mate1.y = 256.0f;
         mate1.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
         mate1.species_id = 2U;
         mate1.use_blueprint = true; mate1.blueprint = core_bp;
-        mate1.cell_radius = 4.0f; mate1.initial_energy_ratio = 0.9f;
+        mate1.initial_energy_ratio = 0.9f;
 
         cc::EntitySpawnDesc mate2 = mate1;
-        mate2.x = 251.0f; // Touches BOTH predator's spike (at ~251) AND mate1 (at 256)!
+        mate2.x = 252.0f; // Touches BOTH predator's spike AND mate1!
 
         (void)sim.spawn_entity(pred);
         const auto hm1 = sim.spawn_entity(mate1);
@@ -456,7 +486,6 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.traits = g.traits;
             d.traits.repro_energy_ratio = 0.50f;
             d.initial_energy_ratio = 0.95f;
-            d.cell_radius = cfg.hex_cell_radius;
             d.drag_scale = cfg.linear_drag;
             return d;
         };
@@ -502,7 +531,6 @@ void test_speciation_branching_and_abiogenesis_floor() {
             d.traits.mutation_rate = 0.30f;
             d.use_traits_color = true;
             d.initial_energy_ratio = 0.95f;
-            d.cell_radius = cfg.hex_cell_radius;
             d.drag_scale = cfg.linear_drag;
             (void)sim.spawn_entity(d);
         }
@@ -593,11 +621,209 @@ void test_evolutionary_multithread_determinism() {
     }
 }
 
+void test_blueprint_mutation_and_crossover_edge_cases() {
+    cc::Rng rng(0xED6ECA5EULL);
+
+    // 1. 1-segment Core-only blueprint (both symmetric and asymmetric) must bud cleanly.
+    for (bool sym : {true, false}) {
+        cc::BodyBlueprint single{};
+        single.bilateral_symmetry = sym;
+        single.count = 1;
+        single.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+
+        bool ever_grew = false;
+        cc::BodyBlueprint cur = single;
+        for (int i = 0; i < 40; ++i) {
+            (void)cc::mutate_blueprint(cur, rng, 0.9f);
+            CC_CHECK(cur.count >= 1U && cur.count <= cc::kMaxBodySegments);
+            CC_CHECK(cur.segments[0].type == cc::OrganType::Core);
+            CC_CHECK_EQ(cur.segments[0].parent_idx, -1);
+            if (cur.count > 1U) {
+                ever_grew = true;
+            }
+            if (cur.bilateral_symmetry) {
+                const auto sides = cc::compute_segment_sides(cur);
+                for (uint32_t k = 1; k < cur.count; ++k) {
+                    if (sides[k] != 0) {
+                        const int8_t mk = cc::find_mirror_segment(cur, k);
+                        CC_CHECK(mk >= 1 && static_cast<uint32_t>(mk) < cur.count);
+                    }
+                }
+            }
+        }
+        CC_CHECK(ever_grew);
+    }
+
+    // 2. Maxed-out 24-segment blueprint must never overflow and must prune/mutate safely.
+    cc::BodyBlueprint maxed{};
+    maxed.bilateral_symmetry = false;
+    maxed.count = cc::kMaxBodySegments;
+    maxed.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+    for (uint32_t k = 1; k < cc::kMaxBodySegments; ++k) {
+        maxed.segments[k].parent_idx = static_cast<int8_t>(k % 3U == 0U ? 0U : (k - 1U));
+        maxed.segments[k].type = cc::OrganType::Muscle;
+        maxed.segments[k].attach_u = 0.8f;
+        maxed.segments[k].attach_yaw = 0.2f * static_cast<float>(k);
+    }
+    maxed = cc::sanitize_blueprint(maxed);
+    CC_CHECK_EQ(maxed.count, cc::kMaxBodySegments);
+
+    bool ever_pruned = false;
+    for (int i = 0; i < 40; ++i) {
+        cc::BodyBlueprint copy = maxed;
+        (void)cc::mutate_blueprint(copy, rng, 0.95f);
+        CC_CHECK(copy.count >= 1U && copy.count <= cc::kMaxBodySegments);
+        if (copy.count < cc::kMaxBodySegments) {
+            ever_pruned = true;
+        }
+    }
+    CC_CHECK(ever_pruned);
+
+    // 3. Crossover between 1-segment parents & between symmetric/asymmetric parents stays valid.
+    cc::BodyBlueprint core_only{};
+    core_only.count = 1;
+    core_only.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+    const cc::BodyBlueprint child_single = cc::crossover_blueprints(core_only, core_only, rng);
+    CC_CHECK_EQ(child_single.count, 1U);
+    CC_CHECK(child_single.segments[0].type == cc::OrganType::Core);
+
+    cc::BodyBlueprint sym_parent = cc::make_quadruped_grazer_blueprint();
+    cc::BodyBlueprint asym_parent = cc::make_raptorial_predator_blueprint();
+    asym_parent.bilateral_symmetry = false;
+    asym_parent = cc::sanitize_blueprint(asym_parent);
+
+    for (int i = 0; i < 30; ++i) {
+        const cc::BodyBlueprint ch = cc::crossover_blueprints(sym_parent, asym_parent, rng);
+        CC_CHECK(ch.count >= 1U && ch.count <= cc::kMaxBodySegments);
+        const cc::BodyBlueprint ch_re = cc::sanitize_blueprint(ch);
+        CC_CHECK_EQ(ch.count, ch_re.count);
+        if (ch.bilateral_symmetry) {
+            const auto sides = cc::compute_segment_sides(ch);
+            for (uint32_t k = 1; k < ch.count; ++k) {
+                if (sides[k] != 0) {
+                    const int8_t mk = cc::find_mirror_segment(ch, k);
+                    CC_CHECK(mk >= 1 && static_cast<uint32_t>(mk) < ch.count);
+                }
+            }
+        }
+    }
+
+    // 4. Distance sensitivity to cpg_mirror_phase (0 vs pi), rest posture, and parent-child topology swap.
+    {
+        cc::BodyBlueprint gait_a = cc::make_quadruped_grazer_blueprint();
+        cc::BodyBlueprint gait_b = gait_a;
+        for (uint32_t k = 1; k < gait_b.count; ++k) {
+            gait_b.segments[k].cpg_mirror_phase = 0.0f;
+        }
+        gait_b = cc::sanitize_blueprint(gait_b);
+        const float d_gait_ab = cc::compute_blueprint_distance(gait_a, gait_b);
+        const float d_gait_ba = cc::compute_blueprint_distance(gait_b, gait_a);
+        CC_CHECK(d_gait_ab > 0.005f);
+        CC_CHECK_NEAR(d_gait_ab, d_gait_ba, 1e-6f);
+
+        cc::BodyBlueprint posture_b = gait_a;
+        for (uint32_t k = 1; k < posture_b.count; ++k) {
+            posture_b.segments[k].rest_pitch = 0.8f;
+        }
+        posture_b = cc::sanitize_blueprint(posture_b);
+        CC_CHECK(cc::compute_blueprint_distance(gait_a, posture_b) > 0.005f);
+
+        // Same organ counts/depths/shapes, different parent organ type (Spike on Mouth vs Spike on Muscle).
+        cc::BodyBlueprint topo_a{};
+        topo_a.count = 4;
+        topo_a.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+        topo_a.segments[1].parent_idx = 0; topo_a.segments[1].type = cc::OrganType::Mouth;  topo_a.segments[1].attach_u = 1.0f;
+        topo_a.segments[2].parent_idx = 0; topo_a.segments[2].type = cc::OrganType::Muscle; topo_a.segments[2].attach_u = 0.0f; topo_a.segments[2].attach_yaw = cc::kPi;
+        topo_a.segments[3].parent_idx = 1; topo_a.segments[3].type = cc::OrganType::Spike;  topo_a.segments[3].attach_u = 1.0f;
+        topo_a = cc::sanitize_blueprint(topo_a);
+
+        cc::BodyBlueprint topo_b = topo_a;
+        topo_b.segments[3].parent_idx = 2; // Re-parent Spike onto Muscle instead of Mouth!
+        topo_b = cc::sanitize_blueprint(topo_b);
+        const float d_topo = cc::compute_blueprint_distance(topo_a, topo_b);
+        CC_CHECK(d_topo > 0.005f);
+        CC_CHECK_NEAR(d_topo, cc::compute_blueprint_distance(topo_b, topo_a), 1e-6f);
+    }
+
+    // 5. Lateral root near sagittal plane with child + non-pi mirror phase must never flip hemispheres during mutation.
+    {
+        cc::BodyBlueprint near_axis{};
+        near_axis.bilateral_symmetry = true;
+        near_axis.count = 3;
+        near_axis.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+        near_axis.segments[1].parent_idx = 0;
+        near_axis.segments[1].type = cc::OrganType::Muscle;
+        near_axis.segments[1].attach_u = 0.8f;
+        near_axis.segments[1].attach_yaw = 0.20f;
+        near_axis.segments[1].cpg_phase = 0.3f;
+        near_axis.segments[1].cpg_mirror_phase = cc::kPi * 0.5f;
+        near_axis.segments[2].parent_idx = 1;
+        near_axis.segments[2].type = cc::OrganType::Spike;
+        near_axis.segments[2].attach_u = 1.0f;
+        near_axis.segments[2].attach_yaw = 0.0f; // Straight distal child
+        near_axis = cc::sanitize_blueprint(near_axis);
+
+        cc::Rng mrng(0x7A7E4A1ULL);
+        for (int trial = 0; trial < 120; ++trial) {
+            cc::BodyBlueprint cur = near_axis;
+            (void)cc::mutate_blueprint(cur, mrng, 1.0f);
+            if (cur.bilateral_symmetry) {
+                const auto sides = cc::compute_segment_sides(cur);
+                for (uint32_t k = 1; k < cur.count; ++k) {
+                    if (sides[k] != 0) {
+                        const int8_t mk = cc::find_mirror_segment(cur, k);
+                        CC_CHECK(mk >= 1 && static_cast<uint32_t>(mk) < cur.count);
+                        CC_CHECK_EQ(cc::find_mirror_segment(cur, static_cast<uint32_t>(mk)), static_cast<int8_t>(k));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Asymmetric parent with centerline-attached unpaired lateral children crossed into symmetric child.
+    {
+        cc::BodyBlueprint asym_center{};
+        asym_center.bilateral_symmetry = false;
+        asym_center.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
+        asym_center.segments[1].parent_idx = 0;
+        asym_center.segments[1].type = cc::OrganType::Mouth;
+        asym_center.segments[1].attach_u = 0.9f;
+        asym_center.segments[1].attach_yaw = 0.0f; // Centerline head
+        uint8_t n = 2;
+        for (int i = 0; i < 8; ++i) {
+            cc::SegmentGene s{};
+            s.parent_idx = 1; // Lateral child attached to centerline head!
+            s.type = cc::OrganType::Eye;
+            s.attach_u = 0.1f * static_cast<float>(i + 1);
+            s.attach_yaw = 0.8f + 0.1f * static_cast<float>(i);
+            asym_center.segments[n++] = s;
+        }
+        asym_center.count = n;
+        asym_center = cc::sanitize_blueprint(asym_center);
+
+        const cc::BodyBlueprint sym_other = cc::make_quadruped_grazer_blueprint();
+        cc::Rng crng(0xC4055001ULL);
+        for (int trial = 0; trial < 40; ++trial) {
+            const cc::BodyBlueprint ch = cc::crossover_blueprints(sym_other, asym_center, crng);
+            CC_CHECK(ch.count >= 1U && ch.count <= cc::kMaxBodySegments);
+            if (ch.bilateral_symmetry) {
+                const auto sides = cc::compute_segment_sides(ch);
+                for (uint32_t k = 1; k < ch.count; ++k) {
+                    if (sides[k] != 0) {
+                        CC_CHECK(cc::find_mirror_segment(ch, k) >= 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     CC_RUN_TEST(test_genetic_distance_properties);
     CC_RUN_TEST(test_mutation_and_crossover_invariants);
+    CC_RUN_TEST(test_blueprint_mutation_and_crossover_edge_cases);
     CC_RUN_TEST(test_phylogeny_tracker_clades_and_extinction);
     CC_RUN_TEST(test_asexual_reproduction_guards_and_matter_conservation);
     CC_RUN_TEST(test_sexual_reproduction_and_reproductive_isolation);

@@ -70,39 +70,39 @@ enum class GpOpcode : uint8_t {
 
 constexpr uint8_t kGpOpcodeCount = static_cast<uint8_t>(GpOpcode::Count);
 
-// Named register indices across the 64-register bank.
+// Named register indices across the 64-register 3D-aware bank.
 enum GpReg : uint8_t {
-    // Bank 0: Read-Only Sensor Registers [0..31]
+    // Bank 0: Read-Only 3D-Aware Sensor Registers [0..31]
     S_ENERGY = 0,
     S_HP = 1,
-    S_AGE = 2,
-    S_TOXIN = 3,
-    S_SUN = 4,
-    S_TEMP_DIFF = 5,
-    S_NUTRIENT = 6,
-    S_PLANT = 7,
-    S_DETRITUS = 8,
-    S_FLOW_FWD = 9,
-    S_FLOW_LAT = 10,
-    S_PHERO0 = 11,
-    S_PHERO1 = 12,
-    S_PHERO2 = 13,
-    S_P0_FWD = 14,
-    S_P0_LAT = 15,
-    S_P1_FWD = 16,
-    S_P1_LAT = 17,
-    S_P2_FWD = 18,
-    S_P2_LAT = 19,
-    S_VIS_DIST = 20,
-    S_VIS_ANG = 21,
-    S_VIS_R = 22,
-    S_VIS_G = 23,
-    S_VIS_B = 24,
-    S_VIS_CLASS = 25,
-    S_TOUCH_ROCK = 26,
-    S_TOUCH_ENT = 27,
-    S_LATCH = 28,
-    S_NEIGHBORS = 29,
+    S_OXYGEN = 2,         // [0, 1] Respiratory oxygen reserve
+    S_HYDRATION = 3,      // [0, 1] Moisture / hydration reserve
+    S_TOXIN = 4,
+    S_SUN = 5,
+    S_TEMP_DIFF = 6,
+    S_NUTRIENT = 7,
+    S_PLANT = 8,
+    S_DETRITUS = 9,
+    S_WATER_DEPTH = 10,   // Positive underwater, negative on land (normalized)
+    S_SLOPE_FWD = 11,     // Terrain slope ahead along forward heading
+    S_PITCH = 12,         // Current torso pitch angle (rad)
+    S_LIMB_CONTACT = 13,  // [0, 1] Fraction of grown limbs in ground/substrate contact
+    S_FLOW_FWD = 14,
+    S_FLOW_LAT = 15,
+    S_PHERO0 = 16,
+    S_PHERO1 = 17,
+    S_PHERO2 = 18,
+    S_P0_LAT = 19,
+    S_P1_LAT = 20,
+    S_VIS_DIST = 21,
+    S_VIS_ANG = 22,       // Horizontal yaw angle to seen target [-pi, pi]
+    S_VIS_PITCH = 23,     // Vertical pitch angle to seen target [-pi/2, pi/2]
+    S_VIS_R = 24,
+    S_VIS_G = 25,
+    S_VIS_B = 26,
+    S_VIS_CLASS = 27,
+    S_TOUCH_ENT = 28,
+    S_LATCH = 29,
     S_CLOCK_SIN = 30,
     S_CLOCK_COS = 31,
 
@@ -112,18 +112,18 @@ enum GpReg : uint8_t {
     M8 = 40, M9 = 41, M10 = 42, M11 = 43,
     M12 = 44, M13 = 45, M14 = 46, M15 = 47,
 
-    // Bank 2: Actuator Output Registers [48..63]
-    O_THRUST = 48,
-    O_TURN = 49,
-    O_INGEST = 50,
-    O_LATCH = 51,
-    O_VENOM = 52,
-    O_PHERO0 = 53,
-    O_PHERO1 = 54,
-    O_PHERO2 = 55,
-    O_COLOR_R = 56,
-    O_COLOR_G = 57,
-    O_COLOR_B = 58,
+    // Bank 2: 3D Actuator Output Registers [48..63]
+    O_GAIT_DRIVE = 48,    // [-1, 1] Primary locomotion / CPG gait drive
+    O_TURN = 49,          // [-1, 1] Differential steering & rudder yaw
+    O_PITCH_JUMP = 50,    // [-1, 1] Dive/climb pitch or terrestrial hop/pounce (gp_channel 1)
+    O_LIMB_ACTION = 51,   // [-1, 1] Active strike / jaw / pincer actuation (gp_channel 2)
+    O_INGEST = 52,
+    O_LATCH = 53,
+    O_VENOM = 54,
+    O_PHERO0 = 55,
+    O_PHERO1 = 56,
+    O_PHERO2 = 57,
+    O_COLOR_RGB = 58,     // [-1, 1] Active chromatic shift (warm aposematic <-> cool cryptic)
     O_GLOW = 59,
     O_DORMANT = 60,
     O_SPORE = 61,
@@ -304,13 +304,24 @@ uint32_t execute_gp_program(
 // Deterministic hash of a GP program.
 void hash_program(const GpProgram& prog, StateHasher& hasher) noexcept;
 
-// Primordial archetype GP bytecode programs matching the 6 morphology archetypes.
-[[nodiscard]] GpProgram make_autotroph_program() noexcept;
-[[nodiscard]] GpProgram make_grazer_program() noexcept;
-[[nodiscard]] GpProgram make_predator_program() noexcept;
+// Primordial GP bytecode programs for all 8 multi-habitat 3D archetypes + aquatic-origin seed.
+[[nodiscard]] GpProgram make_aquatic_grazer_program() noexcept;
+[[nodiscard]] GpProgram make_aquatic_hunter_program() noexcept;
+[[nodiscard]] GpProgram make_kelp_autotroph_program() noexcept;
+[[nodiscard]] GpProgram make_amphibious_crawler_program() noexcept;
+[[nodiscard]] GpProgram make_coastal_parasite_program() noexcept;
+[[nodiscard]] GpProgram make_quadruped_grazer_program() noexcept;
+[[nodiscard]] GpProgram make_raptorial_predator_program() noexcept;
 [[nodiscard]] GpProgram make_armored_scavenger_program() noexcept;
-[[nodiscard]] GpProgram make_parasite_program() noexcept;
-[[nodiscard]] GpProgram make_anchored_filter_program() noexcept;
-[[nodiscard]] GpProgram make_primordial_seed_program() noexcept;
+[[nodiscard]] GpProgram make_aquatic_origin_seed_program() noexcept;
+[[nodiscard]] GpProgram make_archetype_program(uint32_t archetype_idx) noexcept;
+
+// Legacy archetype program aliases for Milestone 7/8 transition.
+[[nodiscard]] inline GpProgram make_autotroph_program() noexcept { return make_kelp_autotroph_program(); }
+[[nodiscard]] inline GpProgram make_grazer_program() noexcept { return make_aquatic_grazer_program(); }
+[[nodiscard]] inline GpProgram make_predator_program() noexcept { return make_aquatic_hunter_program(); }
+[[nodiscard]] inline GpProgram make_parasite_program() noexcept { return make_coastal_parasite_program(); }
+[[nodiscard]] inline GpProgram make_anchored_filter_program() noexcept { return make_kelp_autotroph_program(); }
+[[nodiscard]] inline GpProgram make_primordial_seed_program() noexcept { return make_aquatic_origin_seed_program(); }
 
 } // namespace cc

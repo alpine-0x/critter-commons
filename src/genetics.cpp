@@ -8,9 +8,9 @@ namespace cc {
 
 namespace {
 
-[[nodiscard]] inline CellType random_non_core_cell_type(Rng& rng) noexcept {
-    // CellType::Mouth (1) .. CellType::SporeSac (11)
-    return static_cast<CellType>(1U + rng.range_u32(kCellTypeCount - 1U));
+[[nodiscard]] inline OrganType random_non_core_organ_type(Rng& rng) noexcept {
+    // OrganType::Mouth (1) .. OrganType::SporeSac (11)
+    return static_cast<OrganType>(1U + rng.range_u32(kOrganTypeCount - 1U));
 }
 
 [[nodiscard]] inline uint8_t random_writable_reg(Rng& rng) noexcept {
@@ -21,13 +21,225 @@ namespace {
     return static_cast<uint8_t>(rng.range_u32(kGpTotalRegs));
 }
 
-[[nodiscard]] inline bool blueprint_has_coord(const BodyBlueprint& bp, uint32_t count, int8_t q, int8_t r) noexcept {
-    for (uint32_t i = 0; i < count; ++i) {
-        if (bp.cells[i].q == q && bp.cells[i].r == r) {
-            return true;
+[[nodiscard]] inline std::array<uint8_t, kMaxBodySegments> compute_child_counts(const BodyBlueprint& bp) noexcept {
+    std::array<uint8_t, kMaxBodySegments> ch{};
+    const uint32_t n = std::clamp<uint32_t>(bp.count, 1U, kMaxBodySegments);
+    for (uint32_t i = 1; i < n; ++i) {
+        const int8_t p = bp.segments[i].parent_idx;
+        if (p >= 0 && static_cast<uint32_t>(p) < n) {
+            ++ch[static_cast<uint32_t>(p)];
         }
     }
-    return false;
+    return ch;
+}
+
+[[nodiscard]] inline std::array<uint8_t, kMaxBodySegments> compute_depths(const BodyBlueprint& bp) noexcept {
+    std::array<uint8_t, kMaxBodySegments> depth{};
+    const uint32_t n = std::clamp<uint32_t>(bp.count, 1U, kMaxBodySegments);
+    depth[0] = 0U;
+    for (uint32_t i = 1; i < n; ++i) {
+        uint8_t d = 0U;
+        uint32_t cur = i;
+        for (uint32_t hop = 0; hop < n; ++hop) {
+            const int8_t p = bp.segments[cur].parent_idx;
+            if (p < 0 || static_cast<uint32_t>(p) >= n || static_cast<uint32_t>(p) == cur) {
+                break;
+            }
+            ++d;
+            cur = static_cast<uint32_t>(p);
+            if (cur == 0U) {
+                break;
+            }
+        }
+        depth[i] = d;
+    }
+    return depth;
+}
+
+// Removes segments marked in `remove_mask` (never removes index 0) and remaps surviving parent indices.
+void remove_segments_masked(BodyBlueprint& bp, uint32_t remove_mask) noexcept {
+    remove_mask &= ~1U; // Never remove Core (0).
+    const uint32_t n = std::clamp<uint32_t>(bp.count, 1U, kMaxBodySegments);
+    std::array<int8_t, kMaxBodySegments> old_to_new{};
+    old_to_new.fill(-1);
+    std::array<SegmentGene, kMaxBodySegments> kept{};
+    uint32_t out_n = 0;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        if ((remove_mask & (1U << i)) != 0U) {
+            continue;
+        }
+        SegmentGene g = bp.segments[i];
+        if (i > 0U) {
+            if (g.parent_idx < 0 || static_cast<uint32_t>(g.parent_idx) >= n) {
+                continue;
+            }
+            const int8_t np = old_to_new[static_cast<uint32_t>(g.parent_idx)];
+            if (np < 0) {
+                continue;
+            }
+            g.parent_idx = np;
+        }
+        old_to_new[i] = static_cast<int8_t>(out_n);
+        kept[out_n++] = g;
+    }
+
+    bp.count = static_cast<uint8_t>(std::max<uint32_t>(out_n, 1U));
+    for (uint32_t i = 0; i < bp.count; ++i) {
+        bp.segments[i] = kept[i];
+    }
+}
+
+[[nodiscard]] SegmentGene make_random_bud_segment(int8_t parent_idx, int8_t parent_side, bool sym, Rng& rng) noexcept {
+    SegmentGene g{};
+    g.parent_idx = parent_idx;
+    g.type = random_non_core_organ_type(rng);
+    g.param = static_cast<uint8_t>(rng.range_u32(3U));
+    g.attach_u = rng.uniform_f32(0.15f, 1.0f);
+    if (parent_side == 0 && sym) {
+        // Choose centerline (0 or pi) or lateral (+yaw, mirrored automatically to -yaw).
+        if (rng.chance(0.32f)) {
+            g.attach_yaw = rng.chance(0.55f) ? 0.0f : kPi;
+        } else {
+            g.attach_yaw = rng.uniform_f32(0.30f, 2.65f);
+        }
+    } else if (parent_side == 0) {
+        g.attach_yaw = rng.uniform_f32(-kPi, kPi);
+    } else {
+        g.attach_yaw = rng.uniform_f32(-0.65f, 0.65f);
+    }
+    g.attach_pitch = rng.uniform_f32(-0.95f, 0.85f);
+    g.length = rng.uniform_f32(2.2f, 6.0f);
+    g.radius_x = rng.uniform_f32(0.65f, 2.2f);
+    g.radius_y = rng.uniform_f32(0.45f, 2.0f);
+    g.rest_pitch = rng.uniform_f32(-0.45f, 0.35f);
+    g.rest_yaw = (parent_side == 0 && sym && is_segment_on_centerline(g))
+        ? 0.0f
+        : rng.uniform_f32(-0.35f, 0.35f);
+
+    if (g.type == OrganType::Muscle || rng.chance(0.35f)) {
+        g.cpg_amp_pitch = rng.uniform_f32(0.0f, 0.55f);
+        g.cpg_amp_yaw = rng.uniform_f32(-0.65f, 0.65f);
+        g.cpg_freq_mult = rng.uniform_f32(0.75f, 1.85f);
+        g.cpg_phase = rng.uniform_f32(-kPi, kPi);
+        g.cpg_mirror_phase = rng.chance(0.65f) ? kPi : 0.0f;
+        g.cpg_water_scale = rng.uniform_f32(0.60f, 1.55f);
+    } else {
+        g.cpg_mirror_phase = kPi;
+        g.cpg_water_scale = 1.0f;
+    }
+    g.gp_channel = rng.chance(0.65f) ? 0U : static_cast<uint8_t>(1U + rng.range_u32(2U));
+    return sanitize_segment(g, false);
+}
+
+// Collects all indices in the subtree rooted at `root_idx` within a sanitized blueprint.
+uint32_t collect_subtree(
+    const BodyBlueprint& bp,
+    uint32_t root_idx,
+    std::array<uint32_t, kMaxBodySegments>& out_nodes
+) noexcept {
+    const uint32_t n = std::clamp<uint32_t>(bp.count, 1U, kMaxBodySegments);
+    if (root_idx >= n) {
+        return 0U;
+    }
+    uint32_t cnt = 0;
+    std::array<uint8_t, kMaxBodySegments> in_sub{};
+    out_nodes[cnt++] = root_idx;
+    in_sub[root_idx] = 1U;
+    for (uint32_t i = root_idx + 1U; i < n; ++i) {
+        const int8_t p = bp.segments[i].parent_idx;
+        if (p >= 0 && static_cast<uint32_t>(p) < n && in_sub[static_cast<uint32_t>(p)] != 0U) {
+            in_sub[i] = 1U;
+            out_nodes[cnt++] = i;
+        }
+    }
+    return cnt;
+}
+
+// Copies a root-attached subtree from `src` into `dst` (attaching subtree root to Core 0),
+// respecting `kMaxBodySegments` (accounting for bilateral mirror doubling of lateral nodes if needed).
+bool append_subtree_to_child(
+    BodyBlueprint& dst,
+    const BodyBlueprint& src,
+    uint32_t root_idx,
+    uint32_t& effective_used_slots,
+    bool dst_symmetric
+) noexcept {
+    std::array<uint32_t, kMaxBodySegments> nodes{};
+    const uint32_t sub_sz = collect_subtree(src, root_idx, nodes);
+    if (sub_sz == 0U) {
+        return false;
+    }
+    uint32_t slot_cost = sub_sz;
+    if (dst_symmetric) {
+        const bool root_is_lateral = !is_segment_on_centerline(src.segments[root_idx]);
+        if (root_is_lateral) {
+            slot_cost = 2U * sub_sz;
+        } else if (!src.bilateral_symmetry) {
+            // An asymmetric parent's centerline subtree may carry unpaired lateral branches that mirror in sanitize_blueprint.
+            const auto src_sides = compute_segment_sides(src);
+            uint32_t lateral_cnt = 0U;
+            for (uint32_t s = 1; s < sub_sz; ++s) {
+                if (src_sides[nodes[s]] != 0) {
+                    ++lateral_cnt;
+                }
+            }
+            slot_cost = sub_sz + lateral_cnt;
+        }
+    }
+    if (effective_used_slots + slot_cost > kMaxBodySegments || dst.count + sub_sz > kMaxBodySegments) {
+        return false;
+    }
+
+    std::array<int8_t, kMaxBodySegments> src_to_dst{};
+    src_to_dst.fill(-1);
+    for (uint32_t s = 0; s < sub_sz; ++s) {
+        const uint32_t orig = nodes[s];
+        SegmentGene g = src.segments[orig];
+        if (s == 0U) {
+            g.parent_idx = 0;
+        } else {
+            const int8_t mp = src_to_dst[static_cast<uint32_t>(g.parent_idx)];
+            if (mp < 0) {
+                return false;
+            }
+            g.parent_idx = mp;
+        }
+        src_to_dst[orig] = static_cast<int8_t>(dst.count);
+        dst.segments[dst.count++] = g;
+    }
+    effective_used_slots += slot_cost;
+    return true;
+}
+
+[[nodiscard]] float segment_pair_distance(
+    const SegmentGene& a, uint8_t depth_a, OrganType parent_type_a,
+    const SegmentGene& b, uint8_t depth_b, OrganType parent_type_b
+) noexcept {
+    float d = 0.0f;
+    if (a.type != b.type) {
+        d += 0.28f;
+    }
+    if (parent_type_a != parent_type_b) {
+        d += 0.06f;
+    }
+    d += 0.09f * std::min(1.0f, std::abs(static_cast<float>(depth_a) - static_cast<float>(depth_b)) / 4.0f);
+    d += 0.06f * std::abs(a.attach_u - b.attach_u);
+    d += 0.07f * std::min(1.0f, std::abs(std::abs(a.attach_yaw) - std::abs(b.attach_yaw)) / kPi);
+    d += 0.05f * std::min(1.0f, std::abs(a.attach_pitch - b.attach_pitch) / 2.8f);
+    d += 0.07f * std::min(1.0f, std::abs(a.length - b.length) / (kSegLengthMax - kSegLengthMin));
+    d += 0.06f * std::min(1.0f, (std::abs(a.radius_x - b.radius_x) + std::abs(a.radius_y - b.radius_y)) / (2.0f * (kSegRadiusMax - kSegRadiusMin)));
+    d += 0.04f * std::min(1.0f, std::abs(segment_flatness(a) - segment_flatness(b)) / 4.0f);
+    d += 0.06f * std::min(1.0f, (std::abs(a.rest_pitch - b.rest_pitch) / (kSegRestPitchMax - kSegRestPitchMin) +
+                                 std::abs(std::abs(a.rest_yaw) - std::abs(b.rest_yaw)) / kSegRestYawMax) * 0.5f);
+    d += 0.05f * std::min(1.0f, (std::abs(a.cpg_amp_pitch - b.cpg_amp_pitch) + std::abs(std::abs(a.cpg_amp_yaw) - std::abs(b.cpg_amp_yaw))) / (2.0f * kSegCpgAmpMax));
+    d += 0.03f * std::min(1.0f, std::abs(a.cpg_freq_mult - b.cpg_freq_mult) / (kSegCpgFreqMax - kSegCpgFreqMin));
+    d += 0.04f * std::min(1.0f, std::abs(wrap_angle(a.cpg_mirror_phase - b.cpg_mirror_phase)) / kPi);
+    d += 0.02f * std::min(1.0f, std::abs(a.cpg_water_scale - b.cpg_water_scale) / (kSegCpgWaterScaleMax - kSegCpgWaterScaleMin));
+    if (a.gp_channel != b.gp_channel) {
+        d += 0.02f;
+    }
+    return d;
 }
 
 } // namespace
@@ -42,19 +254,35 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     const BodyBlueprint& bp = genome.blueprint;
     hasher.mix_u8(bp.count);
     hasher.mix_u8(bp.bilateral_symmetry ? 1U : 0U);
-    const uint32_t n = std::min<uint32_t>(bp.count, kMaxBodyCells);
+    const uint32_t n = std::min<uint32_t>(bp.count, kMaxBodySegments);
     for (uint32_t i = 0; i < n; ++i) {
-        hasher.mix_u8(static_cast<uint8_t>(bp.cells[i].q));
-        hasher.mix_u8(static_cast<uint8_t>(bp.cells[i].r));
-        hasher.mix_u8(static_cast<uint8_t>(bp.cells[i].type));
-        hasher.mix_u8(bp.cells[i].orientation);
-        hasher.mix_u8(bp.cells[i].param);
+        const SegmentGene& s = bp.segments[i];
+        hasher.mix_u8(static_cast<uint8_t>(s.parent_idx));
+        hasher.mix_u8(static_cast<uint8_t>(s.type));
+        hasher.mix_u8(s.param);
+        hasher.mix_f32(s.attach_u);
+        hasher.mix_f32(s.attach_yaw);
+        hasher.mix_f32(s.attach_pitch);
+        hasher.mix_f32(s.length);
+        hasher.mix_f32(s.radius_x);
+        hasher.mix_f32(s.radius_y);
+        hasher.mix_f32(s.rest_pitch);
+        hasher.mix_f32(s.rest_yaw);
+        hasher.mix_f32(s.cpg_amp_pitch);
+        hasher.mix_f32(s.cpg_amp_yaw);
+        hasher.mix_f32(s.cpg_freq_mult);
+        hasher.mix_f32(s.cpg_phase);
+        hasher.mix_f32(s.cpg_mirror_phase);
+        hasher.mix_f32(s.cpg_water_scale);
+        hasher.mix_u8(s.gp_channel);
     }
 
     const PhysiologyTraits& t = genome.traits;
     hasher.mix_f32(t.diet);
     hasher.mix_f32(t.toxin_resistance);
     hasher.mix_f32(t.temp_preference);
+    hasher.mix_f32(t.aquatic_terrestrial);
+    hasher.mix_f32(t.buoyancy_bias);
     hasher.mix_f32(t.base_r);
     hasher.mix_f32(t.base_g);
     hasher.mix_f32(t.base_b);
@@ -68,9 +296,26 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     hash_program(genome.program, hasher);
 }
 
+Genome make_archetype_genome(uint32_t archetype_idx) noexcept {
+    Genome g{};
+    g.blueprint = make_archetype_blueprint(archetype_idx);
+    g.traits = make_archetype_traits(archetype_idx);
+    g.program = make_archetype_program(archetype_idx);
+    sanitize_genome(g);
+    return g;
+}
+
+Genome make_aquatic_origin_seed_genome() noexcept {
+    Genome g{};
+    g.blueprint = make_aquatic_origin_seed_blueprint();
+    g.traits = make_aquatic_origin_seed_traits();
+    g.program = make_aquatic_origin_seed_program();
+    sanitize_genome(g);
+    return g;
+}
+
 GpInstruction random_gp_instruction(Rng& rng) noexcept {
     GpInstruction inst{};
-    // Slightly favor active ops over NOP.
     const uint8_t op = static_cast<uint8_t>(1U + rng.range_u32(kGpOpcodeCount - 1U));
     inst.opcode = op;
     inst.dst = random_writable_reg(rng);
@@ -80,7 +325,6 @@ GpInstruction random_gp_instruction(Rng& rng) noexcept {
 
     const GpOpcode eop = static_cast<GpOpcode>(op);
     if (eop == GpOpcode::JmpIf || eop == GpOpcode::JmpIfNot || eop == GpOpcode::Jmp) {
-        // Bounded relative branch offset in [-6, +8], avoiding 0.
         int16_t off = static_cast<int16_t>(static_cast<int32_t>(rng.range_u32(15U)) - 6);
         if (off == 0) {
             off = 2;
@@ -113,96 +357,202 @@ uint32_t mutate_blueprint(BodyBlueprint& bp, Rng& rng, float rate) noexcept {
 
     uint32_t mutations = 0;
 
-    // 1. Point mutations on existing non-Core cells.
-    auto find_coord_idx = [&](int8_t q, int8_t r_coord) noexcept -> uint32_t {
-        for (uint32_t k = 1; k < bp.count; ++k) {
-            if (bp.cells[k].q == q && bp.cells[k].r == r_coord) {
-                return k;
-            }
-        }
-        return kMaxBodyCells;
-    };
+    // 1. Continuous Core shape mutation (index 0).
+    if (rng.chance(r * 0.45f)) {
+        bp.segments[0].length += rng.normal_f32() * 0.55f;
+        bp.segments[0].radius_x += rng.normal_f32() * 0.25f;
+        bp.segments[0].radius_y += rng.normal_f32() * 0.25f;
+        bp.segments[0] = sanitize_segment(bp.segments[0], true);
+        ++mutations;
+    }
 
-    for (uint32_t i = 1; i < bp.count; ++i) {
-        if (rng.chance(r * 0.45f)) {
-            const uint32_t kind = rng.range_u32(3U);
-            if (kind == 0U) {
-                bp.cells[i].type = random_non_core_cell_type(rng);
-            } else if (kind == 1U) {
-                bp.cells[i].orientation = static_cast<uint8_t>(rng.range_u32(6U));
-            } else {
-                bp.cells[i].param = static_cast<uint8_t>(rng.range_u32(3U));
+    // 2. Point & continuous mutations on existing non-Core segments (keeping bilateral pairs synchronized).
+    {
+        const auto sides = compute_segment_sides(bp);
+        for (uint32_t i = 1; i < bp.count; ++i) {
+            const int8_t mirror_i = bp.bilateral_symmetry ? find_mirror_segment(bp, i) : -1;
+            // Roll once per symmetric pair (on the primary index).
+            if (mirror_i >= 0 && static_cast<uint32_t>(mirror_i) < i) {
+                continue;
             }
-            // Keep bilateral mirror partner synchronized so sanitize_blueprint preserves mutations
-            // regardless of which half of the symmetric pair was hit.
-            if (bp.bilateral_symmetry && bp.cells[i].r != 0) {
-                const auto [mq, mr] = hex_mirror(bp.cells[i].q, bp.cells[i].r);
-                const uint32_t mi = find_coord_idx(mq, mr);
-                if (mi < bp.count && mi != i) {
-                    bp.cells[mi].type = bp.cells[i].type;
-                    bp.cells[mi].orientation = hex_mirror_dir(bp.cells[i].orientation);
-                    bp.cells[mi].param = bp.cells[i].param;
+            if (!rng.chance(r * 0.55f)) {
+                continue;
+            }
+
+            SegmentGene& seg = bp.segments[i];
+            const uint32_t kind = rng.range_u32(7U);
+            switch (kind) {
+                case 0U: // Swap organ type
+                    seg.type = random_non_core_organ_type(rng);
+                    break;
+                case 1U: // Mutate length & radii
+                    seg.length += rng.normal_f32() * 0.65f;
+                    seg.radius_x += rng.normal_f32() * 0.25f;
+                    seg.radius_y += rng.normal_f32() * 0.25f;
+                    break;
+                case 2U: { // Mutate flatness (fin <-> cylindrical leg continuum)
+                    const float aspect_delta = std::exp(rng.normal_f32() * 0.28f);
+                    seg.radius_x *= aspect_delta;
+                    seg.radius_y /= aspect_delta;
+                    break;
                 }
+                case 3U: // Mutate attachment point & angles
+                    seg.attach_u += rng.normal_f32() * 0.12f;
+                    if (!bp.bilateral_symmetry || sides[i] != 0) {
+                        seg.attach_yaw = wrap_angle(seg.attach_yaw + rng.normal_f32() * 0.22f);
+                        // Keep lateral ROOTS (attached to centerline) on their own hemisphere off the sagittal plane;
+                        // distal children of lateral limbs may freely have attach_yaw near 0.
+                        const bool is_lateral_root = bp.bilateral_symmetry && sides[i] != 0 &&
+                            seg.parent_idx >= 0 && static_cast<uint32_t>(seg.parent_idx) < bp.count &&
+                            sides[static_cast<uint32_t>(seg.parent_idx)] == 0;
+                        if (is_lateral_root && static_cast<float>(sides[i]) * std::sin(seg.attach_yaw) < kSymmetryAxisEps * 1.5f) {
+                            const float safe_mag = (std::cos(seg.attach_yaw) >= 0.0f) ? 0.25f : (kPi - 0.25f);
+                            seg.attach_yaw = (sides[i] > 0) ? safe_mag : -safe_mag;
+                        }
+                    }
+                    seg.attach_pitch += rng.normal_f32() * 0.20f;
+                    break;
+                case 4U: // Mutate CPG amplitudes & frequency
+                    seg.cpg_amp_pitch += rng.normal_f32() * 0.16f;
+                    seg.cpg_amp_yaw += rng.normal_f32() * 0.18f;
+                    seg.cpg_freq_mult *= std::exp(rng.normal_f32() * 0.18f);
+                    break;
+                case 5U: // Mutate CPG phase, mirror phase, water scale & rest pose
+                    seg.cpg_phase = wrap_angle(seg.cpg_phase + rng.normal_f32() * 0.45f);
+                    if (rng.chance(0.25f)) {
+                        seg.cpg_mirror_phase = rng.chance(0.5f) ? 0.0f : kPi;
+                    } else {
+                        seg.cpg_mirror_phase = wrap_angle(seg.cpg_mirror_phase + rng.normal_f32() * 0.35f);
+                    }
+                    seg.cpg_water_scale += rng.normal_f32() * 0.22f;
+                    seg.rest_pitch += rng.normal_f32() * 0.16f;
+                    if (!bp.bilateral_symmetry || sides[i] != 0) {
+                        seg.rest_yaw += rng.normal_f32() * 0.16f;
+                    }
+                    break;
+                default: // Mutate GP channel & organ param
+                    if (rng.chance(0.5f)) {
+                        seg.gp_channel = static_cast<uint8_t>(rng.range_u32(3U));
+                    } else {
+                        seg.param = static_cast<uint8_t>(rng.range_u32(3U));
+                    }
+                    break;
+            }
+            seg = sanitize_segment(seg, false);
+
+            if (mirror_i >= 0 && static_cast<uint32_t>(mirror_i) < bp.count) {
+                const int8_t mp = bp.segments[static_cast<uint32_t>(mirror_i)].parent_idx;
+                bp.segments[static_cast<uint32_t>(mirror_i)] = make_mirrored_segment(seg, mp, sides[i]);
             }
             ++mutations;
         }
     }
 
-    // 2. Structural cell addition adjacent to an existing cell.
-    if (bp.count < kMaxBodyCells && rng.chance(r * 0.70f)) {
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            const uint32_t anchor = rng.range_u32(bp.count);
-            const uint32_t dir = rng.range_u32(6U);
-            const int nq = static_cast<int>(bp.cells[anchor].q) + static_cast<int>(kHexDirs[dir].first);
-            const int nr = static_cast<int>(bp.cells[anchor].r) + static_cast<int>(kHexDirs[dir].second);
-            if (nq < -120 || nq > 120 || nr < -120 || nr > 120) {
-                continue;
-            }
-            const int8_t cq = static_cast<int8_t>(nq);
-            const int8_t cr = static_cast<int8_t>(nr);
-            if (hex_distance(0, 0, cq, cr) >= static_cast<int>(kMaxBodyCells)) {
-                continue;
-            }
-            if (!blueprint_has_coord(bp, bp.count, cq, cr)) {
-                CellGene ng{};
-                ng.q = cq;
-                ng.r = cr;
-                ng.type = random_non_core_cell_type(rng);
-                ng.orientation = static_cast<uint8_t>(rng.range_u32(6U));
-                ng.param = static_cast<uint8_t>(rng.range_u32(3U));
-                bp.cells[bp.count++] = ng;
-                ++mutations;
-                break;
-            }
-        }
-    }
+    // 3. Structural mutation A: Bud a new limb/organ segment off an existing parent.
+    if (bp.count < kMaxBodySegments && rng.chance(r * 0.55f)) {
+        const auto sides = compute_segment_sides(bp);
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            const uint32_t p = rng.range_u32(bp.count);
+            const int8_t p_side = sides[p];
+            const int8_t mp = (bp.bilateral_symmetry && p_side != 0) ? find_mirror_segment(bp, p) : -1;
 
-    // 3. Structural cell removal (never removes Core at index 0).
-    if (bp.count > 1U && rng.chance(r * 0.55f)) {
-        const uint32_t rem = 1U + rng.range_u32(bp.count - 1U);
-        const int8_t rem_q = bp.cells[rem].q;
-        const int8_t rem_r = bp.cells[rem].r;
-        for (uint32_t k = rem + 1U; k < bp.count; ++k) {
-            bp.cells[k - 1U] = bp.cells[k];
-        }
-        --bp.count;
-        // For bilaterally symmetric blueprints, also remove the mirror partner so
-        // sanitize_blueprint does not immediately regenerate the deleted organ pair.
-        if (bp.bilateral_symmetry && rem_r != 0 && bp.count > 1U) {
-            const auto [mq, mr] = hex_mirror(rem_q, rem_r);
-            const uint32_t mi = find_coord_idx(mq, mr);
-            if (mi < bp.count) {
-                for (uint32_t k = mi + 1U; k < bp.count; ++k) {
-                    bp.cells[k - 1U] = bp.cells[k];
+            SegmentGene bud = make_random_bud_segment(static_cast<int8_t>(p), p_side, bp.bilateral_symmetry, rng);
+            const bool needs_pair = bp.bilateral_symmetry && (p_side != 0 || !is_segment_on_centerline(bud));
+            const uint32_t needed = needs_pair ? 2U : 1U;
+            if (bp.count + needed > kMaxBodySegments) {
+                continue;
+            }
+            if (bp.bilateral_symmetry && p_side != 0) {
+                if (mp < 0) {
+                    continue;
                 }
-                --bp.count;
+                bp.segments[bp.count++] = bud;
+                bp.segments[bp.count++] = make_mirrored_segment(bud, mp, p_side);
+            } else {
+                bp.segments[bp.count++] = bud;
+                if (needs_pair) {
+                    bp.segments[bp.count++] = make_mirrored_segment(bud, static_cast<int8_t>(p), +1);
+                }
             }
+            ++mutations;
+            break;
         }
-        ++mutations;
+        bp = sanitize_blueprint(bp);
     }
 
-    // 4. Rare toggle of bilateral symmetry.
-    if (rng.chance(r * 0.12f)) {
+    // 4. Structural mutation B: Extend an existing distal limb chain.
+    if (bp.count > 1U && bp.count < kMaxBodySegments && rng.chance(r * 0.45f)) {
+        const auto ch = compute_child_counts(bp);
+        const auto sides = compute_segment_sides(bp);
+        std::array<uint32_t, kMaxBodySegments> leaves{};
+        uint32_t leaf_cnt = 0;
+        for (uint32_t i = 1; i < bp.count; ++i) {
+            if (ch[i] != 0U) {
+                continue;
+            }
+            if (bp.bilateral_symmetry && sides[i] < 0) {
+                continue; // Pick centerline or left (+1) leaf and mirror cleanly.
+            }
+            leaves[leaf_cnt++] = i;
+        }
+        if (leaf_cnt > 0U) {
+            const uint32_t leaf = leaves[rng.range_u32(leaf_cnt)];
+            const int8_t l_side = sides[leaf];
+            const int8_t m_leaf = (bp.bilateral_symmetry && l_side != 0) ? find_mirror_segment(bp, leaf) : -1;
+            const bool needs_pair = bp.bilateral_symmetry && l_side != 0;
+            if ((!needs_pair && bp.count + 1U <= kMaxBodySegments) ||
+                (needs_pair && m_leaf >= 0 && bp.count + 2U <= kMaxBodySegments)) {
+                const SegmentGene& base = bp.segments[leaf];
+                SegmentGene ext = base;
+                ext.parent_idx = static_cast<int8_t>(leaf);
+                ext.attach_u = 1.0f;
+                ext.attach_yaw = (bp.bilateral_symmetry && l_side == 0) ? 0.0f : rng.uniform_f32(-0.35f, 0.35f);
+                ext.attach_pitch = rng.uniform_f32(-0.55f, 0.35f);
+                ext.length = base.length * rng.uniform_f32(0.70f, 1.05f);
+                ext.radius_x = base.radius_x * rng.uniform_f32(0.75f, 1.0f);
+                ext.radius_y = base.radius_y * rng.uniform_f32(0.75f, 1.0f);
+                ext.cpg_phase = wrap_angle(base.cpg_phase + rng.uniform_f32(0.25f, 0.90f));
+                if (rng.chance(0.45f)) {
+                    ext.type = random_non_core_organ_type(rng);
+                }
+                ext = sanitize_segment(ext, false);
+
+                bp.segments[bp.count++] = ext;
+                if (needs_pair) {
+                    bp.segments[bp.count++] = make_mirrored_segment(ext, m_leaf, l_side);
+                }
+                ++mutations;
+                bp = sanitize_blueprint(bp);
+            }
+        }
+    }
+
+    // 5. Structural mutation C: Prune a distal leaf segment (or symmetric distal leaf pair).
+    if (bp.count > 1U && rng.chance(r * 0.50f)) {
+        const auto ch = compute_child_counts(bp);
+        std::array<uint32_t, kMaxBodySegments> leaves{};
+        uint32_t leaf_cnt = 0;
+        for (uint32_t i = 1; i < bp.count; ++i) {
+            if (ch[i] == 0U) {
+                leaves[leaf_cnt++] = i;
+            }
+        }
+        if (leaf_cnt > 0U) {
+            const uint32_t rem = leaves[rng.range_u32(leaf_cnt)];
+            uint32_t rem_mask = 1U << rem;
+            if (bp.bilateral_symmetry) {
+                const int8_t m_rem = find_mirror_segment(bp, rem);
+                if (m_rem >= 1 && static_cast<uint32_t>(m_rem) < bp.count) {
+                    rem_mask |= (1U << static_cast<uint32_t>(m_rem));
+                }
+            }
+            remove_segments_masked(bp, rem_mask);
+            ++mutations;
+        }
+    }
+
+    // 6. Rare toggle of bilateral symmetry.
+    if (rng.chance(r * 0.10f)) {
         bp.bilateral_symmetry = !bp.bilateral_symmetry;
         ++mutations;
     }
@@ -229,6 +579,8 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     perturb(tr.diet, 0.08f);
     perturb(tr.toxin_resistance, 0.08f);
     perturb(tr.temp_preference, 2.5f);
+    perturb(tr.aquatic_terrestrial, 0.07f);
+    perturb(tr.buoyancy_bias, 0.10f);
     perturb(tr.base_r, 0.08f);
     perturb(tr.base_g, 0.08f);
     perturb(tr.base_b, 0.08f);
@@ -238,7 +590,6 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     perturb(tr.offspring_energy_share, 0.04f);
     perturb(tr.mating_preference, 0.08f);
 
-    // Log-normal self-adaptation of evolvable mutation_rate.
     if (rng.chance(std::min(0.80f, r * 1.0f))) {
         tr.mutation_rate *= std::exp(rng.normal_f32() * 0.22f);
         ++mutations;
@@ -257,14 +608,12 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
 
     uint32_t mutations = 0;
 
-    // Ensure empty programs can seed an instruction.
     if (prog.length == 0U && rng.chance(std::min(1.0f, r * 2.0f))) {
         prog.code[0] = random_gp_instruction(rng);
         prog.length = 1U;
         ++mutations;
     }
 
-    // 1. Point mutations across existing instructions.
     for (uint32_t i = 0; i < prog.length; ++i) {
         if (!rng.chance(r * 0.65f)) {
             continue;
@@ -272,7 +621,7 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
         GpInstruction& inst = prog.code[i];
         const uint32_t field = rng.range_u32(7U);
         switch (field) {
-            case 0U: { // Opcode
+            case 0U: {
                 inst.opcode = static_cast<uint8_t>(rng.range_u32(kGpOpcodeCount));
                 const GpOpcode new_op = static_cast<GpOpcode>(inst.opcode);
                 if ((new_op == GpOpcode::JmpIf || new_op == GpOpcode::JmpIfNot || new_op == GpOpcode::Jmp) &&
@@ -285,22 +634,22 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
                 }
                 break;
             }
-            case 1U: // dst
+            case 1U:
                 inst.dst = random_writable_reg(rng);
                 break;
-            case 2U: // src0
+            case 2U:
                 inst.src0 = random_readable_reg(rng);
                 break;
-            case 3U: // src1
+            case 3U:
                 inst.src1 = random_readable_reg(rng);
                 break;
-            case 4U: // src2
+            case 4U:
                 inst.src2 = random_readable_reg(rng);
                 break;
-            case 5U: // flags
+            case 5U:
                 inst.flags ^= static_cast<uint8_t>(1U << rng.range_u32(3U));
                 break;
-            default: { // immediate perturbation or jump tweak
+            default: {
                 const GpOpcode op = static_cast<GpOpcode>(inst.opcode % kGpOpcodeCount);
                 if (op == GpOpcode::JmpIf || op == GpOpcode::JmpIfNot || op == GpOpcode::Jmp) {
                     int16_t off = static_cast<int16_t>(static_cast<int32_t>(rng.range_u32(15U)) - 6);
@@ -318,7 +667,6 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
         ++mutations;
     }
 
-    // 2. Structural insertion of a new instruction.
     if (prog.length < kMaxGpInstructions && rng.chance(r * 0.55f)) {
         const uint32_t pos = rng.range_u32(static_cast<uint32_t>(prog.length) + 1U);
         for (uint32_t k = prog.length; k > pos; --k) {
@@ -329,7 +677,6 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
         ++mutations;
     }
 
-    // 3. Structural deletion of an instruction (keeps at least 1 instruction).
     if (prog.length > 1U && rng.chance(r * 0.45f)) {
         const uint32_t pos = rng.range_u32(prog.length);
         for (uint32_t k = pos + 1U; k < prog.length; ++k) {
@@ -339,7 +686,6 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
         ++mutations;
     }
 
-    // 4. Gene duplication or adjacent swap (promotes modular GP evolution).
     if (prog.length >= 2U && rng.chance(r * 0.25f)) {
         if (prog.length < kMaxGpInstructions && rng.chance(0.5f)) {
             const uint32_t src = rng.range_u32(prog.length);
@@ -382,52 +728,76 @@ BodyBlueprint crossover_blueprints(const BodyBlueprint& a, const BodyBlueprint& 
 
     BodyBlueprint child{};
     child.bilateral_symmetry = rng.chance(0.5f) ? sa.bilateral_symmetry : sb.bilateral_symmetry;
-    child.cells[0] = rng.chance(0.5f) ? sa.cells[0] : sb.cells[0];
+
+    // Blend or choose Core torso dimensions from parents.
+    const float alpha = rng.uniform_f32(0.0f, 1.0f);
+    SegmentGene core = rng.chance(0.5f) ? sa.segments[0] : sb.segments[0];
+    core.length = sa.segments[0].length + alpha * (sb.segments[0].length - sa.segments[0].length);
+    core.radius_x = sa.segments[0].radius_x + alpha * (sb.segments[0].radius_x - sa.segments[0].radius_x);
+    core.radius_y = sa.segments[0].radius_y + alpha * (sb.segments[0].radius_y - sa.segments[0].radius_y);
+    child.segments[0] = sanitize_segment(core, true);
     child.count = 1U;
+    uint32_t effective_slots = 1U;
 
-    // Spatial/modular recombination: choose a random cut axis orientation in axial coords
-    // and combine one half-plane from parent A with the complementary half-plane from parent B.
-    const uint32_t axis = rng.range_u32(3U);
-    const bool flip = rng.chance(0.5f);
-    auto side_val = [&](const CellGene& g) noexcept -> int {
-        if (axis == 0U) return static_cast<int>(g.q);
-        if (axis == 1U) return static_cast<int>(g.r);
-        return static_cast<int>(g.q) + static_cast<int>(g.r);
-    };
+    const auto sides_a = compute_segment_sides(sa);
+    const auto sides_b = compute_segment_sides(sb);
 
-    auto try_add = [&](const CellGene& g) noexcept {
-        if (child.count >= kMaxBodyCells || (g.q == 0 && g.r == 0)) {
-            return;
-        }
-        if (!blueprint_has_coord(child, child.count, g.q, g.r)) {
-            child.cells[child.count++] = g;
-        }
-    };
-
-    // Pass 1: preferred half-plane modules from A and B.
+    // Collect primary root-attached limb/organ subtrees from each parent.
+    // When child is bilaterally symmetric, skip right-side (-1) mirrors if parent already mirrored them
+    // so sanitize_blueprint regenerates exact matching bilateral pairs.
+    std::array<uint32_t, kMaxBodySegments> mods_a{};
+    uint32_t cnt_a = 0;
     for (uint32_t i = 1; i < sa.count; ++i) {
-        const int s = side_val(sa.cells[i]);
-        if ((flip ? (s <= 0) : (s >= 0))) {
-            try_add(sa.cells[i]);
+        if (sa.segments[i].parent_idx != 0) {
+            continue;
         }
+        if (child.bilateral_symmetry && sa.bilateral_symmetry && sides_a[i] < 0) {
+            continue;
+        }
+        mods_a[cnt_a++] = i;
     }
+
+    std::array<uint32_t, kMaxBodySegments> mods_b{};
+    uint32_t cnt_b = 0;
     for (uint32_t i = 1; i < sb.count; ++i) {
-        const int s = side_val(sb.cells[i]);
-        if ((flip ? (s > 0) : (s < 0))) {
-            try_add(sb.cells[i]);
+        if (sb.segments[i].parent_idx != 0) {
+            continue;
+        }
+        if (child.bilateral_symmetry && sb.bilateral_symmetry && sides_b[i] < 0) {
+            continue;
+        }
+        mods_b[cnt_b++] = i;
+    }
+
+    // Anterior/posterior cut point along parent Core attach_u [0, 1] recombines whole limb/organ modules cleanly.
+    const float cut_u = rng.uniform_f32(0.25f, 0.75f);
+    const bool flip = rng.chance(0.5f);
+
+    uint32_t added_a = 0;
+    uint32_t added_b = 0;
+    for (uint32_t k = 0; k < cnt_a; ++k) {
+        const uint32_t root = mods_a[k];
+        const bool on_a_side = flip ? (sa.segments[root].attach_u <= cut_u) : (sa.segments[root].attach_u >= cut_u);
+        if (on_a_side && append_subtree_to_child(child, sa, root, effective_slots, child.bilateral_symmetry)) {
+            ++added_a;
         }
     }
-    // Pass 2: fill in shared/connecting modules from either parent so connectivity is preserved cleanly.
-    const uint32_t max_len = std::max<uint32_t>(sa.count, sb.count);
-    for (uint32_t i = 1; i < max_len && child.count < kMaxBodyCells; ++i) {
-        const bool pick_a = rng.chance(0.5f);
-        if (pick_a) {
-            if (i < sa.count && rng.chance(0.35f)) try_add(sa.cells[i]);
-            if (i < sb.count && rng.chance(0.35f)) try_add(sb.cells[i]);
-        } else {
-            if (i < sb.count && rng.chance(0.35f)) try_add(sb.cells[i]);
-            if (i < sa.count && rng.chance(0.35f)) try_add(sa.cells[i]);
+    for (uint32_t k = 0; k < cnt_b; ++k) {
+        const uint32_t root = mods_b[k];
+        const bool on_b_side = flip ? (sb.segments[root].attach_u > cut_u) : (sb.segments[root].attach_u < cut_u);
+        if (on_b_side && append_subtree_to_child(child, sb, root, effective_slots, child.bilateral_symmetry)) {
+            ++added_b;
         }
+    }
+
+    // Fallback: if one side contributed nothing (e.g. all modules clustered past cut_u), pick a module from it.
+    if (added_a == 0U && cnt_a > 0U) {
+        const uint32_t pick = mods_a[rng.range_u32(cnt_a)];
+        (void)append_subtree_to_child(child, sa, pick, effective_slots, child.bilateral_symmetry);
+    }
+    if (added_b == 0U && cnt_b > 0U) {
+        const uint32_t pick = mods_b[rng.range_u32(cnt_b)];
+        (void)append_subtree_to_child(child, sb, pick, effective_slots, child.bilateral_symmetry);
     }
 
     return sanitize_blueprint(child);
@@ -439,7 +809,6 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
 
     auto mix = [&](float va, float vb) noexcept {
         if (rng.chance(0.5f)) {
-            // Smooth linear interpolation between parent trait values.
             const float alpha = rng.uniform_f32(0.0f, 1.0f);
             return va + alpha * (vb - va);
         }
@@ -450,6 +819,8 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
     c.diet = mix(sa.diet, sb.diet);
     c.toxin_resistance = mix(sa.toxin_resistance, sb.toxin_resistance);
     c.temp_preference = mix(sa.temp_preference, sb.temp_preference);
+    c.aquatic_terrestrial = mix(sa.aquatic_terrestrial, sb.aquatic_terrestrial);
+    c.buoyancy_bias = mix(sa.buoyancy_bias, sb.buoyancy_bias);
     c.base_r = mix(sa.base_r, sb.base_r);
     c.base_g = mix(sa.base_g, sb.base_g);
     c.base_b = mix(sa.base_b, sb.base_b);
@@ -475,7 +846,6 @@ GpProgram crossover_programs(const GpProgram& a, const GpProgram& b, Rng& rng) n
         return sa;
     }
 
-    // Two-point linear GP block crossover: A[0..a1) + B[b1..b2) + A[a2..lenA)
     const GpProgram& primary = rng.chance(0.5f) ? sa : sb;
     const GpProgram& donor = (&primary == &sa) ? sb : sa;
 
@@ -526,57 +896,83 @@ Genome crossover_genomes(const Genome& a, const Genome& b, Rng& rng, float mutat
 }
 
 float compute_blueprint_distance(const BodyBlueprint& a, const BodyBlueprint& b) noexcept {
-    const uint32_t na = std::clamp<uint32_t>(a.count, 1U, kMaxBodyCells);
-    const uint32_t nb = std::clamp<uint32_t>(b.count, 1U, kMaxBodyCells);
+    const uint32_t na = std::clamp<uint32_t>(a.count, 1U, kMaxBodySegments);
+    const uint32_t nb = std::clamp<uint32_t>(b.count, 1U, kMaxBodySegments);
 
-    // 1. Cell-type histogram L1 distance normalized by max cell count.
-    std::array<int, kCellTypeCount> hist_a{};
-    std::array<int, kCellTypeCount> hist_b{};
+    // 1. Organ-type histogram L1 distance.
+    std::array<int, kOrganTypeCount> hist_a{};
+    std::array<int, kOrganTypeCount> hist_b{};
     for (uint32_t i = 0; i < na; ++i) {
-        const uint8_t t = static_cast<uint8_t>(a.cells[i].type);
-        if (t < kCellTypeCount) {
+        const uint8_t t = static_cast<uint8_t>(a.segments[i].type);
+        if (t < kOrganTypeCount) {
             ++hist_a[t];
         }
     }
     for (uint32_t i = 0; i < nb; ++i) {
-        const uint8_t t = static_cast<uint8_t>(b.cells[i].type);
-        if (t < kCellTypeCount) {
+        const uint8_t t = static_cast<uint8_t>(b.segments[i].type);
+        if (t < kOrganTypeCount) {
             ++hist_b[t];
         }
     }
     int hist_diff = 0;
-    for (uint32_t t = 0; t < kCellTypeCount; ++t) {
+    for (uint32_t t = 0; t < kOrganTypeCount; ++t) {
         hist_diff += std::abs(hist_a[t] - hist_b[t]);
     }
     const float hist_d = static_cast<float>(hist_diff) / static_cast<float>(na + nb);
 
-    // 2. Spatial hex-coordinate cell identity Jaccard distance (exact match on (q, r, type)).
-    uint32_t matched = 0;
-    for (uint32_t i = 0; i < na; ++i) {
-        for (uint32_t j = 0; j < nb; ++j) {
-            if (a.cells[i].q == b.cells[j].q &&
-                a.cells[i].r == b.cells[j].r &&
-                a.cells[i].type == b.cells[j].type) {
-                ++matched;
-                break;
-            }
+    // 2. Exact-symmetric Chamfer distance over 3D segment tree topology, shape, and CPG parameters.
+    const auto depth_a = compute_depths(a);
+    const auto depth_b = compute_depths(b);
+    auto parent_type_of = [](const BodyBlueprint& bp, uint32_t idx, uint32_t count) noexcept -> OrganType {
+        const int8_t p = bp.segments[idx].parent_idx;
+        if (p < 0 || static_cast<uint32_t>(p) >= count) {
+            return OrganType::Core;
         }
-    }
-    const uint32_t union_cnt = na + nb - matched;
-    const float spatial_d = union_cnt > 0U
-        ? (1.0f - static_cast<float>(matched) / static_cast<float>(union_cnt))
-        : 0.0f;
+        return bp.segments[static_cast<uint32_t>(p)].type;
+    };
 
-    // 3. Symmetry difference.
+    float sum_ab = 0.0f;
+    for (uint32_t i = 0; i < na; ++i) {
+        const OrganType pta = parent_type_of(a, i, na);
+        float best = 1e9f;
+        for (uint32_t j = 0; j < nb; ++j) {
+            best = std::min(best, segment_pair_distance(
+                a.segments[i], depth_a[i], pta,
+                b.segments[j], depth_b[j], parent_type_of(b, j, nb)
+            ));
+        }
+        sum_ab += best;
+    }
+    float sum_ba = 0.0f;
+    for (uint32_t j = 0; j < nb; ++j) {
+        const OrganType ptb = parent_type_of(b, j, nb);
+        float best = 1e9f;
+        for (uint32_t i = 0; i < na; ++i) {
+            best = std::min(best, segment_pair_distance(
+                b.segments[j], depth_b[j], ptb,
+                a.segments[i], depth_a[i], parent_type_of(a, i, na)
+            ));
+        }
+        sum_ba += best;
+    }
+    const float mean_ab = sum_ab / static_cast<float>(na);
+    const float mean_ba = sum_ba / static_cast<float>(nb);
+    const float chamfer_d = 0.5f * (mean_ab + mean_ba);
+
+    // 3. Segment count & bilateral symmetry difference.
+    const float count_d = std::abs(static_cast<float>(na) - static_cast<float>(nb)) /
+                          static_cast<float>(std::max(na, nb));
     const float sym_d = (a.bilateral_symmetry == b.bilateral_symmetry) ? 0.0f : 0.12f;
 
-    return std::clamp(0.45f * hist_d + 0.50f * spatial_d + sym_d, 0.0f, 1.5f);
+    return std::clamp(0.40f * hist_d + 0.55f * chamfer_d + 0.15f * count_d + sym_d, 0.0f, 1.5f);
 }
 
 float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits& b) noexcept {
     const float d_diet = std::abs(a.diet - b.diet);
     const float d_tox = std::abs(a.toxin_resistance - b.toxin_resistance);
     const float d_temp = std::min(1.0f, std::abs(a.temp_preference - b.temp_preference) / 35.0f);
+    const float d_hab = std::abs(a.aquatic_terrestrial - b.aquatic_terrestrial);
+    const float d_buoy = std::abs(a.buoyancy_bias - b.buoyancy_bias) * 0.5f;
     const float d_col = (std::abs(a.base_r - b.base_r) +
                          std::abs(a.base_g - b.base_g) +
                          std::abs(a.base_b - b.base_b)) / 3.0f;
@@ -586,14 +982,16 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
     const float d_mate = std::abs(a.mating_preference - b.mating_preference);
 
     const float weighted =
-        0.24f * d_diet +
-        0.14f * d_tox +
-        0.16f * d_temp +
-        0.16f * d_col +
-        0.06f * d_grow +
-        0.08f * d_repro +
-        0.06f * d_share +
-        0.10f * d_mate;
+        0.20f * d_diet +
+        0.10f * d_tox +
+        0.12f * d_temp +
+        0.20f * d_hab +
+        0.06f * d_buoy +
+        0.12f * d_col +
+        0.04f * d_grow +
+        0.06f * d_repro +
+        0.04f * d_share +
+        0.06f * d_mate;
     return std::clamp(weighted, 0.0f, 1.5f);
 }
 
@@ -607,7 +1005,6 @@ float compute_program_distance(const GpProgram& a, const GpProgram& b) noexcept 
     const uint32_t max_n = std::max(na, nb);
     const uint32_t min_n = std::min(na, nb);
 
-    // 1. Opcode histogram L1 distance.
     std::array<int, kGpOpcodeCount> hist_a{};
     std::array<int, kGpOpcodeCount> hist_b{};
     for (uint32_t i = 0; i < na; ++i) {
@@ -622,7 +1019,6 @@ float compute_program_distance(const GpProgram& a, const GpProgram& b) noexcept 
     }
     const float hist_d = static_cast<float>(hist_diff) / static_cast<float>(na + nb);
 
-    // 2. Positional instruction similarity across aligned prefix + length penalty.
     float pos_diff = static_cast<float>(max_n - min_n);
     for (uint32_t i = 0; i < min_n; ++i) {
         const GpInstruction& ia = a.code[i];
@@ -769,7 +1165,6 @@ uint32_t PhylogenyTracker::classify_offspring(
         return parent_species_id;
     }
 
-    // Check existing extant daughter clades of parent_species_id before branching a duplicate clade.
     uint32_t best_daughter = 0U;
     float best_daughter_dist = thresh;
     for (const SpeciesRecord& rec : records_) {
@@ -786,7 +1181,6 @@ uint32_t PhylogenyTracker::classify_offspring(
         return best_daughter;
     }
 
-    // Speciation event: branch a new daughter clade from parent_species_id!
     uint32_t new_sid = 0U;
     do {
         if (next_species_id_ == 0U) {

@@ -281,7 +281,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
     const std::string insp = cc::encode_inspector_json(sim, alive_id);
     CC_CHECK(insp.find("\"found\":true") != std::string::npos);
     CC_CHECK(insp.find("\"S_ENERGY\"") != std::string::npos);
-    CC_CHECK(insp.find("\"O_THRUST\"") != std::string::npos);
+    CC_CHECK(insp.find("\"O_GAIT_DRIVE\"") != std::string::npos);
 }
 
 void test_god_mode_brushes_and_climate() {

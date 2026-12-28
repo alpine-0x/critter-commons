@@ -255,22 +255,36 @@ bool unwrap_header(
 }
 
 void write_blueprint(BinaryWriter& w, const BodyBlueprint& bp) {
-    const uint8_t n = std::min<uint8_t>(bp.count, static_cast<uint8_t>(kMaxBodyCells));
+    const uint8_t n = std::min<uint8_t>(bp.count, static_cast<uint8_t>(kMaxBodySegments));
     w.write_u8(n);
     w.write_bool(bp.bilateral_symmetry);
     for (uint32_t i = 0; i < n; ++i) {
-        w.write_i8(bp.cells[i].q);
-        w.write_i8(bp.cells[i].r);
-        w.write_u8(static_cast<uint8_t>(bp.cells[i].type));
-        w.write_u8(bp.cells[i].orientation);
-        w.write_u8(bp.cells[i].param);
+        const SegmentGene& s = bp.segments[i];
+        w.write_i8(s.parent_idx);
+        w.write_u8(static_cast<uint8_t>(s.type));
+        w.write_u8(s.param);
+        w.write_f32(s.attach_u);
+        w.write_f32(s.attach_yaw);
+        w.write_f32(s.attach_pitch);
+        w.write_f32(s.length);
+        w.write_f32(s.radius_x);
+        w.write_f32(s.radius_y);
+        w.write_f32(s.rest_pitch);
+        w.write_f32(s.rest_yaw);
+        w.write_f32(s.cpg_amp_pitch);
+        w.write_f32(s.cpg_amp_yaw);
+        w.write_f32(s.cpg_freq_mult);
+        w.write_f32(s.cpg_phase);
+        w.write_f32(s.cpg_mirror_phase);
+        w.write_f32(s.cpg_water_scale);
+        w.write_u8(s.gp_channel);
     }
 }
 
 bool read_blueprint(BinaryReader& r, BodyBlueprint& bp) {
     bp = BodyBlueprint{};
     uint8_t n = 0;
-    if (!r.read_u8(n) || n == 0U || n > kMaxBodyCells) {
+    if (!r.read_u8(n) || n == 0U || n > kMaxBodySegments) {
         return false;
     }
     if (!r.read_bool(bp.bilateral_symmetry)) {
@@ -278,16 +292,32 @@ bool read_blueprint(BinaryReader& r, BodyBlueprint& bp) {
     }
     bp.count = n;
     for (uint32_t i = 0; i < n; ++i) {
+        SegmentGene& s = bp.segments[i];
         uint8_t type_raw = 0;
-        if (!r.read_i8(bp.cells[i].q) || !r.read_i8(bp.cells[i].r) ||
-            !r.read_u8(type_raw) || !r.read_u8(bp.cells[i].orientation) ||
-            !r.read_u8(bp.cells[i].param)) {
+        if (!r.read_i8(s.parent_idx) ||
+            !r.read_u8(type_raw) ||
+            !r.read_u8(s.param) ||
+            !r.read_finite_f32(s.attach_u) ||
+            !r.read_finite_f32(s.attach_yaw) ||
+            !r.read_finite_f32(s.attach_pitch) ||
+            !r.read_finite_f32(s.length) ||
+            !r.read_finite_f32(s.radius_x) ||
+            !r.read_finite_f32(s.radius_y) ||
+            !r.read_finite_f32(s.rest_pitch) ||
+            !r.read_finite_f32(s.rest_yaw) ||
+            !r.read_finite_f32(s.cpg_amp_pitch) ||
+            !r.read_finite_f32(s.cpg_amp_yaw) ||
+            !r.read_finite_f32(s.cpg_freq_mult) ||
+            !r.read_finite_f32(s.cpg_phase) ||
+            !r.read_finite_f32(s.cpg_mirror_phase) ||
+            !r.read_finite_f32(s.cpg_water_scale) ||
+            !r.read_u8(s.gp_channel)) {
             return false;
         }
-        if (type_raw >= kCellTypeCount) {
+        if (type_raw >= kOrganTypeCount) {
             return false;
         }
-        bp.cells[i].type = static_cast<CellType>(type_raw);
+        s.type = static_cast<OrganType>(type_raw);
     }
     return true;
 }
@@ -296,6 +326,8 @@ void write_traits(BinaryWriter& w, const PhysiologyTraits& t) {
     w.write_f32(t.diet);
     w.write_f32(t.toxin_resistance);
     w.write_f32(t.temp_preference);
+    w.write_f32(t.aquatic_terrestrial);
+    w.write_f32(t.buoyancy_bias);
     w.write_f32(t.base_r);
     w.write_f32(t.base_g);
     w.write_f32(t.base_b);
@@ -311,6 +343,8 @@ bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
     return r.read_finite_f32(t.diet) &&
            r.read_finite_f32(t.toxin_resistance) &&
            r.read_finite_f32(t.temp_preference) &&
+           r.read_finite_f32(t.aquatic_terrestrial) &&
+           r.read_finite_f32(t.buoyancy_bias) &&
            r.read_finite_f32(t.base_r) &&
            r.read_finite_f32(t.base_g) &&
            r.read_finite_f32(t.base_b) &&
@@ -564,14 +598,17 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
 }
 
 void write_actuators(BinaryWriter& w, const ActuatorState& a) {
-    w.write_f32(a.thrust);
+    w.write_f32(a.gait_drive);
     w.write_f32(a.turn);
+    w.write_f32(a.pitch_jump);
+    w.write_f32(a.limb_action);
     w.write_f32(a.ingest);
     w.write_f32(a.latch);
     w.write_f32(a.venom);
     w.write_f32(a.pheromone_emit[0]);
     w.write_f32(a.pheromone_emit[1]);
     w.write_f32(a.pheromone_emit[2]);
+    w.write_f32(a.color_shift);
     w.write_f32(a.color_shift_r);
     w.write_f32(a.color_shift_g);
     w.write_f32(a.color_shift_b);
@@ -583,34 +620,43 @@ void write_actuators(BinaryWriter& w, const ActuatorState& a) {
 }
 
 bool read_actuators(BinaryReader& r, ActuatorState& a) {
-    return r.read_finite_f32(a.thrust) &&
-           r.read_finite_f32(a.turn) &&
-           r.read_finite_f32(a.ingest) &&
-           r.read_finite_f32(a.latch) &&
-           r.read_finite_f32(a.venom) &&
-           r.read_finite_f32(a.pheromone_emit[0]) &&
-           r.read_finite_f32(a.pheromone_emit[1]) &&
-           r.read_finite_f32(a.pheromone_emit[2]) &&
-           r.read_finite_f32(a.color_shift_r) &&
-           r.read_finite_f32(a.color_shift_g) &&
-           r.read_finite_f32(a.color_shift_b) &&
-           r.read_finite_f32(a.color_glow) &&
-           r.read_bool(a.want_dormant) &&
-           r.read_bool(a.want_spore) &&
-           r.read_bool(a.want_reproduce_asexual) &&
-           r.read_bool(a.want_reproduce_sexual);
+    const bool ok =
+        r.read_finite_f32(a.gait_drive) &&
+        r.read_finite_f32(a.turn) &&
+        r.read_finite_f32(a.pitch_jump) &&
+        r.read_finite_f32(a.limb_action) &&
+        r.read_finite_f32(a.ingest) &&
+        r.read_finite_f32(a.latch) &&
+        r.read_finite_f32(a.venom) &&
+        r.read_finite_f32(a.pheromone_emit[0]) &&
+        r.read_finite_f32(a.pheromone_emit[1]) &&
+        r.read_finite_f32(a.pheromone_emit[2]) &&
+        r.read_finite_f32(a.color_shift) &&
+        r.read_finite_f32(a.color_shift_r) &&
+        r.read_finite_f32(a.color_shift_g) &&
+        r.read_finite_f32(a.color_shift_b) &&
+        r.read_finite_f32(a.color_glow) &&
+        r.read_bool(a.want_dormant) &&
+        r.read_bool(a.want_spore) &&
+        r.read_bool(a.want_reproduce_asexual) &&
+        r.read_bool(a.want_reproduce_sexual);
+    a.thrust = a.gait_drive;
+    return ok;
 }
 
 void write_body_state(BinaryWriter& w, const BodyState& b, uint8_t bp_count) {
-    const uint32_t n = std::min<uint32_t>(bp_count, kMaxBodyCells);
+    const uint32_t n = std::min<uint32_t>(bp_count, kMaxBodySegments);
     w.write_u32(b.grown_mask);
     w.write_u8(b.grown_count);
-    w.write_f32(b.cell_radius);
-    w.write_f32(b.com_x);
-    w.write_f32(b.com_y);
+    w.write_f32(b.com.x);
+    w.write_f32(b.com.y);
+    w.write_f32(b.com.z);
     w.write_f32(b.bounding_radius);
     w.write_f32(b.total_mass);
-    w.write_f32(b.total_inertia);
+    w.write_f32(b.inertia_diag.x);
+    w.write_f32(b.inertia_diag.y);
+    w.write_f32(b.inertia_diag.z);
+    w.write_f32(b.total_fin_area);
     w.write_f32(b.total_drag);
     w.write_f32(b.total_max_energy);
     w.write_f32(b.total_max_hp);
@@ -618,55 +664,50 @@ void write_body_state(BinaryWriter& w, const BodyState& b, uint8_t bp_count) {
     w.write_f32(b.total_upkeep);
     w.write_f32(b.living_biomass);
     w.write_f32(b.max_biomass);
-    for (uint32_t t = 0; t < kCellTypeCount; ++t) {
+    for (uint32_t t = 0; t < kOrganTypeCount; ++t) {
         w.write_u8(b.type_counts[t]);
     }
     for (uint32_t k = 0; k < n; ++k) {
-        w.write_f32(b.cell_hp[k]);
-        w.write_f32(b.cell_lx[k]);
-        w.write_f32(b.cell_ly[k]);
+        w.write_f32(b.segment_hp[k]);
     }
 }
 
 bool validate_entity_blueprint(const BodyBlueprint& bp) noexcept {
-    if (bp.count == 0U || bp.count > kMaxBodyCells) {
+    if (bp.count == 0U || bp.count > kMaxBodySegments) {
         return false;
     }
-    if (bp.cells[0].q != 0 || bp.cells[0].r != 0 ||
-        bp.cells[0].type != CellType::Core || bp.cells[0].orientation >= 6U) {
+    auto in_range = [](float v, float lo, float hi) noexcept {
+        return std::isfinite(v) && v >= lo && v <= hi;
+    };
+    const SegmentGene& root = bp.segments[0];
+    if (root.parent_idx != -1 || root.type != OrganType::Core || root.param >= 3U || root.gp_channel >= 3U ||
+        !in_range(root.length, kSegLengthMin, kSegLengthMax) ||
+        !in_range(root.radius_x, kSegRadiusMin, kSegRadiusMax) ||
+        !in_range(root.radius_y, kSegRadiusMin, kSegRadiusMax)) {
         return false;
     }
-    constexpr int kMaxHexDist = static_cast<int>(kMaxBodyCells) - 1;
     for (uint32_t i = 1; i < bp.count; ++i) {
-        const CellGene& g = bp.cells[i];
-        if (g.type == CellType::Core || static_cast<uint8_t>(g.type) >= kCellTypeCount ||
-            g.orientation >= 6U || (g.q == 0 && g.r == 0) ||
-            hex_distance(0, 0, g.q, g.r) > kMaxHexDist) {
+        const SegmentGene& s = bp.segments[i];
+        if (s.type == OrganType::Core || static_cast<uint8_t>(s.type) >= kOrganTypeCount ||
+            s.param >= 3U || s.gp_channel >= 3U ||
+            s.parent_idx < 0 || static_cast<uint32_t>(s.parent_idx) >= i ||
+            !in_range(s.attach_u, kSegAttachUMin, kSegAttachUMax) ||
+            !std::isfinite(s.attach_yaw) ||
+            !in_range(s.attach_pitch, kSegAttachPitchMin, kSegAttachPitchMax) ||
+            !in_range(s.length, kSegLengthMin, kSegLengthMax) ||
+            !in_range(s.radius_x, kSegRadiusMin, kSegRadiusMax) ||
+            !in_range(s.radius_y, kSegRadiusMin, kSegRadiusMax) ||
+            !in_range(s.rest_pitch, kSegRestPitchMin, kSegRestPitchMax) ||
+            !in_range(s.rest_yaw, kSegRestYawMin, kSegRestYawMax) ||
+            !in_range(s.cpg_amp_pitch, -kSegCpgAmpMax, kSegCpgAmpMax) ||
+            !in_range(s.cpg_amp_yaw, -kSegCpgAmpMax, kSegCpgAmpMax) ||
+            !in_range(s.cpg_freq_mult, kSegCpgFreqMin, kSegCpgFreqMax) ||
+            !std::isfinite(s.cpg_phase) || !std::isfinite(s.cpg_mirror_phase) ||
+            !in_range(s.cpg_water_scale, kSegCpgWaterScaleMin, kSegCpgWaterScaleMax)) {
             return false;
         }
-        for (uint32_t j = 0; j < i; ++j) {
-            if (bp.cells[j].q == g.q && bp.cells[j].r == g.r) {
-                return false;
-            }
-        }
     }
-    // Verify BFS connectivity from Core (0, 0).
-    std::array<uint8_t, kMaxBodyCells> visited{};
-    std::array<uint32_t, kMaxBodyCells> queue{};
-    uint32_t head = 0, tail = 0;
-    visited[0] = 1U;
-    queue[tail++] = 0U;
-    while (head < tail) {
-        const uint32_t cur = queue[head++];
-        for (uint32_t j = 1; j < bp.count; ++j) {
-            if (visited[j] == 0U &&
-                hex_are_adjacent(bp.cells[cur].q, bp.cells[cur].r, bp.cells[j].q, bp.cells[j].r)) {
-                visited[j] = 1U;
-                queue[tail++] = j;
-            }
-        }
-    }
-    return tail == bp.count;
+    return true;
 }
 
 bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
@@ -676,6 +717,8 @@ bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
     return in_range(t.diet, 0.0f, 1.0f) &&
            in_range(t.toxin_resistance, 0.0f, 1.0f) &&
            in_range(t.temp_preference, -30.0f, 70.0f) &&
+           in_range(t.aquatic_terrestrial, 0.0f, 1.0f) &&
+           in_range(t.buoyancy_bias, -1.0f, 1.0f) &&
            in_range(t.base_r, 0.0f, 1.0f) &&
            in_range(t.base_g, 0.0f, 1.0f) &&
            in_range(t.base_b, 0.0f, 1.0f) &&
@@ -689,16 +732,19 @@ bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
 
 bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
     b = BodyState{};
-    const uint32_t n = std::min<uint32_t>(bp_count, kMaxBodyCells);
+    const uint32_t n = std::min<uint32_t>(bp_count, kMaxBodySegments);
     bool ok =
         r.read_u32(b.grown_mask) &&
-        r.read_u8(b.grown_count) && b.grown_count <= kMaxBodyCells &&
-        r.read_finite_f32(b.cell_radius) && b.cell_radius > 0.0f &&
-        r.read_finite_f32(b.com_x) &&
-        r.read_finite_f32(b.com_y) &&
+        r.read_u8(b.grown_count) && b.grown_count <= kMaxBodySegments &&
+        r.read_finite_f32(b.com.x) &&
+        r.read_finite_f32(b.com.y) &&
+        r.read_finite_f32(b.com.z) &&
         r.read_finite_f32(b.bounding_radius) && b.bounding_radius > 0.0f &&
         r.read_finite_f32(b.total_mass) && b.total_mass > 0.0f &&
-        r.read_finite_f32(b.total_inertia) && b.total_inertia > 0.0f &&
+        r.read_finite_f32(b.inertia_diag.x) && b.inertia_diag.x > 0.0f &&
+        r.read_finite_f32(b.inertia_diag.y) && b.inertia_diag.y > 0.0f &&
+        r.read_finite_f32(b.inertia_diag.z) && b.inertia_diag.z > 0.0f &&
+        r.read_finite_f32(b.total_fin_area) && b.total_fin_area >= 0.0f &&
         r.read_finite_f32(b.total_drag) && b.total_drag >= 0.0f &&
         r.read_finite_f32(b.total_max_energy) && b.total_max_energy > 0.0f &&
         r.read_finite_f32(b.total_max_hp) && b.total_max_hp > 0.0f &&
@@ -707,13 +753,12 @@ bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
         r.read_finite_f32(b.living_biomass) && b.living_biomass >= 0.0f &&
         r.read_finite_f32(b.max_biomass) && b.max_biomass >= 0.0f;
     if (!ok) return false;
-    for (uint32_t t = 0; t < kCellTypeCount; ++t) {
+    b.total_inertia = b.inertia_diag.z;
+    for (uint32_t t = 0; t < kOrganTypeCount; ++t) {
         if (!r.read_u8(b.type_counts[t])) return false;
     }
     for (uint32_t k = 0; k < n; ++k) {
-        if (!r.read_finite_f32(b.cell_hp[k]) || b.cell_hp[k] < 0.0f ||
-            !r.read_finite_f32(b.cell_lx[k]) ||
-            !r.read_finite_f32(b.cell_ly[k])) {
+        if (!r.read_finite_f32(b.segment_hp[k]) || b.segment_hp[k] < 0.0f) {
             return false;
         }
     }
@@ -811,10 +856,17 @@ struct WorldPersistenceAccess {
 
             w.write_f32(p.x[i]);
             w.write_f32(p.y[i]);
-            w.write_f32(p.angle[i]);
+            w.write_f32(p.z[i]);
+            w.write_f32(p.yaw[i]);
+            w.write_f32(p.pitch[i]);
+            w.write_f32(p.roll[i]);
             w.write_f32(p.vx[i]);
             w.write_f32(p.vy[i]);
-            w.write_f32(p.omega[i]);
+            w.write_f32(p.vz[i]);
+            w.write_f32(p.omega_yaw[i]);
+            w.write_f32(p.omega_pitch[i]);
+            w.write_f32(p.omega_roll[i]);
+            w.write_f32(p.gait_phase[i]);
             w.write_f32(p.radius[i]);
             w.write_f32(p.mass[i]);
             w.write_f32(p.inertia[i]);
@@ -826,6 +878,9 @@ struct WorldPersistenceAccess {
             w.write_f32(p.max_hp[i]);
             w.write_f32(p.biomass[i]);
             w.write_f32(p.toxin_load[i]);
+            w.write_f32(p.oxygen[i]);
+            w.write_f32(p.hydration[i]);
+            w.write_f32(p.limb_contact_frac[i]);
             w.write_f32(p.color_r[i]);
             w.write_f32(p.color_g[i]);
             w.write_f32(p.color_b[i]);
@@ -846,6 +901,7 @@ struct WorldPersistenceAccess {
             w.write_u8(p.latch_host_cell[i]);
             w.write_f32(p.latch_anchor_x[i]);
             w.write_f32(p.latch_anchor_y[i]);
+            w.write_f32(p.latch_anchor_z[i]);
         }
 
         // 4. FieldGrid state
@@ -1005,10 +1061,17 @@ struct WorldPersistenceAccess {
                 r.read_u8(p.touched_entity[i]) && p.touched_entity[i] <= 1U &&
                 r.read_finite_f32(p.x[i]) && p.x[i] >= 0.0f && p.x[i] <= cfg.world_width &&
                 r.read_finite_f32(p.y[i]) && p.y[i] >= 0.0f && p.y[i] <= cfg.world_height &&
-                r.read_finite_f32(p.angle[i]) &&
+                r.read_finite_f32(p.z[i]) &&
+                r.read_finite_f32(p.yaw[i]) &&
+                r.read_finite_f32(p.pitch[i]) &&
+                r.read_finite_f32(p.roll[i]) &&
                 r.read_finite_f32(p.vx[i]) &&
                 r.read_finite_f32(p.vy[i]) &&
-                r.read_finite_f32(p.omega[i]) &&
+                r.read_finite_f32(p.vz[i]) &&
+                r.read_finite_f32(p.omega_yaw[i]) &&
+                r.read_finite_f32(p.omega_pitch[i]) &&
+                r.read_finite_f32(p.omega_roll[i]) &&
+                r.read_finite_f32(p.gait_phase[i]) &&
                 r.read_finite_f32(p.radius[i]) && p.radius[i] > 0.0f &&
                 r.read_finite_f32(p.mass[i]) && p.mass[i] > 0.0f &&
                 r.read_finite_f32(p.inertia[i]) && p.inertia[i] > 0.0f &&
@@ -1019,6 +1082,9 @@ struct WorldPersistenceAccess {
                 r.read_finite_f32(p.max_hp[i]) && p.max_hp[i] > 0.0f &&
                 r.read_finite_f32(p.biomass[i]) && p.biomass[i] >= 0.0f &&
                 r.read_finite_f32(p.toxin_load[i]) && p.toxin_load[i] >= 0.0f &&
+                r.read_finite_f32(p.oxygen[i]) && p.oxygen[i] >= 0.0f && p.oxygen[i] <= 1.0f &&
+                r.read_finite_f32(p.hydration[i]) && p.hydration[i] >= 0.0f && p.hydration[i] <= 1.0f &&
+                r.read_finite_f32(p.limb_contact_frac[i]) && p.limb_contact_frac[i] >= 0.0f && p.limb_contact_frac[i] <= 1.0f &&
                 r.read_finite_f32(p.color_r[i]) &&
                 r.read_finite_f32(p.color_g[i]) &&
                 r.read_finite_f32(p.color_b[i]);
@@ -1046,15 +1112,42 @@ struct WorldPersistenceAccess {
                 static_cast<uint32_t>(std::popcount(p.body[i].grown_mask)) != static_cast<uint32_t>(p.body[i].grown_count)) {
                 return fail("Corrupt entity grown_mask/grown_count invariants in .ccworld");
             }
-            std::array<uint8_t, kCellTypeCount> expected_counts{};
+            std::array<uint8_t, kOrganTypeCount> expected_counts{};
             for (uint32_t k = 0; k < p.blueprint[i].count; ++k) {
-                if (p.body[i].is_cell_grown(k)) {
-                    ++expected_counts[static_cast<uint8_t>(p.blueprint[i].cells[k].type)];
+                if (p.body[i].is_segment_grown(k)) {
+                    ++expected_counts[static_cast<uint8_t>(p.blueprint[i].segments[k].type)];
                 }
             }
             if (p.body[i].type_counts != expected_counts) {
                 return fail("Corrupt entity body type_counts mismatch in .ccworld");
             }
+            // Re-evaluate deterministic rest-pose local geometry while preserving serialized physical scalars & 3D inertia.
+            const float saved_total_drag = p.body[i].total_drag;
+            const float saved_mass = p.body[i].total_mass;
+            const Vec3 saved_inertia_diag = p.body[i].inertia_diag;
+            const float saved_inertia = p.body[i].total_inertia;
+            const float saved_max_e = p.body[i].total_max_energy;
+            const float saved_max_hp = p.body[i].total_max_hp;
+            const float saved_hp = p.body[i].total_hp;
+            const float saved_bound = p.body[i].bounding_radius;
+            const float saved_bio = p.body[i].living_biomass;
+            const float saved_max_bio = p.body[i].max_biomass;
+            (void)recompute_body_physics(p.body[i], p.blueprint[i], cfg.linear_drag);
+            p.body[i].total_drag = saved_total_drag;
+            p.body[i].total_mass = saved_mass;
+            p.body[i].inertia_diag = saved_inertia_diag;
+            p.body[i].total_inertia = saved_inertia;
+            p.body[i].total_max_energy = saved_max_e;
+            p.body[i].total_max_hp = saved_max_hp;
+            p.body[i].total_hp = saved_hp;
+            p.body[i].bounding_radius = saved_bound;
+            p.body[i].living_biomass = saved_bio;
+            p.body[i].max_biomass = saved_max_bio;
+            p.inv_inertia_3d[i] = {
+                1.0f / std::max(p.body[i].inertia_diag.x, 1e-4f),
+                1.0f / std::max(p.body[i].inertia_diag.y, 1e-4f),
+                1.0f / std::max(p.body[i].inertia_diag.z, 1e-4f)
+            };
             for (float& m : p.brain_mem[i]) {
                 if (!r.read_finite_f32(m)) {
                     return fail("Invalid brain memory register in .ccworld");
@@ -1068,17 +1161,18 @@ struct WorldPersistenceAccess {
             if (!r.read_u8(lt_raw) || lt_raw > 2U ||
                 !r.read_u32(p.latch_target[i].slot) ||
                 !r.read_u32(p.latch_target[i].generation) ||
-                !r.read_u8(p.latch_local_cell[i]) || p.latch_local_cell[i] >= kMaxBodyCells ||
-                !r.read_u8(p.latch_host_cell[i]) || p.latch_host_cell[i] >= kMaxBodyCells ||
+                !r.read_u8(p.latch_local_cell[i]) || p.latch_local_cell[i] >= kMaxBodySegments ||
+                !r.read_u8(p.latch_host_cell[i]) || p.latch_host_cell[i] >= kMaxBodySegments ||
                 !r.read_finite_f32(p.latch_anchor_x[i]) ||
-                !r.read_finite_f32(p.latch_anchor_y[i])) {
+                !r.read_finite_f32(p.latch_anchor_y[i]) ||
+                !r.read_finite_f32(p.latch_anchor_z[i])) {
                 return fail("Invalid latch state in .ccworld");
             }
             p.latch_type[i] = static_cast<LatchType>(lt_raw);
             if (p.latch_type[i] != LatchType::None) {
                 if (p.latch_local_cell[i] >= p.blueprint[i].count ||
-                    !p.body[i].is_cell_grown(p.latch_local_cell[i]) ||
-                    p.blueprint[i].cells[p.latch_local_cell[i]].type != CellType::Grip) {
+                    !p.body[i].is_segment_grown(p.latch_local_cell[i]) ||
+                    p.blueprint[i].segments[p.latch_local_cell[i]].type != OrganType::Grip) {
                     return fail("Invalid active latch_local_cell in .ccworld");
                 }
             }

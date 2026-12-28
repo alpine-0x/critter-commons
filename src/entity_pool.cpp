@@ -16,8 +16,8 @@ namespace {
     return (std::isfinite(v) && v > min_val) ? v : min_val;
 }
 
-[[nodiscard]] inline float sanitize_clamp(float v, float lo, float hi) noexcept {
-    return std::isfinite(v) ? std::clamp(v, lo, hi) : lo;
+[[nodiscard]] inline float sanitize_clamp(float v, float lo, float hi, float fallback) noexcept {
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
 }
 
 } // namespace
@@ -42,15 +42,23 @@ void EntityPool::init(uint32_t capacity) {
 
     x.assign(capacity, 0.0f);
     y.assign(capacity, 0.0f);
-    angle.assign(capacity, 0.0f);
+    z.assign(capacity, 0.0f);
+    yaw.assign(capacity, 0.0f);
+    pitch.assign(capacity, 0.0f);
+    roll.assign(capacity, 0.0f);
     vx.assign(capacity, 0.0f);
     vy.assign(capacity, 0.0f);
-    omega.assign(capacity, 0.0f);
+    vz.assign(capacity, 0.0f);
+    omega_yaw.assign(capacity, 0.0f);
+    omega_pitch.assign(capacity, 0.0f);
+    omega_roll.assign(capacity, 0.0f);
+    gait_phase.assign(capacity, 0.0f);
     radius.assign(capacity, 1.0f);
     mass.assign(capacity, 1.0f);
     inv_mass.assign(capacity, 1.0f);
     inertia.assign(capacity, 1.0f);
     inv_inertia.assign(capacity, 1.0f);
+    inv_inertia_3d.assign(capacity, Vec3{1.0f, 1.0f, 1.0f});
     drag.assign(capacity, 1.0f);
 
     energy.assign(capacity, 0.0f);
@@ -59,6 +67,9 @@ void EntityPool::init(uint32_t capacity) {
     max_hp.assign(capacity, 1.0f);
     biomass.assign(capacity, 0.0f);
     toxin_load.assign(capacity, 0.0f);
+    oxygen.assign(capacity, 1.0f);
+    hydration.assign(capacity, 1.0f);
+    limb_contact_frac.assign(capacity, 0.0f);
     color_r.assign(capacity, 0.0f);
     color_g.assign(capacity, 0.0f);
     color_b.assign(capacity, 0.0f);
@@ -76,16 +87,22 @@ void EntityPool::init(uint32_t capacity) {
     latch_host_cell.assign(capacity, 0U);
     latch_anchor_x.assign(capacity, 0.0f);
     latch_anchor_y.assign(capacity, 0.0f);
+    latch_anchor_z.assign(capacity, 0.0f);
 
     force_x.assign(capacity, 0.0f);
     force_y.assign(capacity, 0.0f);
-    torque.assign(capacity, 0.0f);
+    force_z.assign(capacity, 0.0f);
+    torque_yaw.assign(capacity, 0.0f);
+    torque_pitch.assign(capacity, 0.0f);
+    torque_roll.assign(capacity, 0.0f);
     muscle_energy_burn.assign(capacity, 0.0f);
     sensed_sunlight.assign(capacity, 0.0f);
     sensed_temperature.assign(capacity, 0.0f);
     sensed_nutrient.assign(capacity, 0.0f);
     sensed_plant.assign(capacity, 0.0f);
     sensed_detritus.assign(capacity, 0.0f);
+    sensed_water_depth.assign(capacity, 0.0f);
+    sensed_slope_fwd.assign(capacity, 0.0f);
     sensed_flow_x.assign(capacity, 0.0f);
     sensed_flow_y.assign(capacity, 0.0f);
     sensed_pheromone_0.assign(capacity, 0.0f);
@@ -136,6 +153,9 @@ void EntityPool::sync_body_scalars(uint32_t idx) noexcept {
     const BodyState& b = body[idx];
     const float safe_r = sanitize_min(b.bounding_radius, 0.1f);
     const float safe_m = sanitize_min(b.total_mass, 1e-4f);
+    const float safe_ix = sanitize_min(b.inertia_diag.x, 1e-4f);
+    const float safe_iy = sanitize_min(b.inertia_diag.y, 1e-4f);
+    const float safe_iz = sanitize_min(b.inertia_diag.z, 1e-4f);
     const float safe_i = sanitize_min(b.total_inertia, 1e-4f);
     const float safe_max_e = sanitize_min(b.total_max_energy, 1e-4f);
     const float safe_max_hp = sanitize_min(b.total_max_hp, 1e-4f);
@@ -145,11 +165,12 @@ void EntityPool::sync_body_scalars(uint32_t idx) noexcept {
     inv_mass[idx] = 1.0f / safe_m;
     inertia[idx] = safe_i;
     inv_inertia[idx] = 1.0f / safe_i;
+    inv_inertia_3d[idx] = {1.0f / safe_ix, 1.0f / safe_iy, 1.0f / safe_iz};
     drag[idx] = sanitize_min(b.total_drag, 0.0f);
     max_energy[idx] = safe_max_e;
-    energy[idx] = std::clamp(energy[idx], 0.0f, safe_max_e);
+    energy[idx] = sanitize_clamp(energy[idx], 0.0f, safe_max_e, 0.0f);
     max_hp[idx] = safe_max_hp;
-    hp[idx] = std::clamp(b.total_hp, 0.0f, safe_max_hp);
+    hp[idx] = sanitize_clamp(b.total_hp, 0.0f, safe_max_hp, 0.0f);
 }
 
 EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
@@ -174,30 +195,36 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
 
     x[idx] = sanitize_finite(desc.x);
     y[idx] = sanitize_finite(desc.y);
-    angle[idx] = wrap_angle(desc.angle);
+    z[idx] = sanitize_finite(desc.z);
+    yaw[idx] = wrap_angle(desc.yaw);
+    pitch[idx] = sanitize_clamp(desc.pitch, -1.45f, 1.45f, 0.0f);
+    roll[idx] = wrap_angle(desc.roll);
     vx[idx] = sanitize_finite(desc.vx);
     vy[idx] = sanitize_finite(desc.vy);
-    omega[idx] = sanitize_finite(desc.omega);
+    vz[idx] = sanitize_finite(desc.vz);
+    omega_yaw[idx] = sanitize_finite(desc.omega_yaw);
+    omega_pitch[idx] = sanitize_finite(desc.omega_pitch);
+    omega_roll[idx] = sanitize_finite(desc.omega_roll);
+    gait_phase[idx] = wrap_angle(desc.gait_phase);
 
     traits[idx] = sanitize_traits(desc.traits);
     if (!desc.use_traits_color) {
-        traits[idx].base_r = sanitize_clamp(desc.color_r, 0.0f, 1.0f);
-        traits[idx].base_g = sanitize_clamp(desc.color_g, 0.0f, 1.0f);
-        traits[idx].base_b = sanitize_clamp(desc.color_b, 0.0f, 1.0f);
+        traits[idx].base_r = sanitize_clamp(desc.color_r, 0.0f, 1.0f, 0.3f);
+        traits[idx].base_g = sanitize_clamp(desc.color_g, 0.0f, 1.0f, 0.8f);
+        traits[idx].base_b = sanitize_clamp(desc.color_b, 0.0f, 1.0f, 0.4f);
     }
 
     if (desc.use_blueprint) {
         blueprint[idx] = sanitize_blueprint(desc.blueprint);
-        const float c_rad = sanitize_min(desc.cell_radius, 0.5f);
         const float d_scale = sanitize_min(desc.drag_scale, 0.0f);
-        init_body_state(body[idx], blueprint[idx], desc.initial_grown_cells, c_rad, d_scale);
+        init_body_state(body[idx], blueprint[idx], desc.initial_grown_segments, d_scale);
 
         const float safe_max_e = sanitize_min(body[idx].total_max_energy, 1e-4f);
         max_energy[idx] = safe_max_e;
         if (std::isfinite(desc.initial_energy_ratio) && desc.initial_energy_ratio >= 0.0f) {
-            energy[idx] = sanitize_clamp(safe_max_e * desc.initial_energy_ratio, 0.0f, safe_max_e);
+            energy[idx] = sanitize_clamp(safe_max_e * desc.initial_energy_ratio, 0.0f, safe_max_e, 0.0f);
         } else {
-            energy[idx] = sanitize_clamp(desc.energy, 0.0f, safe_max_e);
+            energy[idx] = sanitize_clamp(desc.energy, 0.0f, safe_max_e, 0.0f);
         }
 
         sync_body_scalars(idx);
@@ -207,7 +234,7 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     } else {
         BodyBlueprint single{};
         single.count = 1;
-        single.cells[0] = {0, 0, CellType::Core, 0, 0};
+        single.segments[0] = sanitize_segment(SegmentGene{}, true);
         blueprint[idx] = single;
 
         const float safe_radius = sanitize_min(desc.radius, 0.1f);
@@ -216,24 +243,29 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
         const float safe_drag = sanitize_min(desc.drag, 0.0f);
         const float safe_max_e = sanitize_min(desc.max_energy, 1e-4f);
         const float safe_max_hp = sanitize_min(desc.max_hp, 1e-4f);
-        const float safe_hp = sanitize_clamp(desc.hp, 0.0f, safe_max_hp);
+        const float safe_hp = sanitize_clamp(desc.hp, 0.0f, safe_max_hp, 0.0f);
 
         BodyState b{};
-        b.cell_radius = safe_radius;
         b.grown_mask = 1U;
         b.grown_count = 1U;
-        b.cell_hp[0] = safe_hp;
+        b.segment_hp[0] = safe_hp;
         b.bounding_radius = safe_radius;
         b.total_mass = safe_mass;
+        b.inertia_diag = {safe_inertia, safe_inertia, safe_inertia};
         b.total_inertia = safe_inertia;
+        b.total_fin_area = segment_fin_area(single.segments[0]);
         b.total_drag = safe_drag;
         b.total_max_energy = safe_max_e;
         b.total_max_hp = safe_max_hp;
         b.total_hp = safe_hp;
-        b.total_upkeep = cell_spec(CellType::Core).basal_upkeep;
+        b.total_upkeep = organ_spec(OrganType::Core).basal_upkeep;
         b.living_biomass = sanitize_min(desc.biomass, 0.0f);
         b.max_biomass = std::max(2.5f, b.living_biomass + 1.5f);
-        b.type_counts[static_cast<uint8_t>(CellType::Core)] = 1U;
+        b.type_counts[static_cast<uint8_t>(OrganType::Core)] = 1U;
+        const float half_l = 0.5f * single.segments[0].length;
+        b.poses[0].local_joint = {-half_l, 0.0f, 0.0f};
+        b.poses[0].local_tip = {half_l, 0.0f, 0.0f};
+        b.poses[0].local_orient = Quat::identity();
         body[idx] = b;
 
         radius[idx] = safe_radius;
@@ -241,15 +273,19 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
         inv_mass[idx] = 1.0f / safe_mass;
         inertia[idx] = safe_inertia;
         inv_inertia[idx] = 1.0f / safe_inertia;
+        inv_inertia_3d[idx] = {1.0f / safe_inertia, 1.0f / safe_inertia, 1.0f / safe_inertia};
         drag[idx] = safe_drag;
         max_energy[idx] = safe_max_e;
-        energy[idx] = sanitize_clamp(desc.energy, 0.0f, safe_max_e);
+        energy[idx] = sanitize_clamp(desc.energy, 0.0f, safe_max_e, 0.0f);
         max_hp[idx] = safe_max_hp;
         hp[idx] = safe_hp;
         biomass[idx] = sanitize_min(desc.biomass, 0.0f);
     }
 
     toxin_load[idx] = 0.0f;
+    oxygen[idx] = sanitize_clamp(desc.oxygen, 0.0f, 1.0f, 1.0f);
+    hydration[idx] = sanitize_clamp(desc.hydration, 0.0f, 1.0f, 1.0f);
+    limb_contact_frac[idx] = 0.0f;
     color_r[idx] = traits[idx].base_r;
     color_g[idx] = traits[idx].base_g;
     color_b[idx] = traits[idx].base_b;
@@ -270,16 +306,22 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     latch_host_cell[idx] = 0U;
     latch_anchor_x[idx] = 0.0f;
     latch_anchor_y[idx] = 0.0f;
+    latch_anchor_z[idx] = 0.0f;
 
     force_x[idx] = 0.0f;
     force_y[idx] = 0.0f;
-    torque[idx] = 0.0f;
+    force_z[idx] = 0.0f;
+    torque_yaw[idx] = 0.0f;
+    torque_pitch[idx] = 0.0f;
+    torque_roll[idx] = 0.0f;
     muscle_energy_burn[idx] = 0.0f;
     sensed_sunlight[idx] = 0.0f;
     sensed_temperature[idx] = 0.0f;
     sensed_nutrient[idx] = 0.0f;
     sensed_plant[idx] = 0.0f;
     sensed_detritus[idx] = 0.0f;
+    sensed_water_depth[idx] = 0.0f;
+    sensed_slope_fwd[idx] = 0.0f;
     sensed_flow_x[idx] = 0.0f;
     sensed_flow_y[idx] = 0.0f;
     sensed_pheromone_0[idx] = 0.0f;
@@ -369,15 +411,23 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
 
     x[dst] = x[src];
     y[dst] = y[src];
-    angle[dst] = angle[src];
+    z[dst] = z[src];
+    yaw[dst] = yaw[src];
+    pitch[dst] = pitch[src];
+    roll[dst] = roll[src];
     vx[dst] = vx[src];
     vy[dst] = vy[src];
-    omega[dst] = omega[src];
+    vz[dst] = vz[src];
+    omega_yaw[dst] = omega_yaw[src];
+    omega_pitch[dst] = omega_pitch[src];
+    omega_roll[dst] = omega_roll[src];
+    gait_phase[dst] = gait_phase[src];
     radius[dst] = radius[src];
     mass[dst] = mass[src];
     inv_mass[dst] = inv_mass[src];
     inertia[dst] = inertia[src];
     inv_inertia[dst] = inv_inertia[src];
+    inv_inertia_3d[dst] = inv_inertia_3d[src];
     drag[dst] = drag[src];
 
     energy[dst] = energy[src];
@@ -386,6 +436,9 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     max_hp[dst] = max_hp[src];
     biomass[dst] = biomass[src];
     toxin_load[dst] = toxin_load[src];
+    oxygen[dst] = oxygen[src];
+    hydration[dst] = hydration[src];
+    limb_contact_frac[dst] = limb_contact_frac[src];
     color_r[dst] = color_r[src];
     color_g[dst] = color_g[src];
     color_b[dst] = color_b[src];
@@ -403,16 +456,22 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     latch_host_cell[dst] = latch_host_cell[src];
     latch_anchor_x[dst] = latch_anchor_x[src];
     latch_anchor_y[dst] = latch_anchor_y[src];
+    latch_anchor_z[dst] = latch_anchor_z[src];
 
     force_x[dst] = force_x[src];
     force_y[dst] = force_y[src];
-    torque[dst] = torque[src];
+    force_z[dst] = force_z[src];
+    torque_yaw[dst] = torque_yaw[src];
+    torque_pitch[dst] = torque_pitch[src];
+    torque_roll[dst] = torque_roll[src];
     muscle_energy_burn[dst] = muscle_energy_burn[src];
     sensed_sunlight[dst] = sensed_sunlight[src];
     sensed_temperature[dst] = sensed_temperature[src];
     sensed_nutrient[dst] = sensed_nutrient[src];
     sensed_plant[dst] = sensed_plant[src];
     sensed_detritus[dst] = sensed_detritus[src];
+    sensed_water_depth[dst] = sensed_water_depth[src];
+    sensed_slope_fwd[dst] = sensed_slope_fwd[src];
     sensed_flow_x[dst] = sensed_flow_x[src];
     sensed_flow_y[dst] = sensed_flow_y[src];
     sensed_pheromone_0[dst] = sensed_pheromone_0[src];

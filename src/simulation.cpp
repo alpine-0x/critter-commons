@@ -123,22 +123,11 @@ void Simulation::spawn_initial_population() {
         }
     }
 
-    const std::array<BodyBlueprint, 6> archetypes = {{
-        make_autotroph_blueprint(),
-        make_grazer_blueprint(),
-        make_predator_blueprint(),
-        make_armored_scavenger_blueprint(),
-        make_parasite_blueprint(),
-        make_anchored_filter_blueprint(),
-    }};
-    const std::array<GpProgram, 6> archetype_programs = {{
-        make_autotroph_program(),
-        make_grazer_program(),
-        make_predator_program(),
-        make_armored_scavenger_program(),
-        make_parasite_program(),
-        make_anchored_filter_program(),
-    }};
+    std::array<Genome, kArchetypeCount> archetypes{};
+    for (uint32_t a = 0; a < kArchetypeCount; ++a) {
+        archetypes[a] = make_archetype_genome(a);
+    }
+    const Genome aquatic_seed = make_aquatic_origin_seed_genome();
 
     for (uint32_t i = 0; i < config_.initial_entities; ++i) {
         float px = 0.0f;
@@ -171,104 +160,65 @@ void Simulation::spawn_initial_population() {
             py = (static_cast<float>(gy) + rng.uniform_f32(0.15f, 0.85f)) * fields_.cell_height();
         }
 
-        // Select primordial archetype weighted toward producers/grazers with predators, scavengers,
-        // parasites, and anchored filters all represented.
-        const uint32_t roll = rng.range_u32(20U);
+        const bool is_aquatic_origin = (config_.start_origin == StartOrigin::AquaticOrigin);
         uint32_t arch_idx = 0;
-        if (roll < 5U) {
-            arch_idx = 0; // Autotroph (25%)
-        } else if (roll < 11U) {
-            arch_idx = 1; // Grazer (30%)
-        } else if (roll < 14U) {
-            arch_idx = 2; // Predator (15%)
-        } else if (roll < 16U) {
-            arch_idx = 3; // Armored scavenger (10%)
-        } else if (roll < 18U) {
-            arch_idx = 4; // Parasite (10%)
-        } else {
-            arch_idx = 5; // Anchored filter (10%)
+        if (!is_aquatic_origin) {
+            const uint32_t roll = rng.range_u32(20U);
+            if (roll < 3U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticGrazer);
+            } else if (roll < 5U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticHunter);
+            } else if (roll < 8U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::KelpAutotroph);
+            } else if (roll < 11U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AmphibiousCrawler);
+            } else if (roll < 13U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::CoastalParasite);
+            } else if (roll < 16U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::QuadrupedGrazer);
+            } else if (roll < 18U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::RaptorialPredator);
+            } else {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::ArmoredScavenger);
+            }
         }
 
+        const Genome& chosen_g = is_aquatic_origin ? aquatic_seed : archetypes[arch_idx];
         const float ang = rng.uniform_f32(-kPi, kPi);
         const float init_speed = rng.uniform_f32(3.0f, 16.0f);
 
         EntitySpawnDesc desc{};
         desc.x = px;
         desc.y = py;
-        desc.angle = ang;
+        desc.z = fields_.sample_height(px, py);
+        desc.yaw = ang;
         desc.vx = std::cos(ang) * init_speed;
         desc.vy = std::sin(ang) * init_speed;
-        desc.omega = rng.uniform_f32(-0.4f, 0.4f);
-        desc.species_id = arch_idx + 1U;
+        desc.omega_yaw = rng.uniform_f32(-0.4f, 0.4f);
+        desc.species_id = is_aquatic_origin ? 1U : (arch_idx + 1U);
         desc.use_blueprint = true;
-        desc.blueprint = archetypes[arch_idx];
+        desc.blueprint = chosen_g.blueprint;
         desc.use_program = true;
-        desc.program = archetype_programs[arch_idx];
+        desc.program = chosen_g.program;
         desc.generation = 0U;
-        // Primordial seeds start with 2..4 cells grown and continue growing cell-by-cell.
-        desc.initial_grown_cells = std::min<uint32_t>(
-            desc.blueprint.count,
-            2U + rng.range_u32(3U)
+        desc.initial_grown_segments = std::clamp<uint32_t>(
+            (desc.blueprint.count + 1U) / 2U + rng.range_u32(3U),
+            2U,
+            desc.blueprint.count
         );
-        desc.cell_radius = config_.hex_cell_radius;
         desc.drag_scale = config_.linear_drag;
         desc.use_traits_color = true;
         desc.initial_energy_ratio = rng.uniform_f32(0.28f, 0.72f);
-        desc.biomass = 0.0f; // Auto-initialized to living body biomass.
+        desc.biomass = 0.0f;
 
-        PhysiologyTraits tr{};
+        PhysiologyTraits tr = chosen_g.traits;
         tr.temp_preference = config_.base_temperature + rng.uniform_f32(-6.0f, 6.0f);
-        tr.growth_energy_ratio = 0.62f;
-        tr.spore_energy_ratio = 0.72f;
-        tr.repro_energy_ratio = 0.78f;
-        tr.offspring_energy_share = 0.42f;
         tr.mating_preference = rng.uniform_f32(0.35f, 0.75f);
         tr.mutation_rate = rng.uniform_f32(0.05f, 0.12f);
-        switch (arch_idx) {
-            case 0: // Autotroph
-                tr.diet = 0.0f;
-                tr.toxin_resistance = 0.20f;
-                tr.base_r = rng.uniform_f32(0.15f, 0.30f);
-                tr.base_g = rng.uniform_f32(0.65f, 0.90f);
-                tr.base_b = rng.uniform_f32(0.25f, 0.45f);
-                break;
-            case 1: // Grazer
-                tr.diet = 0.10f;
-                tr.toxin_resistance = 0.15f;
-                tr.base_r = rng.uniform_f32(0.25f, 0.45f);
-                tr.base_g = rng.uniform_f32(0.70f, 0.92f);
-                tr.base_b = rng.uniform_f32(0.55f, 0.80f);
-                break;
-            case 2: // Predator
-                tr.diet = 0.92f;
-                tr.toxin_resistance = 0.40f;
-                tr.base_r = rng.uniform_f32(0.75f, 0.95f);
-                tr.base_g = rng.uniform_f32(0.20f, 0.35f);
-                tr.base_b = rng.uniform_f32(0.15f, 0.30f);
-                break;
-            case 3: // Armored Scavenger
-                tr.diet = 0.75f;
-                tr.toxin_resistance = 0.55f;
-                tr.base_r = rng.uniform_f32(0.55f, 0.72f);
-                tr.base_g = rng.uniform_f32(0.50f, 0.65f);
-                tr.base_b = rng.uniform_f32(0.35f, 0.50f);
-                break;
-            case 4: // Parasite
-                tr.diet = 0.80f;
-                tr.toxin_resistance = 0.45f;
-                tr.base_r = rng.uniform_f32(0.70f, 0.90f);
-                tr.base_g = rng.uniform_f32(0.20f, 0.40f);
-                tr.base_b = rng.uniform_f32(0.70f, 0.92f);
-                break;
-            default: // Anchored Filter
-                tr.diet = 0.25f;
-                tr.toxin_resistance = 0.30f;
-                tr.base_r = rng.uniform_f32(0.20f, 0.38f);
-                tr.base_g = rng.uniform_f32(0.55f, 0.75f);
-                tr.base_b = rng.uniform_f32(0.65f, 0.88f);
-                break;
-        }
-        desc.traits = tr;
+        tr.base_r = std::clamp(tr.base_r + rng.uniform_f32(-0.08f, 0.08f), 0.0f, 1.0f);
+        tr.base_g = std::clamp(tr.base_g + rng.uniform_f32(-0.08f, 0.08f), 0.0f, 1.0f);
+        tr.base_b = std::clamp(tr.base_b + rng.uniform_f32(-0.08f, 0.08f), 0.0f, 1.0f);
+        desc.traits = sanitize_traits(tr);
 
         (void)spawn_entity(desc);
     }
@@ -322,13 +272,32 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
 
     s[S_ENERGY] = pool_.energy[i] / std::max(pool_.max_energy[i], 1e-4f);
     s[S_HP] = pool_.hp[i] / std::max(pool_.max_hp[i], 1e-4f);
-    s[S_AGE] = std::min(100.0f, static_cast<float>(pool_.age_ticks[i]) / 3600.0f);
+    s[S_OXYGEN] = pool_.oxygen[i];
+    s[S_HYDRATION] = pool_.hydration[i];
     s[S_TOXIN] = std::min(5.0f, pool_.toxin_load[i] * 0.05f);
     s[S_SUN] = pool_.sensed_sunlight[i];
     s[S_TEMP_DIFF] = (pool_.sensed_temperature[i] - tr.temp_preference) * 0.05f;
     s[S_NUTRIENT] = pool_.sensed_nutrient[i];
     s[S_PLANT] = pool_.sensed_plant[i];
     s[S_DETRITUS] = pool_.sensed_detritus[i];
+
+    const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
+    const float wdepth = fields_.sample_water_depth(px, py) / depth_scale;
+    const float probe_x = px + cos_a * look_ahead;
+    const float probe_y = py + sin_a * look_ahead;
+    const bool wall_ahead = (config_.topology == Topology::Bounded) &&
+        (probe_x < 0.0f || probe_x >= config_.world_width ||
+         probe_y < 0.0f || probe_y >= config_.world_height);
+    const bool rock_ahead = wall_ahead || fields_.is_rock_at(probe_x, probe_y);
+    const float h_here = fields_.sample_height(px, py);
+    const float h_ahead = wall_ahead ? (h_here + look_ahead) : fields_.sample_height(probe_x, probe_y);
+    const float slope_fwd = (pool_.touched_rock[i] != 0U || rock_ahead)
+        ? 1.0f
+        : std::clamp((h_ahead - h_here) / std::max(look_ahead, 1.0f), -2.0f, 2.0f);
+    s[S_WATER_DEPTH] = std::clamp(wdepth, -2.0f, 2.0f);
+    s[S_SLOPE_FWD] = slope_fwd;
+    s[S_PITCH] = pool_.pitch[i];
+    s[S_LIMB_CONTACT] = pool_.limb_contact_frac[i];
 
     const float fx = pool_.sensed_flow_x[i];
     const float fy = pool_.sensed_flow_y[i];
@@ -338,31 +307,19 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
     s[S_PHERO0] = pool_.sensed_pheromone_0[i];
     s[S_PHERO1] = pool_.sensed_pheromone_1[i];
     s[S_PHERO2] = pool_.sensed_pheromone_2[i];
-
-    s[S_P0_FWD] = pgrad[0].x * cos_a + pgrad[0].y * sin_a;
     s[S_P0_LAT] = pgrad[0].x * lx_u + pgrad[0].y * ly_u;
-    s[S_P1_FWD] = pgrad[1].x * cos_a + pgrad[1].y * sin_a;
     s[S_P1_LAT] = pgrad[1].x * lx_u + pgrad[1].y * ly_u;
-    s[S_P2_FWD] = pgrad[2].x * cos_a + pgrad[2].y * sin_a;
-    s[S_P2_LAT] = pgrad[2].x * lx_u + pgrad[2].y * ly_u;
 
     s[S_VIS_DIST] = vis.distance;
     s[S_VIS_ANG] = vis.rel_angle / kPi;
+    s[S_VIS_PITCH] = vis.rel_pitch / (0.5f * kPi);
     s[S_VIS_R] = vis.color_r;
     s[S_VIS_G] = vis.color_g;
     s[S_VIS_B] = vis.color_b;
     s[S_VIS_CLASS] = static_cast<float>(vis.target_class);
 
-    const float probe_x = px + cos_a * look_ahead;
-    const float probe_y = py + sin_a * look_ahead;
-    const bool wall_ahead = (config_.topology == Topology::Bounded) &&
-        (probe_x < 0.0f || probe_x >= config_.world_width ||
-         probe_y < 0.0f || probe_y >= config_.world_height);
-    const bool rock_ahead = wall_ahead || fields_.is_rock_at(probe_x, probe_y);
-    s[S_TOUCH_ROCK] = (pool_.touched_rock[i] != 0U || rock_ahead) ? 1.0f : 0.0f;
     s[S_TOUCH_ENT] = (pool_.touched_entity[i] != 0U) ? 1.0f : 0.0f;
     s[S_LATCH] = static_cast<float>(pool_.latch_type[i]);
-    s[S_NEIGHBORS] = std::min(10.0f, static_cast<float>(pool_.neighbor_count[i]) * 0.125f);
 
     const float clk = static_cast<float>(pool_.age_ticks[i]) * 0.05f;
     s[S_CLOCK_SIN] = std::sin(clk);
@@ -401,7 +358,7 @@ VisionReading Simulation::compute_entity_vision(
     const float* radii = pool_.radius.data();
     const float px = xs[i];
     const float py = ys[i];
-    const float ang = pool_.angle[i];
+    const float ang = pool_.yaw[i];
     const float r_i = radii[i];
     const uint32_t bp_cnt_i = bp_i.count;
 
@@ -448,10 +405,12 @@ VisionReading Simulation::compute_entity_vision(
     const uint32_t fg_w = fields_.width();
 
     for (uint32_t k = 0; k < bp_cnt_i; ++k) {
-        if (!body_i.is_cell_grown(k) || bp_i.cells[k].type != CellType::Eye) {
+        if (!body_i.is_segment_grown(k) || bp_i.segments[k].type != OrganType::Eye) {
             continue;
         }
-        const Vec2 local_dir = hex_dir_unit(bp_i.cells[k].orientation);
+        const Vec3 lf = body_i.poses[k].local_orient.forward();
+        const float lxy_len = std::sqrt(lf.x * lf.x + lf.y * lf.y);
+        const Vec2 local_dir = (lxy_len > 1e-4f) ? Vec2{lf.x / lxy_len, lf.y / lxy_len} : Vec2{1.0f, 0.0f};
         const Vec2 world_dir = local_to_world_offset(local_dir.x, local_dir.y, cos_a, sin_a);
         const float ex = px + cell_wx_i[k];
         const float ey = py + cell_wy_i[k];
@@ -592,7 +551,7 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     }
     const float px = pool_.x[dense_idx];
     const float py = pool_.y[dense_idx];
-    const float ang = pool_.angle[dense_idx];
+    const float ang = pool_.yaw[dense_idx];
     const float cos_a = std::cos(ang);
     const float sin_a = std::sin(ang);
     const float lx_u = -sin_a;
@@ -601,13 +560,14 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
 
     // Sample live environmental fields, neighbor count, and Eye vision without mutating pool_
     // so live GP inspection works identically before step(), after step(), and right after .ccworld reload.
-    std::array<float, kMaxBodyCells> cell_wx{};
-    std::array<float, kMaxBodyCells> cell_wy{};
+    std::array<float, kMaxBodySegments> cell_wx{};
+    std::array<float, kMaxBodySegments> cell_wy{};
     const BodyBlueprint& bp = pool_.blueprint[dense_idx];
     const BodyState& body = pool_.body[dense_idx];
     for (uint32_t a = 0; a < bp.count; ++a) {
-        if (body.is_cell_grown(a)) {
-            const Vec2 w = local_to_world_offset(body.cell_lx[a], body.cell_ly[a], cos_a, sin_a);
+        if (body.is_segment_grown(a)) {
+            const Vec3 lm = body.poses[a].local_mid();
+            const Vec2 w = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
             cell_wx[a] = w.x;
             cell_wy[a] = w.y;
         }
@@ -645,41 +605,49 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     std::array<float, kGpSensorCount> sensors{};
     sensors[S_ENERGY] = pool_.energy[dense_idx] / std::max(pool_.max_energy[dense_idx], 1e-4f);
     sensors[S_HP] = pool_.hp[dense_idx] / std::max(pool_.max_hp[dense_idx], 1e-4f);
-    sensors[S_AGE] = std::min(100.0f, static_cast<float>(pool_.age_ticks[dense_idx]) / 3600.0f);
+    sensors[S_OXYGEN] = pool_.oxygen[dense_idx];
+    sensors[S_HYDRATION] = pool_.hydration[dense_idx];
     sensors[S_TOXIN] = std::min(5.0f, pool_.toxin_load[dense_idx] * 0.05f);
     sensors[S_SUN] = fields_.sample_sunlight(px, py);
     sensors[S_TEMP_DIFF] = (fields_.sample_temperature(px, py) - tr.temp_preference) * 0.05f;
     sensors[S_NUTRIENT] = fields_.sample_nutrient(px, py);
     sensors[S_PLANT] = fields_.sample_plant(px, py);
     sensors[S_DETRITUS] = fields_.sample_detritus(px, py);
-    sensors[S_FLOW_FWD] = (flow.x * cos_a + flow.y * sin_a) * 0.05f;
-    sensors[S_FLOW_LAT] = (flow.x * lx_u + flow.y * ly_u) * 0.05f;
-    sensors[S_PHERO0] = fields_.sample_pheromone(0, px, py);
-    sensors[S_PHERO1] = fields_.sample_pheromone(1, px, py);
-    sensors[S_PHERO2] = fields_.sample_pheromone(2, px, py);
-    sensors[S_P0_FWD] = pgrad[0].x * cos_a + pgrad[0].y * sin_a;
-    sensors[S_P0_LAT] = pgrad[0].x * lx_u + pgrad[0].y * ly_u;
-    sensors[S_P1_FWD] = pgrad[1].x * cos_a + pgrad[1].y * sin_a;
-    sensors[S_P1_LAT] = pgrad[1].x * lx_u + pgrad[1].y * ly_u;
-    sensors[S_P2_FWD] = pgrad[2].x * cos_a + pgrad[2].y * sin_a;
-    sensors[S_P2_LAT] = pgrad[2].x * lx_u + pgrad[2].y * ly_u;
-    sensors[S_VIS_DIST] = vis.distance;
-    sensors[S_VIS_ANG] = vis.rel_angle / kPi;
-    sensors[S_VIS_R] = vis.color_r;
-    sensors[S_VIS_G] = vis.color_g;
-    sensors[S_VIS_B] = vis.color_b;
-    sensors[S_VIS_CLASS] = static_cast<float>(vis.target_class);
 
+    const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
     const float probe_x = px + cos_a * look_ahead;
     const float probe_y = py + sin_a * look_ahead;
     const bool wall_ahead = (config_.topology == Topology::Bounded) &&
         (probe_x < 0.0f || probe_x >= config_.world_width ||
          probe_y < 0.0f || probe_y >= config_.world_height);
     const bool rock_ahead = wall_ahead || fields_.is_rock_at(probe_x, probe_y);
-    sensors[S_TOUCH_ROCK] = (pool_.touched_rock[dense_idx] != 0U || rock_ahead) ? 1.0f : 0.0f;
+    const float h_here = fields_.sample_height(px, py);
+    const float h_ahead = wall_ahead ? (h_here + look_ahead) : fields_.sample_height(probe_x, probe_y);
+    sensors[S_WATER_DEPTH] = std::clamp(fields_.sample_water_depth(px, py) / depth_scale, -2.0f, 2.0f);
+    sensors[S_SLOPE_FWD] = (pool_.touched_rock[dense_idx] != 0U || rock_ahead)
+        ? 1.0f
+        : std::clamp((h_ahead - h_here) / std::max(look_ahead, 1.0f), -2.0f, 2.0f);
+    sensors[S_PITCH] = pool_.pitch[dense_idx];
+    sensors[S_LIMB_CONTACT] = pool_.limb_contact_frac[dense_idx];
+
+    sensors[S_FLOW_FWD] = (flow.x * cos_a + flow.y * sin_a) * 0.05f;
+    sensors[S_FLOW_LAT] = (flow.x * lx_u + flow.y * ly_u) * 0.05f;
+    sensors[S_PHERO0] = fields_.sample_pheromone(0, px, py);
+    sensors[S_PHERO1] = fields_.sample_pheromone(1, px, py);
+    sensors[S_PHERO2] = fields_.sample_pheromone(2, px, py);
+    sensors[S_P0_LAT] = pgrad[0].x * lx_u + pgrad[0].y * ly_u;
+    sensors[S_P1_LAT] = pgrad[1].x * lx_u + pgrad[1].y * ly_u;
+    sensors[S_VIS_DIST] = vis.distance;
+    sensors[S_VIS_ANG] = vis.rel_angle / kPi;
+    sensors[S_VIS_PITCH] = vis.rel_pitch / (0.5f * kPi);
+    sensors[S_VIS_R] = vis.color_r;
+    sensors[S_VIS_G] = vis.color_g;
+    sensors[S_VIS_B] = vis.color_b;
+    sensors[S_VIS_CLASS] = static_cast<float>(vis.target_class);
+
     sensors[S_TOUCH_ENT] = (pool_.touched_entity[dense_idx] != 0U) ? 1.0f : 0.0f;
     sensors[S_LATCH] = static_cast<float>(pool_.latch_type[dense_idx]);
-    sensors[S_NEIGHBORS] = std::min(10.0f, static_cast<float>(nb_count) * 0.125f);
+    (void)nb_count;
 
     const float clk = static_cast<float>(pool_.age_ticks[dense_idx]) * 0.05f;
     sensors[S_CLOCK_SIN] = std::sin(clk);
@@ -725,7 +693,7 @@ void Simulation::phase1_parallel_compute() {
             const uint32_t i = static_cast<uint32_t>(idx_s);
             const float px = xs[i];
             const float py = ys[i];
-            const float ang = pool_.angle[i];
+            const float ang = pool_.yaw[i];
             const float cos_a = std::cos(ang);
             const float sin_a = std::sin(ang);
             const float r_i = radii[i];
@@ -762,15 +730,18 @@ void Simulation::phase1_parallel_compute() {
             pool_.sensed_pheromone_2[i] = p2;
             pool_.sensed_pheromone_grad[i] = {grad_p0, grad_p1, grad_p2};
 
-            // Precompute world-relative cell offsets for entity i once.
-            std::array<float, kMaxBodyCells> cell_wx_i{};
-            std::array<float, kMaxBodyCells> cell_wy_i{};
+            // Precompute world-relative segment midpoints and collision radii for entity i once.
+            std::array<float, kMaxBodySegments> cell_wx_i{};
+            std::array<float, kMaxBodySegments> cell_wy_i{};
+            std::array<float, kMaxBodySegments> seg_r_i{};
             const uint32_t bp_cnt_i = bp_i.count;
             for (uint32_t a = 0; a < bp_cnt_i; ++a) {
-                if (body_i.is_cell_grown(a)) {
-                    const Vec2 w = local_to_world_offset(body_i.cell_lx[a], body_i.cell_ly[a], cos_a, sin_a);
+                if (body_i.is_segment_grown(a)) {
+                    const Vec3 lm = body_i.poses[a].local_mid();
+                    const Vec2 w = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
                     cell_wx_i[a] = w.x;
                     cell_wy_i[a] = w.y;
+                    seg_r_i[a] = (bp_cnt_i == 1U) ? body_i.bounding_radius : segment_bounding_radius(bp_i.segments[a]);
                 }
             }
 
@@ -810,19 +781,20 @@ void Simulation::phase1_parallel_compute() {
 
                     const BodyBlueprint& bp_j = pool_.blueprint[j];
                     const BodyState& body_j = pool_.body[j];
-                    const float cos_b = std::cos(pool_.angle[j]);
-                    const float sin_b = std::sin(pool_.angle[j]);
-                    const float cell_sum = body_i.cell_radius + body_j.cell_radius;
-                    const float cell_sum_sq = cell_sum * cell_sum;
+                    const float cos_b = std::cos(pool_.yaw[j]);
+                    const float sin_b = std::sin(pool_.yaw[j]);
 
-                    std::array<float, kMaxBodyCells> cell_wx_j{};
-                    std::array<float, kMaxBodyCells> cell_wy_j{};
+                    std::array<float, kMaxBodySegments> cell_wx_j{};
+                    std::array<float, kMaxBodySegments> cell_wy_j{};
+                    std::array<float, kMaxBodySegments> seg_r_j{};
                     const uint32_t bp_cnt_j = bp_j.count;
                     for (uint32_t b = 0; b < bp_cnt_j; ++b) {
-                        if (body_j.is_cell_grown(b)) {
-                            const Vec2 w = local_to_world_offset(body_j.cell_lx[b], body_j.cell_ly[b], cos_b, sin_b);
+                        if (body_j.is_segment_grown(b)) {
+                            const Vec3 lm = body_j.poses[b].local_mid();
+                            const Vec2 w = local_to_world_offset(lm.x, lm.y, cos_b, sin_b);
                             cell_wx_j[b] = w.x;
                             cell_wy_j[b] = w.y;
+                            seg_r_j[b] = (bp_cnt_j == 1U) ? body_j.bounding_radius : segment_bounding_radius(bp_j.segments[b]);
                         }
                     }
 
@@ -830,15 +802,19 @@ void Simulation::phase1_parallel_compute() {
                     uint32_t pair_cnt = 0U;
 
                     for (uint32_t a = 0; a < bp_cnt_i; ++a) {
-                        if (!body_i.is_cell_grown(a)) {
+                        if (!body_i.is_segment_grown(a)) {
                             continue;
                         }
                         const float ax = cell_wx_i[a];
                         const float ay = cell_wy_i[a];
+                        const float ra = seg_r_i[a];
                         for (uint32_t b = 0; b < bp_cnt_j; ++b) {
-                            if (!body_j.is_cell_grown(b)) {
+                            if (!body_j.is_segment_grown(b)) {
                                 continue;
                             }
+                            const float rb = seg_r_j[b];
+                            const float cell_sum = ra + rb;
+                            const float cell_sum_sq = cell_sum * cell_sum;
                             const float bx = dx + cell_wx_j[b];
                             const float by = dy + cell_wy_j[b];
                             const float cdx = bx - ax;
@@ -862,8 +838,8 @@ void Simulation::phase1_parallel_compute() {
                                 ny_c = 0.0f;
                             }
 
-                            const float contact_off_a = body_i.cell_radius - 0.5f * pen;
-                            const float contact_off_b = body_j.cell_radius - 0.5f * pen;
+                            const float contact_off_a = ra - 0.5f * pen;
+                            const float contact_off_b = rb - 0.5f * pen;
                             CellContact c{};
                             c.other_dense = j;
                             c.cell_a = static_cast<uint8_t>(a);
@@ -913,33 +889,36 @@ void Simulation::phase1_parallel_compute() {
             }
 
             // Sanitize actuators (protects against manual control NaNs / out-of-range inputs).
-            const float thrust_cmd = clamp_finite(act.thrust, -1.0f, 1.0f);
+            const float raw_drive = (std::abs(act.gait_drive) > 1e-6f || !manual_ctrl) ? act.gait_drive : act.thrust;
+            const float thrust_cmd = clamp_finite(raw_drive, -1.0f, 1.0f);
             const float turn_cmd = clamp_finite(act.turn, -1.0f, 1.0f);
             const bool eff_dormant = (!is_spore) && act.want_dormant;
 
-            // 5. Muscle / Flagellum directional thrust & rotational torque relative to CoM.
+            // 5. Muscle / Limb directional thrust & rotational torque relative to CoM.
             // (Active coloration is committed in Phase 2 so Phase 1 Eyes read immutable snapshot RGB.)
             float fx = 0.0f;
             float fy = 0.0f;
             float tau = 0.0f;
             float m_burn = 0.0f;
 
-            if (!eff_dormant && !is_spore && body_i.type_counts[static_cast<uint8_t>(CellType::Muscle)] > 0U) {
-                const float side_thresh = 0.25f * body_i.cell_radius;
+            if (!eff_dormant && !is_spore && body_i.type_counts[static_cast<uint8_t>(OrganType::Muscle)] > 0U) {
+                const float side_thresh = 0.5f;
                 for (uint32_t k = 0; k < bp_cnt_i; ++k) {
-                    if (!body_i.is_cell_grown(k) || bp_i.cells[k].type != CellType::Muscle) {
+                    if (!body_i.is_segment_grown(k) || bp_i.segments[k].type != OrganType::Muscle) {
                         continue;
                     }
-                    const float lx = body_i.cell_lx[k];
-                    const float ly = body_i.cell_ly[k];
+                    const Vec3 lm = body_i.poses[k].local_mid();
+                    const float lx = lm.x;
+                    const float ly = lm.y;
                     float eff_drive = thrust_cmd;
                     if (std::abs(ly) > side_thresh && std::abs(turn_cmd) > 1e-4f) {
-                        // Differential thrust: +turn (CCW/left) boosts right-side (ly < 0) and reduces left-side (ly > 0).
                         const float side_bias = (ly > 0.0f) ? -0.6f : 0.6f;
                         eff_drive = std::clamp(thrust_cmd + turn_cmd * side_bias, -1.0f, 1.0f);
                     }
 
-                    const Vec2 local_dir = hex_dir_unit(bp_i.cells[k].orientation);
+                    const Vec3 lf = body_i.poses[k].local_orient.forward();
+                    const float lxy_len = std::sqrt(lf.x * lf.x + lf.y * lf.y);
+                    const Vec2 local_dir = (lxy_len > 1e-4f) ? Vec2{lf.x / lxy_len, lf.y / lxy_len} : Vec2{1.0f, 0.0f};
                     const float lfx = local_dir.x * eff_drive * config_.muscle_thrust_force;
                     const float lfy = local_dir.y * eff_drive * config_.muscle_thrust_force;
 
@@ -947,7 +926,6 @@ void Simulation::phase1_parallel_compute() {
                     fx += world_f.x;
                     fy += world_f.y;
 
-                    // True rigid-body lever-arm torque (r x F) + active flagellum steering torque.
                     tau += (lx * lfy - ly * lfx) + turn_cmd * config_.muscle_steer_torque;
                     m_burn += (std::abs(eff_drive) + 0.4f * std::abs(turn_cmd)) * config_.muscle_energy_cost;
                 }
@@ -960,7 +938,7 @@ void Simulation::phase1_parallel_compute() {
 
             pool_.force_x[i] = fx;
             pool_.force_y[i] = fy;
-            pool_.torque[i] = tau;
+            pool_.torque_yaw[i] = tau;
             pool_.muscle_energy_burn[i] = m_burn;
 
             // Mirror pheromone emission intent into legacy scratch fields for inspectability.
@@ -998,18 +976,20 @@ void Simulation::apply_cell_combat(
         return;
     }
 
-    const CellGene& att_gene = pool_.blueprint[attacker].cells[att_cell];
-    const CellGene& def_gene = pool_.blueprint[defender].cells[def_cell];
-    const CellSpec& def_spec = cell_spec(def_gene.type);
+    const SegmentGene& att_gene = pool_.blueprint[attacker].segments[att_cell];
+    const SegmentGene& def_gene = pool_.blueprint[defender].segments[def_cell];
+    const OrganSpec& def_spec = organ_spec(def_gene.type);
     const float dmg_mult = 1.0f - def_spec.damage_reduction;
     const ActuatorState& att_act = pool_.actuators[attacker];
     const PhysiologyTraits& att_tr = pool_.traits[attacker];
     const PhysiologyTraits& def_tr = pool_.traits[defender];
 
-    if (att_gene.type == CellType::Spike) {
-        const float cos_a = std::cos(pool_.angle[attacker]);
-        const float sin_a = std::sin(pool_.angle[attacker]);
-        const Vec2 local_dir = hex_dir_unit(att_gene.orientation);
+    if (att_gene.type == OrganType::Spike) {
+        const float cos_a = std::cos(pool_.yaw[attacker]);
+        const float sin_a = std::sin(pool_.yaw[attacker]);
+        const Vec3 lf = pool_.body[attacker].poses[att_cell].local_orient.forward();
+        const float lxy = std::sqrt(lf.x * lf.x + lf.y * lf.y);
+        const Vec2 local_dir = (lxy > 1e-4f) ? Vec2{lf.x / lxy, lf.y / lxy} : Vec2{1.0f, 0.0f};
         const Vec2 world_dir = local_to_world_offset(local_dir.x, local_dir.y, cos_a, sin_a);
         const float align = std::clamp(world_dir.x * nx_att_to_def + world_dir.y * ny_att_to_def, 0.2f, 1.0f);
 
@@ -1018,34 +998,34 @@ void Simulation::apply_cell_combat(
                               mass_scale * align * std::min(1.0f, dt * 12.0f + 0.25f);
         const float final_dmg = raw_dmg * dmg_mult;
         if (final_dmg > 0.0f) {
-            pool_.body[defender].cell_hp[def_cell] =
-                std::max(0.0f, pool_.body[defender].cell_hp[def_cell] - final_dmg);
+            pool_.body[defender].segment_hp[def_cell] =
+                std::max(0.0f, pool_.body[defender].segment_hp[def_cell] - final_dmg);
             body_dirty_[defender] = 1U;
         }
-    } else if (att_gene.type == CellType::Mouth) {
+    } else if (att_gene.type == OrganType::Mouth) {
         const float ingest = clamp_finite(att_act.ingest, 0.0f, 1.0f);
         if (ingest > 0.05f) {
             const float carn_eff = 0.20f + 0.80f * att_tr.diet;
             const float raw_bite = config_.mouth_bite_rate * ingest * carn_eff * dt;
             const float final_bite = raw_bite * dmg_mult;
-            const float before_hp = pool_.body[defender].cell_hp[def_cell];
+            const float before_hp = pool_.body[defender].segment_hp[def_cell];
             const float dealt = std::min(before_hp, final_bite);
             if (dealt > 0.0f) {
-                pool_.body[defender].cell_hp[def_cell] = before_hp - dealt;
+                pool_.body[defender].segment_hp[def_cell] = before_hp - dealt;
                 body_dirty_[defender] = 1U;
                 pool_.energy[attacker] = std::min(
                     pool_.max_energy[attacker],
                     pool_.energy[attacker] + dealt * config_.mouth_bite_energy_gain * carn_eff
                 );
             }
-            // Defensive poison: biting a Venom cell poisons the attacker!
-            if (def_gene.type == CellType::Venom) {
+            // Defensive poison: biting a Venom segment poisons the attacker!
+            if (def_gene.type == OrganType::Venom) {
                 const float resist = att_tr.toxin_resistance;
                 const float dose = config_.venom_base_dose * 0.75f * (1.0f - resist) * std::min(1.0f, dt * 8.0f + 0.15f);
                 pool_.toxin_load[attacker] = std::min(100.0f, pool_.toxin_load[attacker] + dose);
             }
         }
-    } else if (att_gene.type == CellType::Venom) {
+    } else if (att_gene.type == OrganType::Venom) {
         const float boost = clamp_finite(att_act.venom, 0.0f, 1.0f);
         const float resist = def_tr.toxin_resistance;
         const float dose = config_.venom_base_dose * (0.45f + 0.55f * boost) *
@@ -1133,7 +1113,7 @@ void Simulation::phase2_ordered_commit() {
                     mated_this_tick_[i] == 0U && mated_this_tick_[j] == 0U &&
                     (pool_.flags[i] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) == 0U &&
                     (pool_.flags[j] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) == 0U &&
-                    pool_.body[i].cell_hp[0] > 0.0f && pool_.body[j].cell_hp[0] > 0.0f &&
+                    pool_.body[i].segment_hp[0] > 0.0f && pool_.body[j].segment_hp[0] > 0.0f &&
                     pool_.actuators[i].want_reproduce_sexual && pool_.actuators[j].want_reproduce_sexual &&
                     pool_.repro_cooldown[i] == 0U && pool_.repro_cooldown[j] == 0U &&
                     pool_.age_ticks[i] >= config_.repro_min_age_ticks &&
@@ -1154,10 +1134,10 @@ void Simulation::phase2_ordered_commit() {
                     if (pool_.energy[i] >= req_i && pool_.energy[j] >= req_j) {
                         bool has_active_contact = false;
                         for (uint32_t m = k; m < group_end; ++m) {
-                            if (pool_.body[i].is_cell_grown(slots[m].cell_a) &&
-                                pool_.body[j].is_cell_grown(slots[m].cell_b) &&
-                                pool_.body[i].cell_hp[slots[m].cell_a] > 0.0f &&
-                                pool_.body[j].cell_hp[slots[m].cell_b] > 0.0f) {
+                            if (pool_.body[i].is_segment_grown(slots[m].cell_a) &&
+                                pool_.body[j].is_segment_grown(slots[m].cell_b) &&
+                                pool_.body[i].segment_hp[slots[m].cell_a] > 0.0f &&
+                                pool_.body[j].segment_hp[slots[m].cell_b] > 0.0f) {
                                 has_active_contact = true;
                                 break;
                             }
@@ -1171,7 +1151,8 @@ void Simulation::phase2_ordered_commit() {
                                 );
                                 const float mid_x = pool_.x[i] + 0.5f * delta_ij.x;
                                 const float mid_y = pool_.y[i] + 0.5f * delta_ij.y;
-                                const float cell_r = 0.5f * (pool_.body[i].cell_radius + pool_.body[j].cell_radius);
+                                const float cell_r = 0.5f * (segment_bounding_radius(pool_.blueprint[i].segments[0]) +
+                                                             segment_bounding_radius(pool_.blueprint[j].segments[0]));
                                 const float off_d = cell_r * 2.4f;
                                 const std::array<Vec2, 5> cand_offs = {{
                                     {0.0f, 0.0f},
@@ -1261,10 +1242,10 @@ void Simulation::phase2_ordered_commit() {
                                             pb.mutation_events = mut_cnt;
                                             pb.desc.x = sx;
                                             pb.desc.y = sy;
-                                            pb.desc.angle = mate_rng.uniform_f32(-kPi, kPi);
+                                            pb.desc.yaw = mate_rng.uniform_f32(-kPi, kPi);
                                             pb.desc.vx = 0.5f * (pool_.vx[i] + pool_.vx[j]);
                                             pb.desc.vy = 0.5f * (pool_.vy[i] + pool_.vy[j]);
-                                            pb.desc.omega = 0.0f;
+                                            pb.desc.omega_yaw = 0.0f;
                                             pb.desc.species_id = primary_sid;
                                             pb.desc.flags = kEntityFlagAlive;
                                             pb.desc.use_blueprint = true;
@@ -1272,8 +1253,7 @@ void Simulation::phase2_ordered_commit() {
                                             pb.desc.use_program = true;
                                             pb.desc.program = child_g.program;
                                             pb.desc.generation = std::max(pool_.generation[i], pool_.generation[j]) + 1U;
-                                            pb.desc.initial_grown_cells = 1U;
-                                            pb.desc.cell_radius = config_.hex_cell_radius;
+                                            pb.desc.initial_grown_segments = 1U;
                                             pb.desc.drag_scale = config_.linear_drag;
                                             pb.desc.traits = child_g.traits;
                                             pb.desc.use_traits_color = true;
@@ -1305,10 +1285,10 @@ void Simulation::phase2_ordered_commit() {
                     pool_.touched_entity[j] = 1U;
 
                     // Contact point velocities: v_p = v + omega x r.
-                    const float vax = pool_.vx[i] - pool_.omega[i] * c.rel_ay;
-                    const float vay = pool_.vy[i] + pool_.omega[i] * c.rel_ax;
-                    const float vbx = pool_.vx[j] - pool_.omega[j] * c.rel_by;
-                    const float vby = pool_.vy[j] + pool_.omega[j] * c.rel_bx;
+                    const float vax = pool_.vx[i] - pool_.omega_yaw[i] * c.rel_ay;
+                    const float vay = pool_.vy[i] + pool_.omega_yaw[i] * c.rel_ax;
+                    const float vbx = pool_.vx[j] - pool_.omega_yaw[j] * c.rel_by;
+                    const float vby = pool_.vy[j] + pool_.omega_yaw[j] * c.rel_bx;
 
                     const float rv_n = (vbx - vax) * c.nx + (vby - vay) * c.ny;
                     const float closing_speed = std::max(0.0f, -rv_n);
@@ -1330,11 +1310,11 @@ void Simulation::phase2_ordered_commit() {
 
                                 pool_.vx[i] -= imp_x * inv_mi;
                                 pool_.vy[i] -= imp_y * inv_mi;
-                                pool_.omega[i] -= rn_a * j_imp * inv_ii;
+                                pool_.omega_yaw[i] -= rn_a * j_imp * inv_ii;
 
                                 pool_.vx[j] += imp_x * inv_mj;
                                 pool_.vy[j] += imp_y * inv_mj;
-                                pool_.omega[j] += rn_b * j_imp * inv_ij;
+                                pool_.omega_yaw[j] += rn_b * j_imp * inv_ij;
                             }
                         }
 
@@ -1404,7 +1384,7 @@ void Simulation::phase2_ordered_commit() {
         BodyState& b = pool_.body[i];
         const BodyBlueprint& bp = pool_.blueprint[i];
 
-        if (b.cell_hp[0] <= 0.0f) {
+        if (b.segment_hp[0] <= 0.0f) {
             pool_.flags[i] = static_cast<uint8_t>(pool_.flags[i] | kEntityFlagPendingDeath);
             b.total_hp = 0.0f;
             pool_.hp[i] = 0.0f;
@@ -1414,10 +1394,10 @@ void Simulation::phase2_ordered_commit() {
         float severed_bio = 0.0f;
         bool any_severed = false;
         for (uint32_t k = 1; k < bp.count; ++k) {
-            if (b.is_cell_grown(k) && b.cell_hp[k] <= 0.0f) {
+            if (b.is_segment_grown(k) && b.segment_hp[k] <= 0.0f) {
                 b.grown_mask &= ~(1U << k);
-                b.cell_hp[k] = 0.0f;
-                severed_bio += cell_spec(bp.cells[k].type).biomass_cost;
+                b.segment_hp[k] = 0.0f;
+                severed_bio += segment_biomass_cost(bp.segments[k]);
                 ++total_cells_severed_;
                 any_severed = true;
             }
@@ -1425,7 +1405,7 @@ void Simulation::phase2_ordered_commit() {
 
         if (any_severed) {
             float detached_bio = 0.0f;
-            const uint32_t pruned = prune_disconnected_cells(b, bp, detached_bio);
+            const uint32_t pruned = prune_disconnected_segments(b, bp, detached_bio);
             total_cells_severed_ += pruned;
 
             const float drop_bio = std::min(pool_.biomass[i], severed_bio + detached_bio);
@@ -1433,10 +1413,10 @@ void Simulation::phase2_ordered_commit() {
                 pool_.biomass[i] = std::max(0.0f, pool_.biomass[i] - drop_bio);
             }
 
-            const Vec2 d_com = recompute_body_physics(b, bp, config_.linear_drag);
-            if (d_com.length_sq() > 1e-8f) {
+            const Vec3 d_com = recompute_body_physics(b, bp, config_.linear_drag);
+            if (d_com.x * d_com.x + d_com.y * d_com.y > 1e-8f) {
                 const Vec2 world_shift = local_to_world_offset(
-                    d_com.x, d_com.y, std::cos(pool_.angle[i]), std::sin(pool_.angle[i])
+                    d_com.x, d_com.y, std::cos(pool_.yaw[i]), std::sin(pool_.yaw[i])
                 );
                 const float cand_x = apply_topology_coord(pool_.x[i] + world_shift.x, world_w, topo);
                 const float cand_y = apply_topology_coord(pool_.y[i] + world_shift.y, world_h, topo);
@@ -1450,8 +1430,8 @@ void Simulation::phase2_ordered_commit() {
             // Only HP changed; refresh total_hp quickly.
             float sum_hp = 0.0f;
             for (uint32_t k = 0; k < bp.count; ++k) {
-                if (b.is_cell_grown(k)) {
-                    sum_hp += b.cell_hp[k];
+                if (b.is_segment_grown(k)) {
+                    sum_hp += b.segment_hp[k];
                 }
             }
             b.total_hp = sum_hp;
@@ -1472,8 +1452,8 @@ void Simulation::phase2_ordered_commit() {
         const bool want_latch = clamp_finite(pool_.actuators[i].latch, 0.0f, 1.0f) > 0.5f;
         const uint8_t lcell = pool_.latch_local_cell[i];
         const bool grip_valid = !is_dead && !is_dormant && want_latch &&
-                                pool_.body[i].is_cell_grown(lcell) &&
-                                pool_.blueprint[i].cells[lcell].type == CellType::Grip;
+                                pool_.body[i].is_segment_grown(lcell) &&
+                                pool_.blueprint[i].segments[lcell].type == OrganType::Grip;
 
         if (!grip_valid) {
             pool_.latch_type[i] = LatchType::None;
@@ -1486,19 +1466,21 @@ void Simulation::phase2_ordered_commit() {
             const uint8_t hcell = pool_.latch_host_cell[i];
             if (h == EntityHandle::kInvalidSlot || h == i ||
                 (pool_.flags[h] & kEntityFlagPendingDeath) != 0U ||
-                !pool_.body[h].is_cell_grown(hcell)) {
+                !pool_.body[h].is_segment_grown(hcell)) {
                 pool_.latch_type[i] = LatchType::None;
                 pool_.latch_target[i] = kInvalidHandle;
                 continue;
             }
 
+            const Vec3 p_lm = pool_.body[i].poses[lcell].local_mid();
+            const Vec3 h_lm = pool_.body[h].poses[hcell].local_mid();
             const Vec2 p_off = local_to_world_offset(
-                pool_.body[i].cell_lx[lcell], pool_.body[i].cell_ly[lcell],
-                std::cos(pool_.angle[i]), std::sin(pool_.angle[i])
+                p_lm.x, p_lm.y,
+                std::cos(pool_.yaw[i]), std::sin(pool_.yaw[i])
             );
             const Vec2 h_off = local_to_world_offset(
-                pool_.body[h].cell_lx[hcell], pool_.body[h].cell_ly[hcell],
-                std::cos(pool_.angle[h]), std::sin(pool_.angle[h])
+                h_lm.x, h_lm.y,
+                std::cos(pool_.yaw[h]), std::sin(pool_.yaw[h])
             );
             const Vec2 delta_centers = shortest_delta_vec(
                 {pool_.x[i], pool_.y[i]}, {pool_.x[h], pool_.y[h]}, world_w, world_h, topo
@@ -1506,7 +1488,9 @@ void Simulation::phase2_ordered_commit() {
             const float gap_x = delta_centers.x + h_off.x - p_off.x;
             const float gap_y = delta_centers.y + h_off.y - p_off.y;
             const float gap_d = std::sqrt(gap_x * gap_x + gap_y * gap_y);
-            const float max_tether = 4.5f * (pool_.body[i].cell_radius + pool_.body[h].cell_radius) * 0.5f;
+            const float r_loc = segment_bounding_radius(pool_.blueprint[i].segments[lcell]);
+            const float r_host = segment_bounding_radius(pool_.blueprint[h].segments[hcell]);
+            const float max_tether = 4.5f * (r_loc + r_host) * 0.5f;
 
             if (gap_d > max_tether) {
                 pool_.latch_type[i] = LatchType::None;
@@ -1515,7 +1499,7 @@ void Simulation::phase2_ordered_commit() {
             }
 
             // Velocity matching + firm tether pull toward host contact point.
-            const float target_gap = pool_.body[i].cell_radius + pool_.body[h].cell_radius;
+            const float target_gap = r_loc + r_host;
             if (gap_d > target_gap && gap_d > 1e-4f) {
                 const float pull = (gap_d - target_gap) * 36.0f;
                 pool_.force_x[i] += (gap_x / gap_d) * pull * pool_.mass[i];
@@ -1553,10 +1537,10 @@ void Simulation::phase2_ordered_commit() {
             const float anchor_damp = std::exp(-config_.rock_anchor_drag * dt);
             pool_.vx[i] *= anchor_damp;
             pool_.vy[i] *= anchor_damp;
-            pool_.omega[i] *= anchor_damp;
+            pool_.omega_yaw[i] *= anchor_damp;
             pool_.force_x[i] = d_anc.x * 24.0f * pool_.mass[i];
             pool_.force_y[i] = d_anc.y * 24.0f * pool_.mass[i];
-            pool_.torque[i] *= 0.1f;
+            pool_.torque_yaw[i] *= 0.1f;
         }
     }
 
@@ -1588,14 +1572,14 @@ void Simulation::phase2_ordered_commit() {
         float max_pos_y = 0.0f;
         float min_neg_y = 0.0f;
 
-        const float cr = b_ref.cell_radius;
-        const float cr_sq = cr * cr;
-
         for (uint32_t k = 0; k < bp_ref.count; ++k) {
-            if (!b_ref.is_cell_grown(k)) {
+            if (!b_ref.is_segment_grown(k)) {
                 continue;
             }
-            const Vec2 off = local_to_world_offset(b_ref.cell_lx[k], b_ref.cell_ly[k], cos_a, sin_a);
+            const float cr = (bp_ref.count == 1U) ? b_ref.bounding_radius : segment_bounding_radius(bp_ref.segments[k]);
+            const float cr_sq = cr * cr;
+            const Vec3 lm = b_ref.poses[k].local_mid();
+            const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
             const float cx = px + off.x;
             const float cy = py + off.y;
 
@@ -1698,7 +1682,7 @@ void Simulation::phase2_ordered_commit() {
 
         float vx = (pool_.vx[i] + pool_.force_x[i] * inv_m * dt) * lin_drag_factor;
         float vy = (pool_.vy[i] + pool_.force_y[i] * inv_m * dt) * lin_drag_factor;
-        float omega = (pool_.omega[i] + pool_.torque[i] * inv_i * dt) * ang_drag_factor;
+        float omega = (pool_.omega_yaw[i] + pool_.torque_yaw[i] * inv_i * dt) * ang_drag_factor;
 
         const float speed_sq = vx * vx + vy * vy;
         if (speed_sq > max_speed_sq && speed_sq > 0.0f) {
@@ -1710,7 +1694,7 @@ void Simulation::phase2_ordered_commit() {
 
         const float old_x = pool_.x[i];
         const float old_y = pool_.y[i];
-        const float old_angle = pool_.angle[i];
+        const float old_angle = pool_.yaw[i];
         float nx = old_x + vx * dt;
         float ny = old_y + vy * dt;
         float new_angle = wrap_angle(old_angle + omega * dt);
@@ -1894,20 +1878,20 @@ void Simulation::phase2_ordered_commit() {
         const bool want_latch = clamp_finite(pool_.actuators[i].latch, 0.0f, 1.0f) > 0.5f;
         if (!is_spore && !dormant && want_latch &&
             pool_.latch_type[i] == LatchType::None &&
-            b.type_counts[static_cast<uint8_t>(CellType::Grip)] > 0U) {
-            const float probe_r = b.cell_radius * 2.2f;
+            b.type_counts[static_cast<uint8_t>(OrganType::Grip)] > 0U) {
             for (uint32_t k = 0; k < bp.count; ++k) {
-                if (!b.is_cell_grown(k) || bp.cells[k].type != CellType::Grip) {
+                if (!b.is_segment_grown(k) || bp.segments[k].type != OrganType::Grip) {
                     continue;
                 }
-                const Vec2 off = local_to_world_offset(b.cell_lx[k], b.cell_ly[k], cos_na, sin_na);
+                const float probe_r = std::max(2.0f, segment_bounding_radius(bp.segments[k])) * 2.2f;
+                const Vec3 lm = b.poses[k].local_mid();
+                const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_na, sin_na);
                 const float cx = nx + off.x;
                 const float cy = ny + off.y;
-                const Vec2 gdir = local_to_world_offset(
-                    hex_dir_unit(bp.cells[k].orientation).x,
-                    hex_dir_unit(bp.cells[k].orientation).y,
-                    cos_na, sin_na
-                );
+                const Vec3 lf = b.poses[k].local_orient.forward();
+                const float lxy = std::sqrt(lf.x * lf.x + lf.y * lf.y);
+                const Vec2 ldir = (lxy > 1e-4f) ? Vec2{lf.x / lxy, lf.y / lxy} : Vec2{1.0f, 0.0f};
+                const Vec2 gdir = local_to_world_offset(ldir.x, ldir.y, cos_na, sin_na);
                 bool near_rock = fields_.is_rock_at(cx + gdir.x * probe_r, cy + gdir.y * probe_r) ||
                                  fields_.is_rock_at(cx + probe_r, cy) ||
                                  fields_.is_rock_at(cx - probe_r, cy) ||
@@ -1932,8 +1916,8 @@ void Simulation::phase2_ordered_commit() {
         pool_.y[i] = ny;
         pool_.vx[i] = vx;
         pool_.vy[i] = vy;
-        pool_.omega[i] = omega;
-        pool_.angle[i] = new_angle;
+        pool_.omega_yaw[i] = omega;
+        pool_.yaw[i] = new_angle;
 
         const ActuatorState& act = pool_.actuators[i];
         const PhysiologyTraits& tr = pool_.traits[i];
@@ -1955,18 +1939,19 @@ void Simulation::phase2_ordered_commit() {
 
         // Commit PheromoneGland emissions in deterministic entity order.
         if (!is_spore && !dormant &&
-            b.type_counts[static_cast<uint8_t>(CellType::PheromoneGland)] > 0U) {
+            b.type_counts[static_cast<uint8_t>(OrganType::PheromoneGland)] > 0U) {
             for (uint32_t k = 0; k < bp.count; ++k) {
-                if (!b.is_cell_grown(k) || bp.cells[k].type != CellType::PheromoneGland) {
+                if (!b.is_segment_grown(k) || bp.segments[k].type != OrganType::PheromoneGland) {
                     continue;
                 }
-                const uint32_t ch = static_cast<uint32_t>(bp.cells[k].param % 3U);
+                const uint32_t ch = static_cast<uint32_t>(bp.segments[k].param % 3U);
                 const float req = clamp_finite(act.pheromone_emit[ch], 0.0f, 1.0f);
                 if (req > 0.01f) {
                     const float emit_amt = req * 0.25f;
                     const float cost = emit_amt * config_.pheromone_emit_cost;
                     if (!config_.enable_ecology || pool_.energy[i] > cost + 0.25f) {
-                        const Vec2 off = local_to_world_offset(b.cell_lx[k], b.cell_ly[k], cos_na, sin_na);
+                        const Vec3 lm = b.poses[k].local_mid();
+                        const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_na, sin_na);
                         fields_.emit_pheromone(ch, nx + off.x, ny + off.y, emit_amt);
                         if (config_.enable_ecology) {
                             pool_.energy[i] -= cost;
@@ -2021,7 +2006,7 @@ void Simulation::phase2_ordered_commit() {
                 const float res = tr.toxin_resistance;
                 const float hp_dmg = pool_.toxin_load[i] * config_.toxin_hp_damage_rate * (1.0f - 0.75f * res) * dt;
                 const float e_drain = pool_.toxin_load[i] * config_.toxin_energy_drain_rate * (1.0f - 0.50f * res) * dt;
-                b.cell_hp[0] = std::max(0.0f, b.cell_hp[0] - hp_dmg);
+                b.segment_hp[0] = std::max(0.0f, b.segment_hp[0] - hp_dmg);
                 pool_.energy[i] -= e_drain;
                 pool_.toxin_load[i] *= std::exp(-(config_.toxin_decay_rate + 0.6f * res) * dt);
                 if (pool_.toxin_load[i] < 1e-4f) {
@@ -2030,13 +2015,14 @@ void Simulation::phase2_ordered_commit() {
             }
 
             // Photosynthesizer solar energy generation (scaled by local sunlight; 20% trickle when dormant).
-            if (b.type_counts[static_cast<uint8_t>(CellType::Photosynthesizer)] > 0U) {
+            if (b.type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U) {
                 const float dorm_scale = dormant ? 0.20f : 1.0f;
                 for (uint32_t k = 0; k < bp.count; ++k) {
-                    if (!b.is_cell_grown(k) || bp.cells[k].type != CellType::Photosynthesizer) {
+                    if (!b.is_segment_grown(k) || bp.segments[k].type != OrganType::Photosynthesizer) {
                         continue;
                     }
-                    const Vec2 off = local_to_world_offset(b.cell_lx[k], b.cell_ly[k], cos_na, sin_na);
+                    const Vec3 lm = b.poses[k].local_mid();
+                    const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_na, sin_na);
                     const float cell_sun = fields_.sample_sunlight(nx + off.x, ny + off.y);
                     pool_.energy[i] = std::min(
                         pool_.max_energy[i],
@@ -2047,17 +2033,18 @@ void Simulation::phase2_ordered_commit() {
 
             // Mouth grazing & scavenging (at Mouth world positions, tuned by diet trait).
             const float ingest_cmd = clamp_finite(act.ingest, 0.0f, 1.0f);
-            if (!dormant && b.type_counts[static_cast<uint8_t>(CellType::Mouth)] > 0U && ingest_cmd > 0.05f) {
+            if (!dormant && b.type_counts[static_cast<uint8_t>(OrganType::Mouth)] > 0U && ingest_cmd > 0.05f) {
                 const float herb_eff = 1.0f - 0.75f * tr.diet;
                 const float scav_eff = 0.25f + 0.75f * tr.diet;
                 for (uint32_t k = 0; k < bp.count; ++k) {
-                    if (!b.is_cell_grown(k) || bp.cells[k].type != CellType::Mouth) {
+                    if (!b.is_segment_grown(k) || bp.segments[k].type != OrganType::Mouth) {
                         continue;
                     }
                     if (pool_.energy[i] >= pool_.max_energy[i] && pool_.biomass[i] >= b.max_biomass) {
                         break;
                     }
-                    const Vec2 off = local_to_world_offset(b.cell_lx[k], b.cell_ly[k], cos_na, sin_na);
+                    const Vec3 lm = b.poses[k].local_mid();
+                    const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_na, sin_na);
                     const float mx = nx + off.x;
                     const float my = ny + off.y;
 
@@ -2072,9 +2059,9 @@ void Simulation::phase2_ordered_commit() {
                     }
                 }
             } else if (!dormant && b.grown_count == 1U &&
-                       b.type_counts[static_cast<uint8_t>(CellType::Mouth)] == 0U &&
-                       b.type_counts[static_cast<uint8_t>(CellType::Photosynthesizer)] == 0U) {
-                // Newly germinated 1-cell zygote (or Milestone 1 single-cell Core): minimal baseline grazing.
+                       b.type_counts[static_cast<uint8_t>(OrganType::Mouth)] == 0U &&
+                       b.type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] == 0U) {
+                // Newly germinated 1-segment zygote (or single-segment Core): minimal baseline grazing.
                 if (pool_.energy[i] < pool_.max_energy[i] || pool_.biomass[i] < b.max_biomass) {
                     const float eaten = fields_.graze_plant(nx, ny, config_.graze_rate * dt);
                     if (eaten > 0.0f) {
@@ -2092,45 +2079,53 @@ void Simulation::phase2_ordered_commit() {
                 }
             }
 
-            // Per-cell HP regeneration at an energy cost (honors custom max_hp for legacy 1-cell entities).
+            // Per-segment HP regeneration at an energy cost (honors custom max_hp for single-segment entities).
             float total_hp_sum = 0.0f;
             const bool can_regen = !dormant && (pool_.energy[i] > 0.35f * pool_.max_energy[i]);
             for (uint32_t k = 0; k < bp.count; ++k) {
-                if (!b.is_cell_grown(k)) {
+                if (!b.is_segment_grown(k)) {
                     continue;
                 }
-                const float c_max_hp = (bp.count == 1U) ? b.total_max_hp : cell_spec(bp.cells[k].type).max_hp;
-                if (can_regen && b.cell_hp[k] < c_max_hp) {
-                    const float heal = std::min(c_max_hp - b.cell_hp[k], config_.cell_regen_rate * dt);
+                const float c_max_hp = (bp.count == 1U) ? b.total_max_hp : segment_max_hp(bp.segments[k]);
+                if (can_regen && b.segment_hp[k] < c_max_hp) {
+                    const float heal = std::min(c_max_hp - b.segment_hp[k], config_.cell_regen_rate * dt);
                     const float cost = heal * config_.cell_regen_energy_cost;
                     if (pool_.energy[i] > cost + 0.30f * pool_.max_energy[i]) {
-                        b.cell_hp[k] += heal;
+                        b.segment_hp[k] += heal;
                         pool_.energy[i] -= cost;
                     }
                 }
-                total_hp_sum += b.cell_hp[k];
+                total_hp_sum += b.segment_hp[k];
             }
             b.total_hp = total_hp_sum;
             pool_.hp[i] = std::clamp(total_hp_sum, 0.0f, pool_.max_hp[i]);
 
-            // Cell-by-cell growth along genetic blueprint when surplus energy & matter are available.
+            // Segment-by-segment growth along genetic blueprint when surplus energy & matter are available.
             if (!dormant && b.grown_count < bp.count &&
                 pool_.energy[i] >= pool_.max_energy[i] * tr.growth_energy_ratio &&
                 pool_.energy[i] > config_.cell_growth_energy_cost + 2.0f) {
-                const uint32_t next_k = find_next_growth_cell(b, bp);
-                if (next_k < kMaxBodyCells) {
-                    const CellGene& ng = bp.cells[next_k];
-                    const Vec2 raw_p = hex_to_local(ng.q, ng.r, b.cell_radius);
-                    const Vec2 cand_off = local_to_world_offset(raw_p.x - b.com_x, raw_p.y - b.com_y, cos_na, sin_na);
+                const uint32_t next_k = find_next_growth_segment(b, bp);
+                if (next_k < kMaxBodySegments) {
+                    const SegmentGene& ng = bp.segments[next_k];
+                    const uint32_t p_idx = static_cast<uint32_t>(std::max<int8_t>(0, ng.parent_idx));
+                    const Vec3 pj = b.poses[p_idx].local_joint;
+                    const Vec3 pt = b.poses[p_idx].local_tip;
+                    const Vec3 j_loc = pj + (pt - pj) * ng.attach_u;
+                    const Quat q_loc = (b.poses[p_idx].local_orient *
+                                        Quat::from_euler_yxz(ng.attach_yaw, ng.attach_pitch, 0.0f) *
+                                        Quat::from_euler_yxz(ng.rest_yaw, ng.rest_pitch, 0.0f)).normalized();
+                    const Vec3 m_loc = j_loc + q_loc.forward() * (0.5f * ng.length);
+                    const float seg_rad = segment_bounding_radius(ng);
+                    const Vec2 cand_off = local_to_world_offset(m_loc.x, m_loc.y, cos_na, sin_na);
                     const float grow_x = nx + cand_off.x;
                     const float grow_y = ny + cand_off.y;
                     const bool grow_in_bounds = !bounded ||
-                        (grow_x >= b.cell_radius && grow_x <= world_w - b.cell_radius &&
-                         grow_y >= b.cell_radius && grow_y <= world_h - b.cell_radius);
+                        (grow_x >= seg_rad && grow_x <= world_w - seg_rad &&
+                         grow_y >= seg_rad && grow_y <= world_h - seg_rad);
                     if (grow_in_bounds && !fields_.is_rock_at(grow_x, grow_y)) {
-                        const CellSpec& nsp = cell_spec(ng.type);
+                        const float seg_bio_cost = segment_biomass_cost(ng);
                         const float surplus_bio = std::max(0.0f, pool_.biomass[i] - b.living_biomass);
-                        const float deficit = std::max(0.0f, nsp.biomass_cost - surplus_bio);
+                        const float deficit = std::max(0.0f, seg_bio_cost - surplus_bio);
                         const bool has_matter = (deficit <= 1e-6f) || (fields_.nutrient_at(nx, ny) >= deficit);
                         if (has_matter) {
                             if (deficit > 1e-6f) {
@@ -2139,10 +2134,10 @@ void Simulation::phase2_ordered_commit() {
                             }
                             pool_.energy[i] -= config_.cell_growth_energy_cost;
                             b.grown_mask |= (1U << next_k);
-                            b.cell_hp[next_k] = 0.5f * nsp.max_hp;
+                            b.segment_hp[next_k] = 0.5f * segment_max_hp(ng);
 
-                            const Vec2 d_com = recompute_body_physics(b, bp, config_.linear_drag);
-                            if (d_com.length_sq() > 1e-8f) {
+                            const Vec3 d_com = recompute_body_physics(b, bp, config_.linear_drag);
+                            if (d_com.x * d_com.x + d_com.y * d_com.y > 1e-8f) {
                                 const Vec2 shift = local_to_world_offset(d_com.x, d_com.y, cos_na, sin_na);
                                 const float sx = apply_topology_coord(pool_.x[i] + shift.x, world_w, topo);
                                 const float sy = apply_topology_coord(pool_.y[i] + shift.y, world_h, topo);
@@ -2158,18 +2153,19 @@ void Simulation::phase2_ordered_commit() {
                 }
             }
 
-            // Asexual mitosis / budding reproduction (1-cell mutated zygote).
+            // Asexual mitosis / budding reproduction (1-segment mutated zygote).
             const float asex_bias = 1.0f + 0.25f * (tr.mating_preference - 0.5f);
             const float req_asex_e = std::max(
                 config_.repro_min_energy * asex_bias,
                 pool_.max_energy[i] * tr.repro_energy_ratio * asex_bias
             );
+            const float core_rad = segment_bounding_radius(bp.segments[0]);
             if (config_.enable_reproduction && !dormant && act.want_reproduce_asexual &&
                 mated_this_tick_[i] == 0U && pool_.repro_cooldown[i] == 0U &&
                 pool_.age_ticks[i] >= config_.repro_min_age_ticks &&
                 pool_.energy[i] >= req_asex_e &&
                 (pool_.count() + pending_births_.size()) < pool_.capacity()) {
-                const float spawn_dist = b.bounding_radius + b.cell_radius * 1.4f;
+                const float spawn_dist = b.bounding_radius + core_rad * 1.4f;
                 const std::array<Vec2, 4> dirs = {{
                     {-cos_na, -sin_na},
                     {-sin_na, cos_na},
@@ -2183,8 +2179,8 @@ void Simulation::phase2_ordered_commit() {
                 for (const Vec2& d : dirs) {
                     const float raw_x = pool_.x[i] + d.x * spawn_dist;
                     const float raw_y = pool_.y[i] + d.y * spawn_dist;
-                    if (bounded && (raw_x < b.cell_radius || raw_x > world_w - b.cell_radius ||
-                                    raw_y < b.cell_radius || raw_y > world_h - b.cell_radius)) {
+                    if (bounded && (raw_x < core_rad || raw_x > world_w - core_rad ||
+                                    raw_y < core_rad || raw_y > world_h - core_rad)) {
                         continue;
                     }
                     const float wx = apply_topology_coord(raw_x, world_w, topo);
@@ -2198,7 +2194,7 @@ void Simulation::phase2_ordered_commit() {
                     }
                 }
                 if (spot_ok) {
-                    const float zygote_bio = cell_spec(CellType::Core).biomass_cost;
+                    const float zygote_bio = organ_spec(OrganType::Core).biomass_cost;
                     const float surplus_bio = std::max(0.0f, pool_.biomass[i] - b.living_biomass);
                     const float deficit = std::max(0.0f, zygote_bio - surplus_bio);
                     if (deficit <= 1e-6f || fields_.nutrient_at(sx, sy) >= deficit) {
@@ -2229,10 +2225,10 @@ void Simulation::phase2_ordered_commit() {
                             pb.mutation_events = mut_cnt;
                             pb.desc.x = sx;
                             pb.desc.y = sy;
-                            pb.desc.angle = wrap_angle(new_angle + asex_rng.uniform_f32(-0.6f, 0.6f));
+                            pb.desc.yaw = wrap_angle(new_angle + asex_rng.uniform_f32(-0.6f, 0.6f));
                             pb.desc.vx = pool_.vx[i] + chosen_dir.x * 6.0f;
                             pb.desc.vy = pool_.vy[i] + chosen_dir.y * 6.0f;
-                            pb.desc.omega = 0.0f;
+                            pb.desc.omega_yaw = 0.0f;
                             pb.desc.species_id = pool_.species_id[i];
                             pb.desc.flags = kEntityFlagAlive;
                             pb.desc.use_blueprint = true;
@@ -2240,8 +2236,7 @@ void Simulation::phase2_ordered_commit() {
                             pb.desc.use_program = true;
                             pb.desc.program = child_g.program;
                             pb.desc.generation = pool_.generation[i] + 1U;
-                            pb.desc.initial_grown_cells = 1U;
-                            pb.desc.cell_radius = b.cell_radius;
+                            pb.desc.initial_grown_segments = 1U;
                             pb.desc.drag_scale = config_.linear_drag;
                             pb.desc.traits = child_g.traits;
                             pb.desc.use_traits_color = true;
@@ -2258,30 +2253,34 @@ void Simulation::phase2_ordered_commit() {
 
             // Spore / Egg Sac propagule launch (mutated drifting zygote).
             if (!dormant && act.want_spore && pool_.spore_cooldown[i] == 0U &&
-                b.type_counts[static_cast<uint8_t>(CellType::SporeSac)] > 0U &&
+                b.type_counts[static_cast<uint8_t>(OrganType::SporeSac)] > 0U &&
                 pool_.energy[i] >= pool_.max_energy[i] * tr.spore_energy_ratio &&
                 pool_.energy[i] > config_.spore_launch_energy + 4.0f &&
                 (pool_.count() + pending_births_.size()) < pool_.capacity()) {
-                uint32_t sac_k = kMaxBodyCells;
+                uint32_t sac_k = kMaxBodySegments;
                 for (uint32_t k = 0; k < bp.count; ++k) {
-                    if (b.is_cell_grown(k) && bp.cells[k].type == CellType::SporeSac) {
+                    if (b.is_segment_grown(k) && bp.segments[k].type == OrganType::SporeSac) {
                         sac_k = k;
                         break;
                     }
                 }
-                if (sac_k < kMaxBodyCells) {
-                    const Vec2 sac_off = local_to_world_offset(b.cell_lx[sac_k], b.cell_ly[sac_k], cos_na, sin_na);
-                    const Vec2 ldir = hex_dir_unit(bp.cells[sac_k].orientation);
+                if (sac_k < kMaxBodySegments) {
+                    const Vec3 lm = b.poses[sac_k].local_mid();
+                    const Vec3 lf = b.poses[sac_k].local_orient.forward();
+                    const float lxy = std::sqrt(lf.x * lf.x + lf.y * lf.y);
+                    const Vec2 ldir = (lxy > 1e-4f) ? Vec2{lf.x / lxy, lf.y / lxy} : Vec2{1.0f, 0.0f};
+                    const Vec2 sac_off = local_to_world_offset(lm.x, lm.y, cos_na, sin_na);
                     const Vec2 wdir = local_to_world_offset(ldir.x, ldir.y, cos_na, sin_na);
-                    const float raw_sx = pool_.x[i] + sac_off.x + wdir.x * (b.cell_radius * 2.2f);
-                    const float raw_sy = pool_.y[i] + sac_off.y + wdir.y * (b.cell_radius * 2.2f);
+                    const float sac_rad = segment_bounding_radius(bp.segments[sac_k]);
+                    const float raw_sx = pool_.x[i] + sac_off.x + wdir.x * (sac_rad * 2.2f);
+                    const float raw_sy = pool_.y[i] + sac_off.y + wdir.y * (sac_rad * 2.2f);
                     const bool spore_in_bounds = !bounded ||
-                        (raw_sx >= b.cell_radius && raw_sx <= world_w - b.cell_radius &&
-                         raw_sy >= b.cell_radius && raw_sy <= world_h - b.cell_radius);
+                        (raw_sx >= core_rad && raw_sx <= world_w - core_rad &&
+                         raw_sy >= core_rad && raw_sy <= world_h - core_rad);
                     const float sx = apply_topology_coord(raw_sx, world_w, topo);
                     const float sy = apply_topology_coord(raw_sy, world_h, topo);
                     if (spore_in_bounds && !fields_.is_rock_at(sx, sy)) {
-                        const float spore_bio = cell_spec(CellType::Core).biomass_cost;
+                        const float spore_bio = organ_spec(OrganType::Core).biomass_cost;
                         const float surplus_bio = std::max(0.0f, pool_.biomass[i] - b.living_biomass);
                         const float deficit = std::max(0.0f, spore_bio - surplus_bio);
                         const bool has_matter = (deficit <= 1e-6f) || (fields_.nutrient_at(sx, sy) >= deficit);
@@ -2309,10 +2308,10 @@ void Simulation::phase2_ordered_commit() {
                                 pb.mutation_events = mut_cnt;
                                 pb.desc.x = sx;
                                 pb.desc.y = sy;
-                                pb.desc.angle = new_angle;
+                                pb.desc.yaw = new_angle;
                                 pb.desc.vx = pool_.vx[i] + wdir.x * config_.spore_launch_speed;
                                 pb.desc.vy = pool_.vy[i] + wdir.y * config_.spore_launch_speed;
-                                pb.desc.omega = 0.0f;
+                                pb.desc.omega_yaw = 0.0f;
                                 pb.desc.species_id = pool_.species_id[i];
                                 pb.desc.flags = static_cast<uint8_t>(kEntityFlagAlive | kEntityFlagSpore);
                                 pb.desc.use_blueprint = true;
@@ -2320,8 +2319,7 @@ void Simulation::phase2_ordered_commit() {
                                 pb.desc.use_program = true;
                                 pb.desc.program = spore_g.program;
                                 pb.desc.generation = pool_.generation[i] + 1U;
-                                pb.desc.initial_grown_cells = 1U; // 1-cell zygote/spore!
-                                pb.desc.cell_radius = b.cell_radius;
+                                pb.desc.initial_grown_segments = 1U;
                                 pb.desc.drag_scale = config_.linear_drag;
                                 pb.desc.traits = spore_g.traits;
                                 pb.desc.use_traits_color = true;
@@ -2339,7 +2337,7 @@ void Simulation::phase2_ordered_commit() {
         }
 
         // Death check: Core destroyed or starved.
-        if (pool_.energy[i] <= 0.0f || b.cell_hp[0] <= 0.0f || pool_.hp[i] <= 0.0f) {
+        if (pool_.energy[i] <= 0.0f || b.segment_hp[0] <= 0.0f || pool_.hp[i] <= 0.0f) {
             pool_.flags[i] = static_cast<uint8_t>(pool_.flags[i] | kEntityFlagPendingDeath);
         }
     }
@@ -2427,15 +2425,22 @@ void Simulation::run_abiogenesis_floor() {
     Rng abio_rng(derive_seed(config_.seed, tick_, 0xAB106E45ULL));
 
     for (uint32_t s = 0; s < to_spawn; ++s) {
-        // Minimal 2-cell primordial seed: autotroph (Core + Photosynthesizer) or grazer (Core + Mouth).
+        // Minimal 2-segment primordial seed: autotroph (Core + Photosynthesizer) or grazer (Core + Mouth).
         const bool make_auto = abio_rng.chance(0.6f);
         BodyBlueprint bp{};
         bp.count = 2;
-        bp.cells[0] = {0, 0, CellType::Core, 0, 0};
-        bp.cells[1] = {1, 0, make_auto ? CellType::Photosynthesizer : CellType::Mouth, 0, 0};
+        bp.segments[0] = sanitize_segment(SegmentGene{}, true);
+        SegmentGene child_seg{};
+        child_seg.parent_idx = 0;
+        child_seg.type = make_auto ? OrganType::Photosynthesizer : OrganType::Mouth;
+        child_seg.attach_u = 1.0f;
+        child_seg.length = 3.2f;
+        child_seg.radius_x = 1.6f;
+        child_seg.radius_y = make_auto ? 0.55f : 1.2f;
+        bp.segments[1] = child_seg;
         bp = sanitize_blueprint(bp);
 
-        const float seed_bio = cell_spec(CellType::Core).biomass_cost;
+        const float seed_bio = organ_spec(OrganType::Core).biomass_cost;
 
         // Sample candidate grid cells to pick a sunlit, nutrient-rich passable zone.
         uint32_t best_cell = cell_cnt;
@@ -2488,7 +2493,8 @@ void Simulation::run_abiogenesis_floor() {
         EntitySpawnDesc desc{};
         desc.x = px;
         desc.y = py;
-        desc.angle = abio_rng.uniform_f32(-kPi, kPi);
+        desc.z = fields_.sample_height(px, py);
+        desc.yaw = abio_rng.uniform_f32(-kPi, kPi);
         desc.species_id = 0U; // Register fresh founder clade.
         desc.flags = kEntityFlagAlive;
         desc.use_blueprint = true;
@@ -2496,8 +2502,7 @@ void Simulation::run_abiogenesis_floor() {
         desc.use_program = true;
         desc.program = g.program;
         desc.generation = 0U;
-        desc.initial_grown_cells = 1U;
-        desc.cell_radius = config_.hex_cell_radius;
+        desc.initial_grown_segments = 1U;
         desc.drag_scale = config_.linear_drag;
         desc.traits = g.traits;
         desc.use_traits_color = true;
@@ -2723,13 +2728,14 @@ uint32_t Simulation::apply_rock_brush(float wx, float wy, float radius, bool add
         if (add_rock) {
             bool overlapping = fields_.is_rock_at(pool_.x[i], pool_.y[i]);
             if (!overlapping && pool_.body[i].grown_count > 1U) {
-                const float ca = std::cos(pool_.angle[i]);
-                const float sa = std::sin(pool_.angle[i]);
+                const float ca = std::cos(pool_.yaw[i]);
+                const float sa = std::sin(pool_.yaw[i]);
                 const auto& bp = pool_.blueprint[i];
                 const auto& b = pool_.body[i];
                 for (uint32_t k = 0; k < bp.count; ++k) {
-                    if (!b.is_cell_grown(k)) continue;
-                    const Vec2 off = local_to_world_offset(b.cell_lx[k], b.cell_ly[k], ca, sa);
+                    if (!b.is_segment_grown(k)) continue;
+                    const Vec3 lm = b.poses[k].local_mid();
+                    const Vec2 off = local_to_world_offset(lm.x, lm.y, ca, sa);
                     if (fields_.is_rock_at(pool_.x[i] + off.x, pool_.y[i] + off.y)) {
                         overlapping = true;
                         break;
@@ -2759,7 +2765,7 @@ uint32_t Simulation::apply_rock_brush(float wx, float wy, float radius, bool add
                                 pool_.y[i] = (static_cast<float>(fy) + 0.5f) * ch;
                                 pool_.vx[i] = 0.0f;
                                 pool_.vy[i] = 0.0f;
-                                pool_.omega[i] = 0.0f;
+                                pool_.omega_yaw[i] = 0.0f;
                                 pool_.latch_type[i] = LatchType::None;
                                 pool_.latch_target[i] = kInvalidHandle;
                                 any_moved = true;
@@ -2921,7 +2927,7 @@ bool Simulation::mutate_entity_by_id(uint64_t entity_id, float intensity, uint64
     pool_.color_b[i] = g.traits.base_b;
     // Re-sync grown body to new blueprint count without losing grown progress.
     const uint32_t keep_grown = std::clamp<uint32_t>(pool_.body[i].grown_count, 1U, g.blueprint.count);
-    init_body_state(pool_.body[i], g.blueprint, keep_grown, pool_.body[i].cell_radius, config_.linear_drag);
+    init_body_state(pool_.body[i], g.blueprint, keep_grown, config_.linear_drag);
     pool_.latch_type[i] = LatchType::None;
     pool_.latch_target[i] = kInvalidHandle;
     pool_.sync_body_scalars(i);
@@ -2960,7 +2966,7 @@ uint32_t Simulation::mutate_in_radius(
             pool_.color_g[i] = g.traits.base_g;
             pool_.color_b[i] = g.traits.base_b;
             const uint32_t keep_grown = std::clamp<uint32_t>(pool_.body[i].grown_count, 1U, g.blueprint.count);
-            init_body_state(pool_.body[i], g.blueprint, keep_grown, pool_.body[i].cell_radius, config_.linear_drag);
+            init_body_state(pool_.body[i], g.blueprint, keep_grown, config_.linear_drag);
             pool_.latch_type[i] = LatchType::None;
             pool_.latch_target[i] = kInvalidHandle;
             pool_.sync_body_scalars(i);
@@ -2985,58 +2991,27 @@ EntityHandle Simulation::spawn_archetype_at(uint32_t archetype_idx, float wx, fl
         return kInvalidHandle;
     }
 
-    const std::array<BodyBlueprint, 6> archetypes = {{
-        make_autotroph_blueprint(),
-        make_grazer_blueprint(),
-        make_predator_blueprint(),
-        make_armored_scavenger_blueprint(),
-        make_parasite_blueprint(),
-        make_anchored_filter_blueprint(),
-    }};
-    const std::array<GpProgram, 6> programs = {{
-        make_autotroph_program(),
-        make_grazer_program(),
-        make_predator_program(),
-        make_armored_scavenger_program(),
-        make_parasite_program(),
-        make_anchored_filter_program(),
-    }};
-
-    const uint32_t arch = archetype_idx % 6U;
+    const uint32_t arch = archetype_idx % kArchetypeCount;
     Rng rng(derive_seed(config_.seed, tick_ ^ 0x5A01ULL, seed_salt + pool_.next_id()));
-
-    PhysiologyTraits tr{};
-    tr.temp_preference = fields_.sample_temperature(px, py);
-    tr.growth_energy_ratio = 0.62f;
-    tr.spore_energy_ratio = 0.78f;
-    tr.repro_energy_ratio = 0.78f;
-    tr.offspring_energy_share = 0.42f;
-    tr.mating_preference = 0.50f;
-    tr.mutation_rate = 0.08f;
-    switch (arch) {
-        case 0: tr.diet = 0.0f; tr.toxin_resistance = 0.20f; tr.base_r = 0.20f; tr.base_g = 0.85f; tr.base_b = 0.30f; break;
-        case 1: tr.diet = 0.10f; tr.toxin_resistance = 0.25f; tr.base_r = 0.25f; tr.base_g = 0.72f; tr.base_b = 0.88f; break;
-        case 2: tr.diet = 0.92f; tr.toxin_resistance = 0.40f; tr.base_r = 0.92f; tr.base_g = 0.24f; tr.base_b = 0.20f; break;
-        case 3: tr.diet = 0.75f; tr.toxin_resistance = 0.55f; tr.base_r = 0.66f; tr.base_g = 0.58f; tr.base_b = 0.40f; break;
-        case 4: tr.diet = 0.80f; tr.toxin_resistance = 0.45f; tr.base_r = 0.84f; tr.base_g = 0.25f; tr.base_b = 0.84f; break;
-        default: tr.diet = 0.25f; tr.toxin_resistance = 0.30f; tr.base_r = 0.28f; tr.base_g = 0.68f; tr.base_b = 0.78f; break;
-    }
+    Genome g = make_archetype_genome(arch);
+    g.traits.temp_preference = fields_.sample_temperature(px, py);
+    g.traits = sanitize_traits(g.traits);
 
     EntitySpawnDesc desc{};
     desc.x = px;
     desc.y = py;
-    desc.angle = rng.uniform_f32(-kPi, kPi);
+    desc.z = fields_.sample_height(px, py);
+    desc.yaw = rng.uniform_f32(-kPi, kPi);
     desc.species_id = arch + 1U;
     desc.flags = kEntityFlagAlive;
     desc.use_blueprint = true;
-    desc.blueprint = archetypes[arch];
+    desc.blueprint = g.blueprint;
     desc.use_program = true;
-    desc.program = programs[arch];
+    desc.program = g.program;
     desc.generation = 0U;
-    desc.initial_grown_cells = 0U; // Fully grown for immediate sandbox fun
-    desc.cell_radius = config_.hex_cell_radius;
+    desc.initial_grown_segments = 0U; // Fully grown for immediate sandbox fun
     desc.drag_scale = config_.linear_drag;
-    desc.traits = tr;
+    desc.traits = g.traits;
     desc.use_traits_color = true;
     desc.initial_energy_ratio = 0.70f;
 
@@ -3069,7 +3044,8 @@ EntityHandle Simulation::spawn_genome_at(
     EntitySpawnDesc desc{};
     desc.x = px;
     desc.y = py;
-    desc.angle = 0.0f;
+    desc.z = fields_.sample_height(px, py);
+    desc.yaw = 0.0f;
     desc.species_id = preferred_species_id;
     desc.flags = kEntityFlagAlive;
     desc.use_blueprint = true;
@@ -3077,8 +3053,7 @@ EntityHandle Simulation::spawn_genome_at(
     desc.use_program = true;
     desc.program = g.program;
     desc.generation = generation;
-    desc.initial_grown_cells = 0U;
-    desc.cell_radius = config_.hex_cell_radius;
+    desc.initial_grown_segments = 0U;
     desc.drag_scale = config_.linear_drag;
     desc.traits = g.traits;
     desc.use_traits_color = true;
@@ -3121,12 +3096,20 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_u8(pool_.latch_host_cell[i]);
         hasher.mix_f32(pool_.latch_anchor_x[i]);
         hasher.mix_f32(pool_.latch_anchor_y[i]);
+        hasher.mix_f32(pool_.latch_anchor_z[i]);
         hasher.mix_f32(pool_.x[i]);
         hasher.mix_f32(pool_.y[i]);
-        hasher.mix_f32(pool_.angle[i]);
+        hasher.mix_f32(pool_.z[i]);
+        hasher.mix_f32(pool_.yaw[i]);
+        hasher.mix_f32(pool_.pitch[i]);
+        hasher.mix_f32(pool_.roll[i]);
         hasher.mix_f32(pool_.vx[i]);
         hasher.mix_f32(pool_.vy[i]);
-        hasher.mix_f32(pool_.omega[i]);
+        hasher.mix_f32(pool_.vz[i]);
+        hasher.mix_f32(pool_.omega_yaw[i]);
+        hasher.mix_f32(pool_.omega_pitch[i]);
+        hasher.mix_f32(pool_.omega_roll[i]);
+        hasher.mix_f32(pool_.gait_phase[i]);
         hasher.mix_f32(pool_.mass[i]);
         hasher.mix_f32(pool_.inertia[i]);
         hasher.mix_f32(pool_.radius[i]);
@@ -3134,6 +3117,9 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_f32(pool_.hp[i]);
         hasher.mix_f32(pool_.biomass[i]);
         hasher.mix_f32(pool_.toxin_load[i]);
+        hasher.mix_f32(pool_.oxygen[i]);
+        hasher.mix_f32(pool_.hydration[i]);
+        hasher.mix_f32(pool_.limb_contact_frac[i]);
         hasher.mix_f32(pool_.color_r[i]);
         hasher.mix_f32(pool_.color_g[i]);
         hasher.mix_f32(pool_.color_b[i]);
@@ -3142,8 +3128,8 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_u32(b.grown_mask);
         hasher.mix_u8(b.grown_count);
         for (uint32_t k = 0; k < pool_.blueprint[i].count; ++k) {
-            if (b.is_cell_grown(k)) {
-                hasher.mix_f32(b.cell_hp[k]);
+            if (b.is_segment_grown(k)) {
+                hasher.mix_f32(b.segment_hp[k]);
             }
         }
 

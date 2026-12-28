@@ -20,6 +20,10 @@ struct Genome {
 void sanitize_genome(Genome& genome) noexcept;
 void hash_genome(const Genome& genome, StateHasher& hasher) noexcept;
 
+// Builds complete multi-habitat primordial archetype genomes (0..7) and aquatic-origin seed.
+[[nodiscard]] Genome make_archetype_genome(uint32_t archetype_idx) noexcept;
+[[nodiscard]] Genome make_aquatic_origin_seed_genome() noexcept;
+
 // Generates a random valid Linear GP instruction.
 [[nodiscard]] GpInstruction random_gp_instruction(Rng& rng) noexcept;
 

@@ -19,12 +19,22 @@ constexpr uint8_t kEntityFlagSpore = 1U << 3;
 constexpr uint8_t kEntityFlagManualControl = 1U << 4;
 
 struct EntitySpawnDesc {
+    // 3D position, orientation & kinematics
     float x = 0.0f;
     float y = 0.0f;
-    float angle = 0.0f;
+    float z = 0.0f;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float roll = 0.0f;
     float vx = 0.0f;
     float vy = 0.0f;
-    float omega = 0.0f;
+    float vz = 0.0f;
+    float omega_yaw = 0.0f;
+    float omega_pitch = 0.0f;
+    float omega_roll = 0.0f;
+    float gait_phase = 0.0f;
+
+    // Rigid-body & vital defaults (used directly when use_blueprint == false)
     float radius = 6.0f;
     float mass = 1.0f;
     float inertia = 18.0f;
@@ -34,25 +44,26 @@ struct EntitySpawnDesc {
     float hp = 10.0f;
     float max_hp = 10.0f;
     float biomass = 1.0f;
+    float oxygen = 1.0f;
+    float hydration = 1.0f;
     float color_r = 0.3f;
     float color_g = 0.8f;
     float color_b = 0.4f;
     uint32_t species_id = 1;
     uint8_t flags = kEntityFlagAlive;
 
-    // Milestone 2 multi-cell morphology & physiology options.
-    // When use_blueprint == false, spawns a 1-cell Core using the explicit mass/inertia/radius/hp/energy above.
+    // 3D segment-tree morphology & physiology options.
+    // When use_blueprint == false, spawns a 1-segment Core using the explicit mass/inertia/radius/hp/energy above.
     bool use_blueprint = false;
     BodyBlueprint blueprint{};
-    uint32_t initial_grown_cells = 0; // 0 = grow entire blueprint; 1 = 1-cell zygote; N = first N cells
-    float cell_radius = 3.5f;
+    uint32_t initial_grown_segments = 0; // 0 = grow entire blueprint; 1 = 1-segment zygote; N = first N segments
     float drag_scale = 1.4f;
     PhysiologyTraits traits{};
     bool use_traits_color = false;
     uint64_t parent_id = 0;
     float initial_energy_ratio = -1.0f; // >= 0 overrides energy = max_energy * ratio when use_blueprint == true
 
-    // Milestone 3 Linear GP brain & lineage options.
+    // Linear GP brain & lineage options.
     bool use_program = false;
     GpProgram program{};
     uint32_t generation = 0;
@@ -76,8 +87,8 @@ public:
     [[nodiscard]] uint32_t resolve_dense(EntityHandle handle) const noexcept;
     [[nodiscard]] EntityHandle handle_at(uint32_t dense_idx) const noexcept;
 
-    // Synchronizes rigid-body & vital SoA scalars (mass, inv_mass, inertia, inv_inertia, drag,
-    // radius, max_energy, max_hp, hp) from body[dense_idx] after cell growth or severing.
+    // Synchronizes rigid-body & vital SoA scalars (mass, inv_mass, inertia, inv_inertia, inv_inertia_3d,
+    // drag, radius, max_energy, max_hp, hp) from body[dense_idx] after segment growth or severing.
     void sync_body_scalars(uint32_t dense_idx) noexcept;
 
     [[nodiscard]] uint32_t count() const noexcept { return count_; }
@@ -97,32 +108,43 @@ public:
     std::vector<uint32_t> repro_cooldown;
     std::vector<uint8_t> flags;
 
-    // Rigid-body kinematics & dynamics
+    // 3D rigid-body kinematics & dynamics
     std::vector<float> x;
     std::vector<float> y;
-    std::vector<float> angle;
+    std::vector<float> z;
+    std::vector<float> yaw;
+    std::vector<float> pitch;
+    std::vector<float> roll;
     std::vector<float> vx;
     std::vector<float> vy;
-    std::vector<float> omega;
+    std::vector<float> vz;
+    std::vector<float> omega_yaw;
+    std::vector<float> omega_pitch;
+    std::vector<float> omega_roll;
+    std::vector<float> gait_phase;
     std::vector<float> radius;
     std::vector<float> mass;
     std::vector<float> inv_mass;
     std::vector<float> inertia;
     std::vector<float> inv_inertia;
+    std::vector<Vec3> inv_inertia_3d;
     std::vector<float> drag;
 
-    // Vitals, coloration & toxins
+    // Vitals, habitat physiology, coloration & toxins
     std::vector<float> energy;
     std::vector<float> max_energy;
     std::vector<float> hp;
     std::vector<float> max_hp;
     std::vector<float> biomass;
     std::vector<float> toxin_load;
+    std::vector<float> oxygen;
+    std::vector<float> hydration;
+    std::vector<float> limb_contact_frac;
     std::vector<float> color_r;
     std::vector<float> color_g;
     std::vector<float> color_b;
 
-    // Multi-cell morphology, physiology traits, Linear GP brain, actuators & latch state
+    // 3D articulated morphology, physiology traits, Linear GP brain, actuators & latch state
     std::vector<BodyBlueprint> blueprint;
     std::vector<BodyState> body;
     std::vector<PhysiologyTraits> traits;
@@ -136,17 +158,23 @@ public:
     std::vector<uint8_t> latch_host_cell;
     std::vector<float> latch_anchor_x;
     std::vector<float> latch_anchor_y;
+    std::vector<float> latch_anchor_z;
 
     // Parallel Phase 1 scratch outputs (written only by entity i's worker, read in Phase 2)
     std::vector<float> force_x;
     std::vector<float> force_y;
-    std::vector<float> torque;
+    std::vector<float> force_z;
+    std::vector<float> torque_yaw;
+    std::vector<float> torque_pitch;
+    std::vector<float> torque_roll;
     std::vector<float> muscle_energy_burn;
     std::vector<float> sensed_sunlight;
     std::vector<float> sensed_temperature;
     std::vector<float> sensed_nutrient;
     std::vector<float> sensed_plant;
     std::vector<float> sensed_detritus;
+    std::vector<float> sensed_water_depth;
+    std::vector<float> sensed_slope_fwd;
     std::vector<float> sensed_flow_x;
     std::vector<float> sensed_flow_y;
     std::vector<float> sensed_pheromone_0;

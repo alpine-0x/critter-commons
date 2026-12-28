@@ -8,42 +8,85 @@
 
 namespace cc {
 
-constexpr uint32_t kMaxBodyCells = 32;
-constexpr float kSqrt3 = 1.7320508075688772f;
-constexpr float kHalfSqrt3 = 0.8660254037844386f;
+constexpr uint32_t kMaxBodySegments = 24;
+constexpr uint32_t kMaxBodyCells = kMaxBodySegments; // Compatibility alias for Milestone 7/8 transition
+constexpr uint32_t kArchetypeCount = 8;
 
-enum class CellType : uint8_t {
+// Physical bounds for sanitized SegmentGene fields.
+constexpr float kSegAttachUMin = 0.0f;
+constexpr float kSegAttachUMax = 1.0f;
+constexpr float kSegAttachPitchMin = -1.40f;
+constexpr float kSegAttachPitchMax = 1.40f;
+constexpr float kSegLengthMin = 1.5f;
+constexpr float kSegLengthMax = 14.0f;
+constexpr float kSegRadiusMin = 0.35f;
+constexpr float kSegRadiusMax = 5.5f;
+constexpr float kSegRestPitchMin = -1.35f;
+constexpr float kSegRestPitchMax = 1.35f;
+constexpr float kSegRestYawMin = -1.50f;
+constexpr float kSegRestYawMax = 1.50f;
+constexpr float kSegCpgAmpMax = 1.20f;
+constexpr float kSegCpgFreqMin = 0.25f;
+constexpr float kSegCpgFreqMax = 4.0f;
+constexpr float kSegCpgWaterScaleMin = 0.15f;
+constexpr float kSegCpgWaterScaleMax = 2.5f;
+constexpr float kSymmetryAxisEps = 0.08f;
+
+// Reference segment geometry corresponding to 1.0x OrganSpec nominal mass/HP/biomass.
+constexpr float kSegRefLength = 4.5f;
+constexpr float kSegRefRadius = 1.8f;
+constexpr float kSegRefVolume = kSegRefLength * kSegRefRadius * kSegRefRadius;
+
+enum class OrganType : uint8_t {
     Core = 0,             // Metabolic hub, GP brain host, digests ingested matter into ATP
-    Mouth = 1,            // Grazes plants/algae, eats detritus/meat, bites soft enemy cells
-    Spike = 2,            // Velocity- and mass-scaled melee puncture weapon
+    Mouth = 1,            // Grazes plants/algae, eats detritus/meat, bites soft enemy segments
+    Spike = 2,            // Velocity- and mass-scaled melee puncture weapon / claw
     Armor = 3,            // High HP and spike/bite damage reduction; heavy mass & drag
-    Muscle = 4,           // Directional thrust & rotational torque relative to center of mass
-    Eye = 5,              // Directional vision ray/cone (distance, RGB, contrast, target class)
-    Photosynthesizer = 6, // Passive solar ATP generation
+    Muscle = 4,           // Motorized limb/tail segment producing locomotion & CPG torque
+    Eye = 5,              // Directional 3D vision cone (distance, yaw/pitch, RGB, contrast, class)
+    Photosynthesizer = 6, // Passive solar ATP generation (frond/leaf)
     Fat = 7,              // Expands max energy & biomass reserve capacity
     Venom = 8,            // Injects toxin on contact / poisons attackers on bite
     PheromoneGland = 9,   // Emits selected pheromone channel into world grid
-    Grip = 10,            // Anchors to rock obstacles OR latches onto living host to siphon energy
+    Grip = 10,            // Anchors to substrate/cliffs OR latches onto living host to siphon energy
     SporeSac = 11,        // Launches low-cost drifting propagule spores
     Count = 12
 };
 
-constexpr uint32_t kCellTypeCount = static_cast<uint32_t>(CellType::Count);
+using CellType = OrganType; // Compatibility alias for Milestone 7/8 transition
+constexpr uint32_t kOrganTypeCount = static_cast<uint32_t>(OrganType::Count);
+constexpr uint32_t kCellTypeCount = kOrganTypeCount;
 
-struct CellSpec {
-    CellType type = CellType::Core;
+enum class ArchetypeKind : uint8_t {
+    AquaticGrazer = 0,
+    AquaticHunter = 1,
+    KelpAutotroph = 2,
+    AmphibiousCrawler = 3,
+    CoastalParasite = 4,
+    QuadrupedGrazer = 5,
+    RaptorialPredator = 6,
+    ArmoredScavenger = 7,
+    Count = 8
+};
+
+struct OrganSpec {
+    OrganType type = OrganType::Core;
     const char* name = "Core";
     float mass = 1.0f;
     float max_hp = 10.0f;
     float drag = 0.25f;
     float basal_upkeep = 0.10f;     // Energy/sec baseline multiplier
     float energy_capacity = 4.0f;   // Contribution to max_energy
-    float biomass_cost = 0.30f;     // Physical biomass per grown cell
+    float biomass_cost = 0.30f;     // Physical biomass per grown segment
     float damage_reduction = 0.0f;  // Fraction [0, 1) of melee/bite damage negated
 };
 
-[[nodiscard]] const CellSpec& cell_spec(CellType type) noexcept;
-[[nodiscard]] const char* cell_type_name(CellType type) noexcept;
+using CellSpec = OrganSpec;
+
+[[nodiscard]] const OrganSpec& organ_spec(OrganType type) noexcept;
+[[nodiscard]] const char* organ_type_name(OrganType type) noexcept;
+[[nodiscard]] inline const OrganSpec& cell_spec(OrganType type) noexcept { return organ_spec(type); }
+[[nodiscard]] inline const char* cell_type_name(OrganType type) noexcept { return organ_type_name(type); }
 
 enum class LatchType : uint8_t {
     None = 0,
@@ -61,7 +104,8 @@ enum class VisionTargetClass : uint8_t {
 
 struct VisionReading {
     float distance = 1.0f;     // Normalized [0, 1], 1.0 = nothing detected
-    float rel_angle = 0.0f;    // Relative angle [-pi, pi] in creature local frame
+    float rel_angle = 0.0f;    // Horizontal relative yaw [-pi, pi] in creature local frame
+    float rel_pitch = 0.0f;    // Vertical relative pitch [-pi/2, pi/2] in creature local frame
     float color_r = 0.0f;
     float color_g = 0.0f;
     float color_b = 0.0f;
@@ -70,16 +114,35 @@ struct VisionReading {
     uint32_t target_dense = EntityHandle::kInvalidSlot;
 };
 
-struct CellGene {
-    int8_t q = 0;
-    int8_t r = 0;
-    CellType type = CellType::Core;
-    uint8_t orientation = 0; // 0..5 => local angle = orientation * (pi / 3)
-    uint8_t param = 0;       // Cell-specific parameter (e.g., pheromone channel 0..2)
+// 3D articulated body segment gene forming a rooted tree from Core (index 0, parent_idx = -1).
+struct SegmentGene {
+    // Topology
+    int8_t parent_idx = -1;       // -1 for Root Core; 0 <= parent_idx < self_idx after BFS sanitization
+    OrganType type = OrganType::Core;
+    uint8_t param = 0;            // Organ-specific param (e.g., pheromone channel 0..2)
+
+    // Attachment & Shape
+    float attach_u = 0.5f;        // Attachment point along parent [0, 1] (0 = joint base, 1 = tip)
+    float attach_yaw = 0.0f;      // Relative yaw [-pi, pi]; +left (+Y), -right (-Y)
+    float attach_pitch = 0.0f;    // Relative pitch [-1.4, 1.4]; +up (+Z), -down (-Z)
+    float length = kSegRefLength; // Segment length in world units
+    float radius_x = kSegRefRadius; // Width (local Y half-axis)
+    float radius_y = kSegRefRadius; // Thickness/height (local Z half-axis); flat => fin, cylindrical => leg
+
+    // Motorized Joint & CPG Oscillator
+    float rest_pitch = 0.0f;      // Resting joint pitch offset (rad)
+    float rest_yaw = 0.0f;        // Resting joint yaw offset (rad)
+    float cpg_amp_pitch = 0.0f;   // Pitch CPG oscillation amplitude (rad)
+    float cpg_amp_yaw = 0.0f;     // Yaw CPG oscillation amplitude (rad; negated on mirror right side)
+    float cpg_freq_mult = 1.0f;   // Oscillator frequency multiplier [0.25, 4.0]
+    float cpg_phase = 0.0f;       // Oscillator phase offset [-pi, pi)
+    float cpg_mirror_phase = kPi; // Phase offset added to mirrored twin (0 = in-phase, pi = anti-phase)
+    float cpg_water_scale = 1.0f; // Amplitude multiplier when submerged [0.15, 2.5]
+    uint8_t gp_channel = 0;       // 0 = pure CPG, 1 = pitch/hop (O_PITCH_JUMP), 2 = limb action (O_LIMB_ACTION)
 };
 
 struct BodyBlueprint {
-    std::array<CellGene, kMaxBodyCells> cells{};
+    std::array<SegmentGene, kMaxBodySegments> segments{};
     uint8_t count = 1;
     bool bilateral_symmetry = false;
 };
@@ -88,10 +151,12 @@ struct PhysiologyTraits {
     float diet = 0.0f;                    // [0, 1]: 0=herbivore, 0.5=omnivore, 1=carnivore/scavenger
     float toxin_resistance = 0.1f;        // [0, 1]: mitigates incoming toxin & speeds detoxification
     float temp_preference = 20.0f;        // Optimal ambient temperature (Celsius)
+    float aquatic_terrestrial = 0.5f;     // [0, 1]: 0=gills (aquatic), 0.5=amphibious, 1=lungs (terrestrial)
+    float buoyancy_bias = 0.0f;           // [-1, 1]: -1=heavy/sinker, 0=neutral, +1=buoyant/floater
     float base_r = 0.3f;                  // Genetic base RGB [0, 1]
     float base_g = 0.8f;
     float base_b = 0.4f;
-    float growth_energy_ratio = 0.65f;    // Fraction of max_energy required to grow next cell
+    float growth_energy_ratio = 0.65f;    // Fraction of max_energy required to grow next segment
     float spore_energy_ratio = 0.75f;     // Fraction of max_energy required to launch a spore
     float repro_energy_ratio = 0.78f;     // Fraction of max_energy required for asexual/sexual reproduction
     float offspring_energy_share = 0.42f; // Fraction of parent energy invested in offspring
@@ -100,34 +165,60 @@ struct PhysiologyTraits {
 };
 
 struct ActuatorState {
-    float thrust = 0.0f;                          // [-1, 1] Muscle forward/reverse drive
-    float turn = 0.0f;                            // [-1, 1] Muscle steering torque
+    float gait_drive = 0.0f;                      // [-1, 1] Primary locomotion / CPG gait drive
+    float thrust = 0.0f;                          // Mirror of gait_drive for legacy compatibility
+    float turn = 0.0f;                            // [-1, 1] Differential left/right steering & rudder
+    float pitch_jump = 0.0f;                      // [-1, 1] Pitch / dive / hop control (gp_channel == 1)
+    float limb_action = 0.0f;                     // [-1, 1] Active strike / jaw / pincer control (gp_channel == 2)
     float ingest = 0.0f;                          // [0, 1] Mouth grazing / scavenging / biting
-    float latch = 0.0f;                           // [0, 1] > 0.5 engages Grip rock/host latch
+    float latch = 0.0f;                           // [0, 1] > 0.5 engages Grip substrate/host latch
     float venom = 0.0f;                           // [0, 1] Active venom injection boost
     std::array<float, 3> pheromone_emit = {0.0f, 0.0f, 0.0f}; // [0, 1] per channel
-    float color_shift_r = 0.0f;                   // [-1, 1] dynamic color shift
-    float color_shift_g = 0.0f;                   // [-1, 1]
-    float color_shift_b = 0.0f;                   // [-1, 1]
-    float color_glow = 0.0f;                      // [0, 1] active bioluminescent glow
+    float color_shift = 0.0f;                     // [-1, 1] Unified active chromatic shift (O_COLOR_RGB)
+    float color_shift_r = 0.0f;                   // Derived RGB shift components [-1, 1]
+    float color_shift_g = 0.0f;
+    float color_shift_b = 0.0f;
+    float color_glow = 0.0f;                      // [0, 1] Active bioluminescent glow
     bool want_dormant = false;                    // Dormancy / torpor toggle
     bool want_spore = false;                      // SporeSac launch request
     bool want_reproduce_asexual = false;          // Mitosis / budding reproduction trigger
     bool want_reproduce_sexual = false;           // Sexual mating readiness trigger
 };
 
+// Forward-kinematics evaluated 3D pose for a single body segment.
+struct SegmentPose {
+    Vec3 joint_pos{};       // World-space joint base position
+    Vec3 tip_pos{};         // World-space distal tip position
+    Quat world_orient{};    // World-space segment orientation (+X along joint -> tip)
+    Vec3 tip_vel{};         // World-space distal tip velocity (world units/sec)
+    Vec3 local_joint{};     // Body-local CoM-relative joint base position
+    Vec3 local_tip{};       // Body-local CoM-relative distal tip position
+    Quat local_orient{};    // Body-local segment orientation
+    float joint_pitch = 0.0f;
+    float joint_yaw = 0.0f;
+
+    [[nodiscard]] constexpr Vec3 mid_pos() const noexcept {
+        return (joint_pos + tip_pos) * 0.5f;
+    }
+
+    [[nodiscard]] constexpr Vec3 local_mid() const noexcept {
+        return (local_joint + local_tip) * 0.5f;
+    }
+};
+
 struct BodyState {
-    std::array<float, kMaxBodyCells> cell_hp{};
-    std::array<float, kMaxBodyCells> cell_lx{}; // Local offset relative to current CoM
-    std::array<float, kMaxBodyCells> cell_ly{};
-    uint32_t grown_mask = 1U;                   // Bit k == 1 iff blueprint cell k is alive & attached
+    std::array<float, kMaxBodySegments> segment_hp{};
+    std::array<SegmentPose, kMaxBodySegments> poses{};
+    std::array<int8_t, kMaxBodySegments> segment_side{}; // -1 = right, 0 = centerline, +1 = left
+    uint32_t grown_mask = 1U;                            // Bit k == 1 iff blueprint segment k is alive & attached
     uint8_t grown_count = 1;
-    float cell_radius = 4.0f;
-    float com_x = 0.0f;                         // CoM in raw hex lattice space
-    float com_y = 0.0f;
+    bool poses_valid = false;
+    Vec3 com{};                                          // Rest-pose CoM in raw segment-tree space
     float bounding_radius = 4.0f;
     float total_mass = 1.0f;
-    float total_inertia = 8.0f;
+    Vec3 inertia_diag{8.0f, 8.0f, 8.0f};                 // 3D principal inertia (Ix, Iy, Iz) about CoM
+    float total_inertia = 8.0f;                          // Yaw inertia (= inertia_diag.z)
+    float total_fin_area = 0.0f;                         // Hydrodynamic fin area summed over grown segments
     float total_drag = 1.0f;
     float total_max_energy = 24.0f;
     float total_max_hp = 18.0f;
@@ -135,69 +226,18 @@ struct BodyState {
     float total_upkeep = 0.14f;
     float living_biomass = 0.40f;
     float max_biomass = 1.20f;
-    std::array<uint8_t, kCellTypeCount> type_counts{};
+    std::array<uint8_t, kOrganTypeCount> type_counts{};
+
+    [[nodiscard]] bool is_segment_grown(uint32_t k) const noexcept {
+        return k < kMaxBodySegments && ((grown_mask & (1U << k)) != 0U);
+    }
 
     [[nodiscard]] bool is_cell_grown(uint32_t k) const noexcept {
-        return k < kMaxBodyCells && ((grown_mask & (1U << k)) != 0U);
+        return is_segment_grown(k);
     }
 };
 
-// Six unit hex neighbor steps in axial (q, r) coordinates matching orientation 0..5.
-inline constexpr std::array<std::pair<int8_t, int8_t>, 6> kHexDirs = {{
-    {1, 0},   // dir 0: 0 deg (+X)
-    {0, 1},   // dir 1: 60 deg
-    {-1, 1},  // dir 2: 120 deg
-    {-1, 0},  // dir 3: 180 deg (-X)
-    {0, -1},  // dir 4: 240 deg
-    {1, -1},  // dir 5: 300 deg
-}};
-
-[[nodiscard]] constexpr Vec2 hex_to_local(int8_t q, int8_t r, float cell_radius) noexcept {
-    const float spacing = 2.0f * cell_radius;
-    const float fq = static_cast<float>(q);
-    const float fr = static_cast<float>(r);
-    return {
-        spacing * (fq + 0.5f * fr),
-        spacing * (kHalfSqrt3 * fr),
-    };
-}
-
-[[nodiscard]] constexpr int hex_distance(int8_t q1, int8_t r1, int8_t q2, int8_t r2) noexcept {
-    const int dq = static_cast<int>(q1) - static_cast<int>(q2);
-    const int dr = static_cast<int>(r1) - static_cast<int>(r2);
-    const int ds = -dq - dr;
-    const int aq = dq < 0 ? -dq : dq;
-    const int ar = dr < 0 ? -dr : dr;
-    const int as = ds < 0 ? -ds : ds;
-    return (aq + ar + as) / 2;
-}
-
-[[nodiscard]] constexpr bool hex_are_adjacent(int8_t q1, int8_t r1, int8_t q2, int8_t r2) noexcept {
-    return hex_distance(q1, r1, q2, r2) == 1;
-}
-
-// Bilateral mirror across the local forward (+X, y = 0) axis.
-[[nodiscard]] constexpr std::pair<int8_t, int8_t> hex_mirror(int8_t q, int8_t r) noexcept {
-    return {static_cast<int8_t>(q + r), static_cast<int8_t>(-r)};
-}
-
-[[nodiscard]] constexpr uint8_t hex_mirror_dir(uint8_t dir) noexcept {
-    return static_cast<uint8_t>((6U - (dir % 6U)) % 6U);
-}
-
-[[nodiscard]] inline Vec2 hex_dir_unit(uint8_t orientation) noexcept {
-    constexpr std::array<Vec2, 6> kUnit = {{
-        {1.0f, 0.0f},
-        {0.5f, kHalfSqrt3},
-        {-0.5f, kHalfSqrt3},
-        {-1.0f, 0.0f},
-        {-0.5f, -kHalfSqrt3},
-        {0.5f, -kHalfSqrt3},
-    }};
-    return kUnit[orientation % 6U];
-}
-
-// Transforms a local CoM-relative offset (lx, ly) into world delta given precomputed (cos_a, sin_a).
+// Transforms a local 2D CoM-relative offset (lx, ly) into world delta given precomputed (cos_a, sin_a).
 [[nodiscard]] constexpr Vec2 local_to_world_offset(float lx, float ly, float cos_a, float sin_a) noexcept {
     return {
         lx * cos_a - ly * sin_a,
@@ -205,52 +245,136 @@ inline constexpr std::array<std::pair<int8_t, int8_t>, 6> kHexDirs = {{
     };
 }
 
-// Validates, deduplicates, expands bilateral symmetry (if enabled), and orders cells in BFS
-// topological order from Core (0, 0) so cell-by-cell growth is always connected.
-BodyBlueprint sanitize_blueprint(const BodyBlueprint& raw) noexcept;
+// Shape-driven physical metrics for individual 3D segments.
+[[nodiscard]] float segment_volume_ratio(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_mass(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_max_hp(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_biomass_cost(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_energy_capacity(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_basal_upkeep(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_drag(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_flatness(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_fin_area(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_bounding_radius(const SegmentGene& seg) noexcept;
+[[nodiscard]] bool segment_is_fin_like(const SegmentGene& seg) noexcept;
+[[nodiscard]] bool segment_is_leg_like(const SegmentGene& seg) noexcept;
+
+// Symmetry helpers for 3D segment trees.
+[[nodiscard]] bool is_segment_on_centerline(const SegmentGene& seg) noexcept;
+[[nodiscard]] std::array<int8_t, kMaxBodySegments> compute_segment_sides(const BodyBlueprint& bp) noexcept;
+[[nodiscard]] SegmentGene make_mirrored_segment(
+    const SegmentGene& seg,
+    int8_t mirror_parent_idx,
+    int8_t src_side
+) noexcept;
+[[nodiscard]] int8_t find_mirror_segment(const BodyBlueprint& bp, uint32_t seg_idx) noexcept;
+
+// Sanitizes a single SegmentGene's dimensions, angles, CPG parameters, and organ type.
+[[nodiscard]] SegmentGene sanitize_segment(const SegmentGene& raw, bool is_root) noexcept;
+
+// Validates, clamps, expands bilateral symmetry of left/right limb subtrees (if enabled),
+// and orders all reachable segments in canonical BFS topological order from Core (index 0).
+[[nodiscard]] BodyBlueprint sanitize_blueprint(const BodyBlueprint& raw) noexcept;
 
 // Sanitizes physiological traits to finite, valid ranges.
-PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept;
+[[nodiscard]] PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept;
 
-// Initializes BodyState for a sanitized blueprint with `initial_grown_cells` cells grown
+// Initializes BodyState for a sanitized blueprint with `initial_grown_segments` segments grown
 // (0 = grow entire blueprint; clamped to [1, bp.count]).
 void init_body_state(
     BodyState& body,
     const BodyBlueprint& bp,
-    uint32_t initial_grown_cells,
-    float cell_radius,
+    uint32_t initial_grown_segments = 0,
     float drag_scale = 1.0f
 ) noexcept;
 
-// Recomputes CoM, cell_lx/ly, bounding_radius, mass, inertia, drag, capacities, and type counts
-// from the currently grown cells. Returns the shift in raw lattice CoM (new_com - old_com).
-Vec2 recompute_body_physics(
+// Recomputes 3D CoM, rest-pose local segment poses, bounding_radius, mass, 3D inertia_diag,
+// fin area, drag, capacities, segment sides, and type counts from currently grown segments.
+// Returns the 3D shift in raw tree CoM (new_com - old_com).
+Vec3 recompute_body_physics(
     BodyState& body,
     const BodyBlueprint& bp,
     float drag_scale = 1.0f
 ) noexcept;
 
-// Finds the next blueprint cell index eligible to grow (not yet grown, adjacent to an alive cell).
-// Returns kMaxBodyCells if the body is fully grown or no adjacent cell exists.
-[[nodiscard]] uint32_t find_next_growth_cell(
+// Forward kinematics evaluator: computes per-segment 3D joint positions, tip positions,
+// local & world orientations, CPG + GP joint angles, and world-space tip velocities.
+// When `dt > 1e-6f` and `body.poses_valid == true`, computes `tip_vel = (new_tip - prev_tip) / dt`.
+void evaluate_segment_poses(
+    BodyState& body,
+    const BodyBlueprint& bp,
+    Vec3 root_pos,
+    Quat root_orient,
+    float gait_phase,
+    float gait_drive,
+    float turn,
+    float pitch_jump,
+    float limb_action,
+    float water_blend,
+    float dt = 0.0f
+) noexcept;
+
+// Finds the next blueprint segment index eligible to grow (ungrown with a currently grown parent).
+// Returns kMaxBodySegments if the body is fully grown or no eligible segment exists.
+[[nodiscard]] uint32_t find_next_growth_segment(
     const BodyState& body,
     const BodyBlueprint& bp
 ) noexcept;
+[[nodiscard]] inline uint32_t find_next_growth_cell(
+    const BodyState& body,
+    const BodyBlueprint& bp
+) noexcept {
+    return find_next_growth_segment(body, bp);
+}
 
-// Removes any non-core cells that are no longer connected to Core (0, 0) after damage/severing.
-// Returns the number of detached cells pruned and writes their total biomass cost into `out_biomass`.
-uint32_t prune_disconnected_cells(
+// Removes any non-core segments whose parent chain no longer connects to Core (index 0).
+// Returns the number of detached segments pruned and writes their total biomass cost into `out_biomass`.
+uint32_t prune_disconnected_segments(
     BodyState& body,
     const BodyBlueprint& bp,
     float& out_biomass
 ) noexcept;
+inline uint32_t prune_disconnected_cells(
+    BodyState& body,
+    const BodyBlueprint& bp,
+    float& out_biomass
+) noexcept {
+    return prune_disconnected_segments(body, bp, out_biomass);
+}
 
-// Primordial archetype blueprints covering all 12 cell types.
-[[nodiscard]] BodyBlueprint make_autotroph_blueprint() noexcept;
-[[nodiscard]] BodyBlueprint make_grazer_blueprint() noexcept;
-[[nodiscard]] BodyBlueprint make_predator_blueprint() noexcept;
+// ============================================================================
+// 8 Multi-Habitat 3D Primordial Archetypes + Aquatic-Origin Seed
+// ============================================================================
+[[nodiscard]] const char* archetype_name(ArchetypeKind kind) noexcept;
+
+[[nodiscard]] BodyBlueprint make_aquatic_grazer_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_aquatic_hunter_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_kelp_autotroph_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_amphibious_crawler_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_coastal_parasite_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_quadruped_grazer_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_raptorial_predator_blueprint() noexcept;
 [[nodiscard]] BodyBlueprint make_armored_scavenger_blueprint() noexcept;
-[[nodiscard]] BodyBlueprint make_parasite_blueprint() noexcept;
-[[nodiscard]] BodyBlueprint make_anchored_filter_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_aquatic_origin_seed_blueprint() noexcept;
+
+[[nodiscard]] PhysiologyTraits make_aquatic_grazer_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_aquatic_hunter_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_kelp_autotroph_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_amphibious_crawler_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_coastal_parasite_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_quadruped_grazer_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_raptorial_predator_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_armored_scavenger_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_aquatic_origin_seed_traits() noexcept;
+
+[[nodiscard]] BodyBlueprint make_archetype_blueprint(uint32_t archetype_idx) noexcept;
+[[nodiscard]] PhysiologyTraits make_archetype_traits(uint32_t archetype_idx) noexcept;
+
+// Legacy archetype blueprint aliases for Milestone 7/8 transition.
+[[nodiscard]] inline BodyBlueprint make_autotroph_blueprint() noexcept { return make_kelp_autotroph_blueprint(); }
+[[nodiscard]] inline BodyBlueprint make_grazer_blueprint() noexcept { return make_aquatic_grazer_blueprint(); }
+[[nodiscard]] inline BodyBlueprint make_predator_blueprint() noexcept { return make_aquatic_hunter_blueprint(); }
+[[nodiscard]] inline BodyBlueprint make_parasite_blueprint() noexcept { return make_coastal_parasite_blueprint(); }
+[[nodiscard]] inline BodyBlueprint make_anchored_filter_blueprint() noexcept { return make_kelp_autotroph_blueprint(); }
 
 } // namespace cc

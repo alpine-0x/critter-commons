@@ -133,7 +133,7 @@ FrameSnapshot capture_frame_snapshot(
         se.grown_mask = body.grown_mask;
         se.x = pool.x[i];
         se.y = pool.y[i];
-        se.angle_q = quant_angle(pool.angle[i]);
+        se.angle_q = quant_angle(pool.yaw[i]);
         se.r = quant_u8(pool.color_r[i], 0.0f, 1.0f);
         se.g = quant_u8(pool.color_g[i], 0.0f, 1.0f);
         se.b = quant_u8(pool.color_b[i], 0.0f, 1.0f);
@@ -144,8 +144,9 @@ FrameSnapshot capture_frame_snapshot(
         se.hp_u8 = quant_u8(pool.hp[i] / std::max(pool.max_hp[i], 1e-4f), 0.0f, 1.0f);
         se.bp_count = bp.count;
         se.grown_count = body.grown_count;
+        const float core_rad = segment_bounding_radius(bp.segments[0]);
         se.cell_radius_x10 = static_cast<uint8_t>(
-            std::clamp<int>(static_cast<int>(std::lround(body.cell_radius * 10.0f)), 5, 255)
+            std::clamp<int>(static_cast<int>(std::lround(core_rad * 10.0f)), 5, 255)
         );
         se.cell_offset = static_cast<uint32_t>(snap.cells.size());
 
@@ -156,20 +157,25 @@ FrameSnapshot capture_frame_snapshot(
 
         uint8_t emitted = 0U;
         for (uint32_t k = 0; k < bp.count; ++k) {
-            if (!body.is_cell_grown(k)) {
+            if (!body.is_segment_grown(k)) {
                 continue;
             }
-            const CellGene& cg = bp.cells[k];
-            const CellSpec& spec = cell_spec(cg.type);
+            const SegmentGene& sg = bp.segments[k];
+            const Vec3 lm = body.poses[k].local_mid();
+            const Vec3 lf = body.poses[k].local_orient.forward();
+            const float local_ang = std::atan2(lf.y, lf.x);
+            const uint8_t ori6 = static_cast<uint8_t>(
+                (static_cast<int>(std::lround(local_ang / (kTwoPi / 6.0f))) % 6 + 6) % 6
+            );
             SnapshotCell sc{};
-            sc.lx_q = quant_coord_q32(body.cell_lx[k]);
-            sc.ly_q = quant_coord_q32(body.cell_ly[k]);
-            sc.cell_type = static_cast<uint8_t>(cg.type);
-            sc.orientation = static_cast<uint8_t>(cg.orientation % 6U);
-            // Quantize cell HP to 16 levels in struct hash to avoid spamming struct updates on tiny regen ticks.
-            const uint8_t hp_u8 = quant_u8(body.cell_hp[k] / std::max(spec.max_hp, 1e-4f), 0.0f, 1.0f);
+            sc.lx_q = quant_coord_q32(lm.x);
+            sc.ly_q = quant_coord_q32(lm.y);
+            sc.cell_type = static_cast<uint8_t>(sg.type);
+            sc.orientation = ori6;
+            // Quantize segment HP to 16 levels in struct hash to avoid spamming struct updates on tiny regen ticks.
+            const uint8_t hp_u8 = quant_u8(body.segment_hp[k] / std::max(segment_max_hp(sg), 1e-4f), 0.0f, 1.0f);
             sc.hp_u8 = hp_u8;
-            sc.param = cg.param;
+            sc.param = sg.param;
             snap.cells.push_back(sc);
             ++emitted;
 
@@ -187,13 +193,14 @@ FrameSnapshot capture_frame_snapshot(
         snap.entities.push_back(se);
 
         if (pool.latch_type[i] != LatchType::None) {
-            const float cos_a = std::cos(pool.angle[i]);
-            const float sin_a = std::sin(pool.angle[i]);
+            const float cos_a = std::cos(pool.yaw[i]);
+            const float sin_a = std::sin(pool.yaw[i]);
             const uint8_t lcell = pool.latch_local_cell[i];
             float ax = pool.x[i];
             float ay = pool.y[i];
-            if (lcell < bp.count && body.is_cell_grown(lcell)) {
-                const Vec2 off = local_to_world_offset(body.cell_lx[lcell], body.cell_ly[lcell], cos_a, sin_a);
+            if (lcell < bp.count && body.is_segment_grown(lcell)) {
+                const Vec3 lm = body.poses[lcell].local_mid();
+                const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
                 ax += off.x;
                 ay += off.y;
             }
@@ -205,14 +212,11 @@ FrameSnapshot capture_frame_snapshot(
                     const uint8_t hcell = pool.latch_host_cell[i];
                     bx = pool.x[host_idx];
                     by = pool.y[host_idx];
-                    if (hcell < pool.blueprint[host_idx].count && pool.body[host_idx].is_cell_grown(hcell)) {
-                        const float hcos = std::cos(pool.angle[host_idx]);
-                        const float hsin = std::sin(pool.angle[host_idx]);
-                        const Vec2 hoff = local_to_world_offset(
-                            pool.body[host_idx].cell_lx[hcell],
-                            pool.body[host_idx].cell_ly[hcell],
-                            hcos, hsin
-                        );
+                    if (hcell < pool.blueprint[host_idx].count && pool.body[host_idx].is_segment_grown(hcell)) {
+                        const float hcos = std::cos(pool.yaw[host_idx]);
+                        const float hsin = std::sin(pool.yaw[host_idx]);
+                        const Vec3 hlm = pool.body[host_idx].poses[hcell].local_mid();
+                        const Vec2 hoff = local_to_world_offset(hlm.x, hlm.y, hcos, hsin);
                         bx += hoff.x;
                         by += hoff.y;
                     }
@@ -570,10 +574,14 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"age_ticks\":" << pool.age_ticks[idx]
        << ",\"x\":" << safe_num(pool.x[idx])
        << ",\"y\":" << safe_num(pool.y[idx])
-       << ",\"angle\":" << safe_num(pool.angle[idx])
+       << ",\"z\":" << safe_num(pool.z[idx])
+       << ",\"angle\":" << safe_num(pool.yaw[idx])
+       << ",\"pitch\":" << safe_num(pool.pitch[idx])
+       << ",\"roll\":" << safe_num(pool.roll[idx])
        << ",\"vx\":" << safe_num(pool.vx[idx])
        << ",\"vy\":" << safe_num(pool.vy[idx])
-       << ",\"omega\":" << safe_num(pool.omega[idx])
+       << ",\"vz\":" << safe_num(pool.vz[idx])
+       << ",\"omega\":" << safe_num(pool.omega_yaw[idx])
        << ",\"mass\":" << safe_num(pool.mass[idx])
        << ",\"radius\":" << safe_num(pool.radius[idx])
        << ",\"energy\":" << safe_num(pool.energy[idx])
@@ -582,6 +590,8 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"max_hp\":" << safe_num(pool.max_hp[idx])
        << ",\"biomass\":" << safe_num(pool.biomass[idx])
        << ",\"toxin\":" << safe_num(pool.toxin_load[idx])
+       << ",\"oxygen\":" << safe_num(pool.oxygen[idx])
+       << ",\"hydration\":" << safe_num(pool.hydration[idx])
        << ",\"flags\":" << static_cast<uint32_t>(pool.flags[idx])
        << ",\"latch_type\":" << static_cast<uint32_t>(pool.latch_type[idx])
        << ",\"color\":[" << safe_num(pool.color_r[idx]) << "," << safe_num(pool.color_g[idx])
@@ -590,6 +600,8 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << "\"diet\":" << safe_num(tr.diet)
        << ",\"toxin_resistance\":" << safe_num(tr.toxin_resistance)
        << ",\"temp_preference\":" << safe_num(tr.temp_preference)
+       << ",\"aquatic_terrestrial\":" << safe_num(tr.aquatic_terrestrial)
+       << ",\"buoyancy_bias\":" << safe_num(tr.buoyancy_bias)
        << ",\"mutation_rate\":" << safe_num(tr.mutation_rate)
        << ",\"mating_preference\":" << safe_num(tr.mating_preference)
        << ",\"offspring_energy_share\":" << safe_num(tr.offspring_energy_share)
@@ -601,27 +613,29 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
 
     for (uint32_t k = 0; k < bp.count; ++k) {
         if (k > 0) os << ",";
-        const CellGene& cg = bp.cells[k];
-        const CellSpec& spec = cell_spec(cg.type);
-        const bool grown = body.is_cell_grown(k);
+        const SegmentGene& sg = bp.segments[k];
+        const Vec3 lm = body.poses[k].local_mid();
+        const bool grown = body.is_segment_grown(k);
         os << "{\"k\":" << k
-           << ",\"q\":" << static_cast<int>(cg.q)
-           << ",\"r\":" << static_cast<int>(cg.r)
-           << ",\"lx\":" << safe_num(body.cell_lx[k])
-           << ",\"ly\":" << safe_num(body.cell_ly[k])
-           << ",\"type\":" << static_cast<uint32_t>(cg.type)
-           << ",\"name\":\"" << cell_type_name(cg.type) << "\""
-           << ",\"ori\":" << static_cast<uint32_t>(cg.orientation % 6U)
-           << ",\"param\":" << static_cast<uint32_t>(cg.param)
+           << ",\"parent\":" << static_cast<int>(sg.parent_idx)
+           << ",\"lx\":" << safe_num(lm.x)
+           << ",\"ly\":" << safe_num(lm.y)
+           << ",\"lz\":" << safe_num(lm.z)
+           << ",\"length\":" << safe_num(sg.length)
+           << ",\"rx\":" << safe_num(sg.radius_x)
+           << ",\"ry\":" << safe_num(sg.radius_y)
+           << ",\"type\":" << static_cast<uint32_t>(sg.type)
+           << ",\"name\":\"" << organ_type_name(sg.type) << "\""
+           << ",\"param\":" << static_cast<uint32_t>(sg.param)
            << ",\"grown\":" << (grown ? "true" : "false")
-           << ",\"hp\":" << safe_num(grown ? body.cell_hp[k] : 0.0f)
-           << ",\"max_hp\":" << safe_num(spec.max_hp) << "}";
+           << ",\"hp\":" << safe_num(grown ? body.segment_hp[k] : 0.0f)
+           << ",\"max_hp\":" << safe_num(segment_max_hp(sg)) << "}";
     }
     os << "]";
 
     // Vision geometry & reading
-    const float cos_a = std::cos(pool.angle[idx]);
-    const float sin_a = std::sin(pool.angle[idx]);
+    const float cos_a = std::cos(pool.yaw[idx]);
+    const float sin_a = std::sin(pool.yaw[idx]);
     const bool is_dormant = (pool.flags[idx] & kEntityFlagDormant) != 0U;
     const float max_range = sim.config().eye_vision_range * (is_dormant ? 0.25f : 1.0f);
     uint64_t target_id = 0ULL;
@@ -634,6 +648,7 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     os << ",\"vision\":{"
        << "\"distance\":" << safe_num(vis.distance)
        << ",\"rel_angle\":" << safe_num(vis.rel_angle)
+       << ",\"rel_pitch\":" << safe_num(vis.rel_pitch)
        << ",\"contrast\":" << safe_num(vis.contrast)
        << ",\"target_class\":" << static_cast<uint32_t>(vis.target_class)
        << ",\"target_id\":" << target_id
@@ -643,14 +658,15 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"eyes\":[";
     bool first_eye = true;
     for (uint32_t k = 0; k < bp.count; ++k) {
-        if (!body.is_cell_grown(k) || bp.cells[k].type != CellType::Eye) {
+        if (!body.is_segment_grown(k) || bp.segments[k].type != OrganType::Eye) {
             continue;
         }
         if (!first_eye) os << ",";
         first_eye = false;
-        const Vec2 woff = local_to_world_offset(body.cell_lx[k], body.cell_ly[k], cos_a, sin_a);
-        const Vec2 ldir = hex_dir_unit(bp.cells[k].orientation);
-        const Vec2 wdir = local_to_world_offset(ldir.x, ldir.y, cos_a, sin_a);
+        const Vec3 lm = body.poses[k].local_mid();
+        const Vec3 lf = body.poses[k].local_orient.forward();
+        const Vec2 woff = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
+        const Vec2 wdir = local_to_world_offset(lf.x, lf.y, cos_a, sin_a);
         os << "{\"x\":" << safe_num(pool.x[idx] + woff.x)
            << ",\"y\":" << safe_num(pool.y[idx] + woff.y)
            << ",\"angle\":" << safe_num(std::atan2(wdir.y, wdir.x)) << "}";

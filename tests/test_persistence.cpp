@@ -87,7 +87,7 @@ void test_genome_roundtrip_memory_and_file() {
     edge.generation = 0U;
     edge.name = "";
     edge.genome.blueprint.count = 1U;
-    edge.genome.blueprint.cells[0] = {0, 0, cc::CellType::Core, 0, 0};
+    edge.genome.blueprint.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
     edge.genome.program.length = 0U;
     const auto edge_bytes = cc::serialize_genome(edge);
     cc::GenomeFileData edge_out{};
@@ -254,13 +254,23 @@ void test_world_persistence_preserves_handles_latches_and_empty_world() {
             d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
             d.use_blueprint = true;
             d.blueprint = bp;
-            d.cell_radius = 4.0f;
             d.initial_energy_ratio = 0.7f;
             return d;
         };
 
-        const auto hp = sim.spawn_entity(make_ent(cc::make_parasite_blueprint(), 248.0f));
-        const auto hh = sim.spawn_entity(make_ent(cc::make_grazer_blueprint(), 262.0f));
+        const auto hp = sim.spawn_entity(make_ent(cc::make_parasite_blueprint(), 240.0f));
+        auto d_host = make_ent(cc::make_grazer_blueprint(), 260.0f);
+        d_host.yaw = cc::kPi; // Face parasite so parasite's anterior Grip meets host's anterior Mouth cleanly.
+        const auto hh = sim.spawn_entity(d_host);
+        {
+            auto& pl = sim.entities_mut();
+            const uint32_t ip0 = pl.resolve_dense(hp);
+            const uint32_t ih0 = pl.resolve_dense(hh);
+            // Place parasite's Grip segment (idx 1) overlapping host's anterior Mouth (idx 1, rotated by pi => -local_x).
+            const float grip_wx = pl.x[ip0] + pl.body[ip0].poses[1].local_mid().x;
+            const float host_mouth_lx_rot = -pl.body[ih0].poses[1].local_mid().x;
+            pl.x[ih0] = grip_wx + 1.5f - host_mouth_lx_rot;
+        }
         sim.entities_mut().actuators[sim.entities().resolve_dense(hp)].latch = 1.0f;
 
         // Step until host latch engages.
@@ -482,10 +492,19 @@ void test_corrupt_and_adversarial_inputs_rejected() {
             CC_CHECK(cc::deserialize_world(buf.data(), buf.size(), &err) == nullptr);
         }
 
-        // 5. Corrupt grown_count mismatch (grown_mask = 0x3F (6 cells), patch grown_count = 2).
+        // 5. Corrupt grown_count mismatch (patch grown_count to 2 while grown_mask has >2 bits set).
         {
             auto buf = base_bytes;
-            const uint8_t mask_pat[5] = {0x3FU, 0x00U, 0x00U, 0x00U, 0x06U};
+            const uint32_t gm = s.entities().body[idx].grown_mask;
+            const uint8_t gc = s.entities().body[idx].grown_count;
+            CC_CHECK(gc > 2U);
+            const uint8_t mask_pat[5] = {
+                static_cast<uint8_t>(gm & 0xFFU),
+                static_cast<uint8_t>((gm >> 8) & 0xFFU),
+                static_cast<uint8_t>((gm >> 16) & 0xFFU),
+                static_cast<uint8_t>((gm >> 24) & 0xFFU),
+                gc
+            };
             bool patched = false;
             for (size_t off = 32; off + 5 <= buf.size(); ++off) {
                 if (std::memcmp(buf.data() + off, mask_pat, 5) == 0) {
