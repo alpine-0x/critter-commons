@@ -281,6 +281,33 @@ void test_world_persistence_preserves_handles_latches_and_empty_world() {
         loaded->step_n(30);
         CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
     }
+
+    // 3. Temperature brush & live climate edits must preserve bitwise save/load determinism.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.initial_entities = 12;
+        cfg.num_threads = 1;
+        cc::Simulation sim(cfg);
+        sim.step_n(5);
+        CC_CHECK(sim.fields_mut().apply_temperature_brush(256.0f, 256.0f, 180.0f, -30.0f) > 0U);
+        cc::LiveClimateUpdate upd{};
+        upd.has_base_temperature = true;
+        upd.base_temperature = 5.0f;
+        sim.apply_live_climate(upd);
+
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+        sim.step_n(15);
+        loaded->step_n(15);
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+    }
 }
 
 void test_corrupt_and_adversarial_inputs_rejected() {

@@ -12,6 +12,16 @@ namespace cc {
 
 struct WorldPersistenceAccess;
 
+enum class BiomeType : uint8_t {
+    DeepSea = 0,
+    ShallowsReef = 1,
+    BeachMarsh = 2,
+    Meadow = 3,
+    Forest = 4,
+    Desert = 5,
+    Alpine = 6,
+};
+
 struct MatterSummary {
     double dissolved_nutrient = 0.0;
     double plant_biomass = 0.0;
@@ -29,9 +39,9 @@ struct CycleState {
     float global_temp_offset = 0.0f;
 };
 
-// 2D environmental field grid with procedural biomes/rocks, day/night & seasonal cycles,
-// strictly conservative nutrient/plant/detritus cycle, curl-noise flow field, and
-// 3-channel diffusing pheromone grids.
+// 3D amphibious environmental heightfield & ecological grid with deterministic eroded
+// multi-biome maps, rivers, coastal/ocean currents, day/night & seasonal cycles,
+// strictly conservative nutrient/plant/detritus cycle, and 3-channel diffusing pheromones.
 class FieldGrid {
 public:
     static constexpr uint32_t kPheromoneChannels = 3;
@@ -40,8 +50,8 @@ public:
 
     void init(const WorldConfig& config);
 
-    // Advances cycles, conservative nutrient diffusion, plant growth, detritus decay,
-    // and 3-channel pheromone diffusion/decay. Deterministic across thread counts.
+    // Advances cycles, conservative nutrient diffusion/advection, biome-driven plant growth,
+    // detritus decay, and 3-channel pheromone diffusion/decay. Deterministic across thread counts.
     void step(uint64_t tick, float dt, ThreadPool* pool = nullptr);
 
     [[nodiscard]] uint32_t width() const noexcept { return width_; }
@@ -50,6 +60,9 @@ public:
     [[nodiscard]] float cell_width() const noexcept { return cell_w_; }
     [[nodiscard]] float cell_height() const noexcept { return cell_h_; }
     [[nodiscard]] Topology topology() const noexcept { return config_.topology; }
+    [[nodiscard]] MapPreset map_preset() const noexcept { return config_.map_preset; }
+    [[nodiscard]] float sea_level_z() const noexcept { return config_.sea_level * config_.terrain_height_scale; }
+    [[nodiscard]] float terrain_height_scale() const noexcept { return config_.terrain_height_scale; }
     [[nodiscard]] const CycleState& cycle_state() const noexcept { return cycle_; }
     [[nodiscard]] uint32_t passable_cell_count() const noexcept { return passable_cells_; }
 
@@ -59,7 +72,16 @@ public:
     [[nodiscard]] bool is_rock_cell(int gx, int gy) const noexcept;
     [[nodiscard]] bool is_rock_at(float wx, float wy) const noexcept;
 
-    // Bilinear sampling (world coordinates).
+    // Bilinear & spatial sampling (world coordinates).
+    [[nodiscard]] float sample_height(float wx, float wy) const noexcept;
+    [[nodiscard]] Vec3 sample_normal(float wx, float wy) const noexcept;
+    [[nodiscard]] float sample_slope(float wx, float wy) const noexcept;
+    // Positive underwater (sea_level_z - height), negative above water on land.
+    [[nodiscard]] float sample_water_depth(float wx, float wy) const noexcept;
+    [[nodiscard]] float sample_moisture(float wx, float wy) const noexcept;
+    [[nodiscard]] float sample_river_flux(float wx, float wy) const noexcept;
+    [[nodiscard]] BiomeType sample_biome(float wx, float wy) const noexcept;
+
     [[nodiscard]] float sample_sunlight(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_temperature(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_nutrient(float wx, float wy) const noexcept;
@@ -80,14 +102,16 @@ public:
     float consume_nutrient(float wx, float wy, float requested) noexcept;
     // Reads exact cell stock of dissolved nutrient at (wx, wy) without mutating.
     [[nodiscard]] float nutrient_at(float wx, float wy) const noexcept;
-    // Deposits detritus into nearest passable cell; returns true if deposited.
+    // Deposits detritus into cell (strictly conserving matter); returns true if deposited.
     bool deposit_detritus(float wx, float wy, float amount) noexcept;
-    // Emits pheromone into the grid cell (no-op on rock).
+    // Emits pheromone into the grid cell.
     void emit_pheromone(uint32_t channel, float wx, float wy, float amount) noexcept;
 
     // God-mode sandbox brushes (respect topology, guard non-finite inputs).
     // Returns number of grid cells modified.
-    uint32_t apply_rock_brush(float wx, float wy, float radius, bool add_rock);
+    // Smoothly raises/lowers terrain elevation (world Z units) and recomputes normals,
+    // slopes, rivers, moisture, biomes, sunlight, and currents without altering matter totals.
+    uint32_t apply_terrain_sculpt_brush(float wx, float wy, float radius, float delta_height);
     uint32_t apply_nutrient_brush(float wx, float wy, float radius, float amount) noexcept;
     uint32_t apply_plant_brush(float wx, float wy, float radius, float amount) noexcept;
     uint32_t apply_detritus_brush(float wx, float wy, float radius, float amount) noexcept;
@@ -101,6 +125,13 @@ public:
     // Direct cell accessors for testing, analytics, and god-mode tools.
     [[nodiscard]] const std::vector<uint8_t>& rock_mask() const noexcept { return rock_; }
     [[nodiscard]] const std::vector<float>& elevation() const noexcept { return elevation_; }
+    [[nodiscard]] const std::vector<float>& normal_x() const noexcept { return normal_x_; }
+    [[nodiscard]] const std::vector<float>& normal_y() const noexcept { return normal_y_; }
+    [[nodiscard]] const std::vector<float>& normal_z() const noexcept { return normal_z_; }
+    [[nodiscard]] const std::vector<float>& slope() const noexcept { return slope_; }
+    [[nodiscard]] const std::vector<float>& moisture() const noexcept { return moisture_; }
+    [[nodiscard]] const std::vector<float>& river_flux() const noexcept { return river_flux_; }
+    [[nodiscard]] const std::vector<uint8_t>& biome() const noexcept { return biome_; }
     [[nodiscard]] const std::vector<float>& base_light() const noexcept { return base_light_; }
     [[nodiscard]] const std::vector<float>& base_temperature() const noexcept { return base_temperature_; }
     [[nodiscard]] const std::vector<float>& sunlight() const noexcept { return sunlight_; }
@@ -124,8 +155,16 @@ private:
     friend struct WorldPersistenceAccess;
     [[nodiscard]] float sample_bilinear(const std::vector<float>& field, float wx, float wy) const noexcept;
     void update_cycle(uint64_t tick) noexcept;
-    void generate_terrain_and_biomes();
-    void generate_curl_flow();
+    void generate_preset_heightfield(std::vector<float>& norm_h);
+    void apply_hydraulic_erosion(std::vector<float>& norm_h);
+    void apply_thermal_relaxation(std::vector<float>& norm_h);
+    void recompute_normals_and_slopes();
+    void compute_base_temperature();
+    void recompute_rivers_moisture_and_biomes();
+    void recompute_biomes_and_canopy_light() noexcept;
+    void recompute_rock_and_base_light();
+    void generate_hybrid_flow();
+    void recompute_derived_layers_for_load();
     void step_nutrients_and_biology(float dt, ThreadPool* pool);
     void step_pheromones(float dt, ThreadPool* pool);
 
@@ -142,6 +181,13 @@ private:
     // Static / terrain layers
     std::vector<uint8_t> rock_;
     std::vector<float> elevation_;
+    std::vector<float> normal_x_;
+    std::vector<float> normal_y_;
+    std::vector<float> normal_z_;
+    std::vector<float> slope_;
+    std::vector<float> moisture_;
+    std::vector<float> river_flux_;
+    std::vector<uint8_t> biome_;
     std::vector<float> base_light_;
     std::vector<float> base_temperature_;
     std::vector<float> flow_vx_;

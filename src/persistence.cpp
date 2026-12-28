@@ -1169,6 +1169,7 @@ struct WorldPersistenceAccess {
             }
             fg.pheromone_back_[ch].assign(ncells, 0.0f);
         }
+        fg.recompute_derived_layers_for_load();
 
         // 5. PhylogenyTracker state
         uint32_t next_sid = 1U;

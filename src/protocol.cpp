@@ -441,8 +441,9 @@ std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epo
     const auto& rocks = fg.rock_mask();
     const auto& elev = fg.elevation();
     w.bytes(rocks.data(), n);
+    const float elev_max = std::max(cfg.terrain_height_scale, 1e-4f);
     for (size_t i = 0; i < n; ++i) {
-        w.u8(quant_u8(elev[i], 0.0f, 1.0f));
+        w.u8(quant_u8(elev[i], 0.0f, elev_max));
     }
     for (size_t i = 0; i < n; ++i) {
         w.i8(quant_i8(fvx[i], max_flow));
@@ -527,8 +528,9 @@ std::vector<uint8_t> encode_field_snapshot(const Simulation& sim, uint8_t layer_
         const auto& rocks = fg.rock_mask();
         const auto& elev = fg.elevation();
         w.bytes(rocks.data(), n);
+        const float elev_max = std::max(cfg.terrain_height_scale, 1e-4f);
         for (size_t i = 0; i < n; ++i) {
-            w.u8(quant_u8(elev[i], 0.0f, 1.0f));
+            w.u8(quant_u8(elev[i], 0.0f, elev_max));
         }
         for (size_t i = 0; i < n; ++i) {
             w.i8(quant_i8(fvx[i], max_flow));

@@ -2702,7 +2702,10 @@ void Simulation::apply_live_climate(const LiveClimateUpdate& upd) {
 }
 
 uint32_t Simulation::apply_rock_brush(float wx, float wy, float radius, bool add_rock) {
-    const uint32_t modified = fields_.apply_rock_brush(wx, wy, radius, add_rock);
+    const float delta_h = add_rock
+        ? (2.0f * config_.terrain_height_scale)
+        : (-2.0f * config_.terrain_height_scale);
+    const uint32_t modified = fields_.apply_terrain_sculpt_brush(wx, wy, radius, delta_h);
     if (modified == 0U) {
         return 0U;
     }

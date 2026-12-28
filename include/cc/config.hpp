@@ -16,17 +16,28 @@ struct WorldConfig {
     uint32_t grid_width = 128;
     uint32_t grid_height = 128;
     float spatial_cell_size = 32.0f;
-    Topology topology = Topology::Toroidal;
+    Topology topology = Topology::Bounded;
 
     // Simulation execution
     uint64_t seed = 42;
     float dt = 1.0f / 60.0f;
     uint32_t num_threads = 0; // 0 = auto (hardware_concurrency)
     uint32_t max_entities = 16384;
-    uint32_t initial_entities = 2000;
+    uint32_t initial_entities = 800;
 
-    // Terrain & biome generation
-    float rock_threshold = 0.72f;        // Higher = fewer rock barriers
+    // Terrain, 3D world & biome generation
+    MapPreset map_preset = MapPreset::Archipelago;
+    StartOrigin start_origin = StartOrigin::MultiHabitat;
+    float sea_level = 0.42f;             // Normalized [0, 1] water surface level
+    float terrain_height_scale = 160.0f; // World Z units at normalized elevation 1.0
+    uint32_t erosion_droplets = 12000;   // Hydraulic erosion droplets at 128x128 reference scale
+    float gravity = 95.0f;               // Downward acceleration on land (world units/s^2)
+    float buoyancy_strength = 115.0f;    // Upward buoyancy acceleration scale underwater
+    float water_drag = 1.6f;             // Hydrodynamic linear drag coefficient underwater
+    float ground_friction = 4.5f;        // Terrestrial ground sliding friction coefficient
+    float oxygen_drain_rate = 0.08f;     // Oxygen fraction/sec drained outside preferred respiratory medium
+    float desiccation_rate = 0.04f;      // Hydration fraction/sec drained in hot/dry biomes
+    float rock_threshold = 0.72f;        // Legacy normalized elevation rock barrier threshold
     float base_temperature = 20.0f;      // Celsius
     float temp_lat_gradient = 10.0f;     // Equator-to-pole gradient
     float temp_season_amp = 8.0f;        // Seasonal swing amplitude
@@ -141,6 +152,26 @@ struct WorldConfig {
         }
         if (initial_entities > max_entities) {
             return "initial_entities cannot exceed max_entities";
+        }
+        if (static_cast<uint8_t>(map_preset) > static_cast<uint8_t>(MapPreset::CanyonOasis)) {
+            return "map_preset must be a valid MapPreset";
+        }
+        if (static_cast<uint8_t>(start_origin) > static_cast<uint8_t>(StartOrigin::AquaticOrigin)) {
+            return "start_origin must be a valid StartOrigin";
+        }
+        if (!std::isfinite(sea_level) || sea_level < 0.0f || sea_level > 1.0f) {
+            return "sea_level must be finite and in [0, 1]";
+        }
+        if (!is_pos(terrain_height_scale)) {
+            return "terrain_height_scale must be finite and > 0";
+        }
+        if (erosion_droplets > 2000000U) {
+            return "erosion_droplets exceeds safe limit (max 2000000)";
+        }
+        if (!is_nonneg(gravity) || !is_nonneg(buoyancy_strength) ||
+            !is_nonneg(water_drag) || !is_nonneg(ground_friction) ||
+            !is_nonneg(oxygen_drain_rate) || !is_nonneg(desiccation_rate)) {
+            return "3D physics and habitat physiology parameters must be finite and >= 0";
         }
         if (!std::isfinite(rock_threshold) || !std::isfinite(base_temperature) ||
             !std::isfinite(temp_lat_gradient) || !std::isfinite(temp_season_amp) ||
