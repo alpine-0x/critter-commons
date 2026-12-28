@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Critter Commons — Evolutionary Artificial Life</title>
+  <title>Critter Commons 3D — Evolutionary Artificial Life</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -12,8 +12,8 @@
     <header id="topbar">
       <div class="brand">
         <span class="brand-dot" id="conn-dot" title="WebSocket Connection"></span>
-        <h1>Critter Commons</h1>
-        <span class="badge" id="topo-badge">TOROIDAL</span>
+        <h1>Critter Commons 3D</h1>
+        <span class="badge" id="topo-badge">ARCHIPELAGO</span>
       </div>
 
       <div class="transport">
@@ -35,10 +35,16 @@
         <div class="pill"><span class="lbl">Alive</span><span class="val" id="hud-alive">0</span></div>
         <div class="pill"><span class="lbl">Species</span><span class="val" id="hud-species">0</span></div>
         <div class="pill"><span class="lbl">TPS</span><span class="val" id="hud-tps">0</span></div>
+        <div class="pill"><span class="lbl">FPS</span><span class="val" id="hud-fps">0</span></div>
         <div class="pill" id="hud-cycle-pill"><span class="lbl">Cycle</span><span class="val" id="hud-cycle">Day • Spring</span></div>
       </div>
 
       <div class="header-actions">
+        <select id="sel-quality" class="select" title="3D Renderer Quality">
+          <option value="high">High</option>
+          <option value="balanced" selected>Balanced</option>
+          <option value="fast">Fast</option>
+        </select>
         <button id="btn-save-world" class="btn" title="Download .ccworld Snapshot">Save</button>
         <button id="btn-load-world" class="btn" title="Upload .ccworld Snapshot">Load</button>
         <input id="file-load-world" type="file" accept=".ccworld" hidden />
@@ -57,61 +63,65 @@
         <!-- Left Floating God-Mode Tool Palette -->
         <aside id="tool-palette" class="floating-bar">
           <div class="tool-group">
-            <button class="tool-btn active" data-tool="select" title="Select & Inspect Creature (Click)">Inspect</button>
-            <button class="tool-btn" data-tool="pan" title="Pan Camera">Pan</button>
+            <button class="tool-btn active" data-tool="select" title="Click Creature to Inspect • Drag to Pan • Right-Drag to Orbit">Inspect</button>
+            <button class="tool-btn" data-tool="pan" title="Pan 3D Camera">Pan</button>
+            <button class="tool-btn full-span" data-tool="orbit" title="Orbit & Tilt 3D Camera (or Right-Drag)">Orbit 3D</button>
           </div>
           <div class="tool-sep"></div>
           <div class="tool-group">
-            <button class="tool-btn" data-tool="rock_add" title="Paint Rock Barrier">+Rock</button>
-            <button class="tool-btn" data-tool="rock_erase" title="Erase Rock Barrier">-Rock</button>
+            <button class="tool-btn sculpt-up" data-tool="sculpt_raise" title="Raise 3D Terrain Elevation">Raise</button>
+            <button class="tool-btn sculpt-dn" data-tool="sculpt_lower" title="Lower 3D Terrain Elevation">Lower</button>
             <button class="tool-btn" data-tool="nutrient" title="Paint Dissolved Nutrients">Nutr</button>
-            <button class="tool-btn" data-tool="plant" title="Paint Algae / Plants">Plant</button>
+            <button class="tool-btn" data-tool="plant" title="Paint Flora / Algae">Plant</button>
             <button class="tool-btn" data-tool="detritus" title="Drop Edible Detritus / Meat">Meat</button>
             <button class="tool-btn" data-tool="heat" title="Warm Local Biome">Heat</button>
-            <button class="tool-btn" data-tool="cold" title="Cool Local Biome">Cold</button>
+            <button class="tool-btn full-span" data-tool="cold" title="Cool Local Biome">Cold</button>
           </div>
           <div class="tool-sep"></div>
           <div class="tool-group">
             <button class="tool-btn phero-r" data-tool="phero0" title="Paint Pheromone Ch 0 (Red)">Ph0</button>
             <button class="tool-btn phero-g" data-tool="phero1" title="Paint Pheromone Ch 1 (Green)">Ph1</button>
-            <button class="tool-btn phero-b" data-tool="phero2" title="Paint Pheromone Ch 2 (Blue)">Ph2</button>
+            <button class="tool-btn phero-b full-span" data-tool="phero2" title="Paint Pheromone Ch 2 (Blue)">Ph2</button>
           </div>
           <div class="tool-sep"></div>
           <div class="tool-group">
-            <button class="tool-btn" data-tool="spawn" title="Spawn Selected Archetype / Imported Genome">Spawn</button>
+            <button class="tool-btn" data-tool="spawn" title="Spawn Selected 3D Archetype / Imported Genome">Spawn</button>
             <button class="tool-btn" data-tool="mutate" title="Mutate Creatures in Brush">Mutate</button>
-            <button class="tool-btn danger" data-tool="cull" title="Cull Creatures in Brush">Cull</button>
+            <button class="tool-btn danger full-span" data-tool="cull" title="Cull Creatures in Brush">Cull</button>
           </div>
           <div id="brush-controls" class="brush-controls">
-            <label>R <input id="brush-radius" type="range" min="12" max="220" value="56" /></label>
+            <label>R <input id="brush-radius" type="range" min="16" max="260" value="64" /></label>
             <label>Str <input id="brush-strength" type="range" min="0.2" max="4" step="0.1" value="1" /></label>
-            <select id="spawn-archetype" class="select small" title="Spawn Archetype">
-              <option value="0">Autotroph</option>
-              <option value="1">Grazer</option>
-              <option value="2">Predator</option>
-              <option value="3">Scavenger</option>
-              <option value="4">Parasite</option>
-              <option value="5">Filter</option>
+            <select id="spawn-archetype" class="select small" title="Spawn 3D Archetype">
+              <option value="0">Aquatic Grazer</option>
+              <option value="1">Aquatic Hunter</option>
+              <option value="2">Kelp Autotroph</option>
+              <option value="3">Amphibious Crawler</option>
+              <option value="4">Coastal Parasite</option>
+              <option value="5">Quadruped Grazer</option>
+              <option value="6">Raptorial Predator</option>
+              <option value="7">Armored Scavenger</option>
               <option value="imported">Imported .ccgenome</option>
             </select>
           </div>
         </aside>
 
-        <!-- Bottom-Left Overlay Toggle Bar -->
+        <!-- Bottom-Left Overlay & 3D Camera Bar -->
         <div id="overlay-bar" class="floating-bar">
-          <button class="ov-btn active" data-ov="biome" title="Biome & Algae Layer">Biomes</button>
+          <button class="ov-btn active" data-ov="biome" title="Biome Splatting & Living Flora">Biomes</button>
           <button class="ov-btn" data-ov="nutrient" title="Dissolved Nutrient Overlay">Nutrients</button>
           <button class="ov-btn" data-ov="temp" title="Temperature Heatmap Overlay">Temp</button>
-          <button class="ov-btn" data-ov="flow" title="2D Current Flow Field Vectors">Currents</button>
+          <button class="ov-btn" data-ov="flow" title="3D River & Ocean Current Vectors">Currents</button>
           <button class="ov-btn" data-ov="phero" title="3-Channel Pheromone RGB Plumes">Pheromones</button>
-          <button class="ov-btn active" data-ov="vision" title="Selected Creature Eye Vision Cones & Ray">Vision</button>
+          <button class="ov-btn active" data-ov="vision" title="Selected Creature 3D Eye Vision Cone & Ray">Vision</button>
           <div class="tool-sep-v"></div>
-          <button id="btn-fit" class="ov-btn" title="Fit Entire World (F)">Fit</button>
+          <button id="btn-topdown" class="ov-btn" title="Snap to Top-Down Overview (V)">Top-Down</button>
+          <button id="btn-fit" class="ov-btn" title="Reset 3D Isometric World View (F)">Fit 3D</button>
         </div>
 
         <!-- Follow Camera Pill -->
         <div id="follow-pill" class="hidden">
-          <span>Following #<strong id="follow-id">0</strong></span>
+          <span>3D Orbit Follow #<strong id="follow-id">0</strong></span>
           <button id="btn-unfollow" class="btn-xs">Stop</button>
         </div>
 
@@ -127,10 +137,10 @@
           <button class="tab-btn" data-tab="sandbox">Climate & World</button>
         </nav>
 
-        <!-- Tab 1: Deep Creature Inspector & GP Bytecode Debugger -->
+        <!-- Tab 1: Deep 3D Creature Inspector & GP Bytecode Debugger -->
         <section id="tab-inspector" class="tab-panel active">
           <div id="insp-empty" class="empty-state">
-            Click any creature in the viewport to inspect its hex-cell anatomy, vitals, vision cone, and live Linear GP bytecode registers.
+            Click any 3D creature in the viewport to inspect its articulated limb tree, CPG oscillators, oxygen/hydration vitals, 3D vision cone, and live Linear GP registers.
           </div>
 
           <div id="insp-body" class="hidden">
@@ -142,7 +152,7 @@
                   <span class="tag" id="insp-species">Sp 1</span>
                   <span class="tag" id="insp-gen">Gen 0</span>
                 </div>
-                <div class="insp-sub" id="insp-sub">Age 0t • Parent #0</div>
+                <div class="insp-sub" id="insp-sub">Age 0t • v=0.0</div>
               </div>
               <div class="insp-actions">
                 <button id="btn-follow" class="btn-xs">Follow</button>
@@ -155,6 +165,8 @@
             <div class="vitals-grid">
               <div class="bar-row"><span>Energy</span><div class="bar"><div id="bar-energy" class="fill energy"></div></div><span id="txt-energy" class="num">0/0</span></div>
               <div class="bar-row"><span>HP</span><div class="bar"><div id="bar-hp" class="fill hp"></div></div><span id="txt-hp" class="num">0/0</span></div>
+              <div class="bar-row"><span>Oxygen</span><div class="bar"><div id="bar-oxygen" class="fill oxygen"></div></div><span id="txt-oxygen" class="num">100%</span></div>
+              <div class="bar-row"><span>Hydrat.</span><div class="bar"><div id="bar-hydration" class="fill hydration"></div></div><span id="txt-hydration" class="num">100%</span></div>
               <div class="bar-row"><span>Toxin</span><div class="bar"><div id="bar-toxin" class="fill toxin"></div></div><span id="txt-toxin" class="num">0</span></div>
               <div class="bar-row"><span>Biomass</span><div class="bar"><div id="bar-bio" class="fill bio"></div></div><span id="txt-bio" class="num">0</span></div>
             </div>
@@ -163,14 +175,14 @@
 
             <div class="card">
               <div class="card-hdr">
-                <span>Hex-Lattice Anatomy & Cell HP</span>
-                <span id="insp-cell-hover" class="muted">Hover a cell</span>
+                <span>3D Limb Tree & CPG Anatomy</span>
+                <span id="insp-cell-hover" class="muted">Drag to rotate • Hover limb</span>
               </div>
-              <canvas id="anatomy-canvas" width="320" height="190"></canvas>
+              <canvas id="anatomy-canvas" width="320" height="195"></canvas>
             </div>
 
             <div class="card">
-              <div class="card-hdr"><span>Physiology & Life-History Traits</span></div>
+              <div class="card-hdr"><span>Habitat & Physiology Traits</span></div>
               <div id="insp-traits" class="traits-grid"></div>
             </div>
 
@@ -184,7 +196,7 @@
 
             <div class="card">
               <div class="card-hdr">
-                <span>Live GP Register Bank (64)</span>
+                <span>Live 3D GP Register Bank (64)</span>
                 <div class="reg-tabs">
                   <button class="reg-tab active" data-bank="sensors">Sensors</button>
                   <button class="reg-tab" data-bank="memory">Memory</button>
@@ -235,7 +247,7 @@
           </div>
         </section>
 
-        <!-- Tab 3: Sandbox, Climate & World Persistence -->
+        <!-- Tab 3: Sandbox, Climate & 3D World Generator -->
         <section id="tab-sandbox" class="tab-panel">
           <div class="card">
             <div class="card-hdr"><span>Climate & Evolution Knobs</span></div>
@@ -285,16 +297,31 @@
           </div>
 
           <div class="card">
-            <div class="card-hdr"><span>Generate New World</span></div>
+            <div class="card-hdr"><span>Generate New 3D World</span></div>
             <div class="form-grid">
+              <label>Map Preset
+                <select id="nw-preset" class="select">
+                  <option value="archipelago" selected>Archipelago</option>
+                  <option value="river_delta">River Delta</option>
+                  <option value="volcanic_atoll">Volcanic Atoll</option>
+                  <option value="alpine_lakes">Alpine Lakes</option>
+                  <option value="canyon_oasis">Canyon Oasis</option>
+                </select>
+              </label>
+              <label>Origin Mode
+                <select id="nw-origin" class="select">
+                  <option value="multi" selected>Multi-Habitat</option>
+                  <option value="aquatic">Aquatic Origin</option>
+                </select>
+              </label>
               <label>Seed <input id="nw-seed" type="number" value="42" min="0" /></label>
-              <label>Initial Entities <input id="nw-entities" type="number" value="1500" min="0" max="16384" /></label>
+              <label>Initial Entities <input id="nw-entities" type="number" value="800" min="0" max="16384" /></label>
               <label>World Size <input id="nw-size" type="number" value="2048" min="512" max="8192" step="256" /></label>
               <label>Grid Size <input id="nw-grid" type="number" value="128" min="32" max="256" step="16" /></label>
               <label>Topology
                 <select id="nw-topo" class="select">
+                  <option value="bounded" selected>Bounded (Natural Basin)</option>
                   <option value="toroidal">Toroidal (Wrap)</option>
-                  <option value="bounded">Bounded (Walls)</option>
                 </select>
               </label>
             </div>

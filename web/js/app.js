@@ -1,7 +1,8 @@
-// Main application controller for Critter Commons WebGL2 Frontend.
+// Main application controller for Critter Commons 3D WebGL2 Frontend.
 import { EcologyCharts } from './charts.js';
 import { CreatureInspector } from './inspector.js';
-import { FIELD_LAYER, SimConnection, WorldClientState } from './protocol.js';
+import { lerp } from './math3d.js';
+import { FIELD_LAYER, MAP_PRESETS, START_ORIGINS, SimConnection, WorldClientState } from './protocol.js';
 import { WorldRenderer } from './renderer.js';
 
 const state = new WorldClientState();
@@ -15,6 +16,7 @@ let activeTool = 'select';
 let importedGenomeBytes = null;
 let importedGenomeName = '';
 let toastTimer = null;
+const keysHeld = new Set();
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -32,6 +34,11 @@ function setFollow(entityId) {
     document.getElementById('follow-id').textContent = String(followEntityId);
     pill.classList.remove('hidden');
     btn.textContent = 'Unfollow';
+    // Bring camera to an engaging close 3D chase/orbit distance if far away
+    if (renderer.camera.distance > 320) {
+      renderer.camera.distance = 185;
+      renderer.camera.pitch = Math.min(renderer.camera.pitch, 0.55);
+    }
   } else {
     pill.classList.add('hidden');
     btn.textContent = 'Follow';
@@ -64,11 +71,24 @@ function syncClimateSlidersFromWorld(w) {
   setKnob('k-abio', 'kv-abio', w.abiogenesisFloor, (v) => String(Math.round(v)));
   document.getElementById('k-ecology').checked = w.enableEcology;
   document.getElementById('k-repro').checked = w.enableReproduction;
+
   document.getElementById('nw-seed').value = String(w.seed);
   document.getElementById('nw-size').value = String(Math.round(w.worldWidth));
   document.getElementById('nw-grid').value = String(w.gridWidth);
   document.getElementById('nw-topo').value = w.topology === 1 ? 'bounded' : 'toroidal';
-  document.getElementById('topo-badge').textContent = w.topology === 1 ? 'BOUNDED' : 'TOROIDAL';
+
+  const presetMeta = MAP_PRESETS[w.mapPreset] || MAP_PRESETS[0];
+  const originMeta = START_ORIGINS[w.startOrigin] || START_ORIGINS[0];
+  const selPreset = document.getElementById('nw-preset');
+  if (selPreset) selPreset.value = presetMeta.key;
+  const selOrigin = document.getElementById('nw-origin');
+  if (selOrigin) selOrigin.value = originMeta.key;
+
+  const badge = document.getElementById('topo-badge');
+  if (badge) {
+    badge.textContent = presetMeta.label.toUpperCase();
+    badge.title = `${presetMeta.label} • ${originMeta.label} • ${w.topology === 1 ? 'Bounded' : 'Toroidal'}`;
+  }
 }
 
 function updateTopbarMeta(meta) {
@@ -125,6 +145,9 @@ const conn = new SimConnection({
       conn.send({ cmd: 'set_overlays', mask: computeOverlayMask() });
     } else if (ev.type === 'frame_delta') {
       updateTopbarMeta(ev.meta);
+      if (followEntityId > 0 && !state.entities.has(followEntityId)) {
+        setFollow(0);
+      }
     }
   },
   onJson(msg) {
@@ -150,10 +173,11 @@ const conn = new SimConnection({
     } else if (msg.type === 'located') {
       if (msg.found) {
         renderer.selectedId = msg.id;
-        renderer.camera.x = msg.x;
-        renderer.camera.y = msg.y;
-        wrapCameraToroidal();
-        renderer.camera.zoom = Math.max(renderer.camera.zoom, 1.4);
+        renderer.camera.targetX = msg.x;
+        renderer.camera.targetY = msg.y;
+        renderer.camera.targetZ = msg.z !== undefined ? msg.z : (state.world ? state.world.seaZ : 60);
+        renderer.camera.distance = Math.min(renderer.camera.distance, 190);
+        renderer.camera.pitch = Math.min(renderer.camera.pitch, 0.58);
         setFollow(msg.id);
         switchTab('inspector');
       } else {
@@ -214,9 +238,18 @@ document.getElementById('btn-turbo').addEventListener('click', () => {
   conn.send({ cmd: 'set_speed', turbo: nextTurbo });
 });
 
+document.getElementById('sel-quality').addEventListener('change', (ev) => {
+  renderer.setQuality(ev.target.value);
+  showToast(`Renderer quality: ${ev.target.value.toUpperCase()}`);
+});
+
 document.getElementById('btn-fit').addEventListener('click', () => {
   setFollow(0);
   renderer.fitWorld(state.world);
+});
+
+document.getElementById('btn-topdown').addEventListener('click', () => {
+  renderer.setTopDown(state.world);
 });
 
 // Overlays
@@ -241,8 +274,9 @@ document.querySelectorAll('.tool-btn[data-tool]').forEach((btn) => {
 
 const brushRadInput = document.getElementById('brush-radius');
 const brushStrInput = document.getElementById('brush-strength');
+renderer.brushRadius = parseFloat(brushRadInput.value) || 64;
 brushRadInput.addEventListener('input', () => {
-  renderer.brushRadius = parseFloat(brushRadInput.value) || 56;
+  renderer.brushRadius = parseFloat(brushRadInput.value) || 64;
 });
 
 // Inspector Action Buttons
@@ -309,11 +343,10 @@ fileImportGenome.addEventListener('change', async () => {
   document.getElementById('imported-genome-status').textContent =
     `Loaded "${file.name}" (${importedGenomeBytes.byteLength} B). Use Spawn tool with "Imported .ccgenome" to place.`;
   document.getElementById('spawn-archetype').value = 'imported';
-  // Switch to Spawn tool for convenience
   document.querySelectorAll('.tool-btn').forEach((b) => b.classList.toggle('active', b.dataset.tool === 'spawn'));
   activeTool = 'spawn';
   renderer.activeTool = 'spawn';
-  showToast(`Imported ${file.name} — click map to spawn!`);
+  showToast(`Imported ${file.name} — click terrain to spawn!`);
 });
 
 // Climate Knobs
@@ -364,39 +397,58 @@ document.getElementById('btn-reset-world').addEventListener('click', () => {
   const rawEnt = parseInt(document.getElementById('nw-entities').value, 10);
   const rawSize = parseFloat(document.getElementById('nw-size').value);
   const rawGrid = parseInt(document.getElementById('nw-grid').value, 10);
+  const preset = document.getElementById('nw-preset').value || 'archipelago';
+  const origin = document.getElementById('nw-origin').value || 'multi';
   conn.send({
     cmd: 'reset_world',
     seed: Number.isFinite(rawSeed) && rawSeed >= 0 ? rawSeed : 42,
-    initial_entities: Number.isFinite(rawEnt) && rawEnt >= 0 ? rawEnt : 1500,
+    initial_entities: Number.isFinite(rawEnt) && rawEnt >= 0 ? rawEnt : 800,
     world_size: Number.isFinite(rawSize) && rawSize >= 256 ? rawSize : 2048,
     grid_size: Number.isFinite(rawGrid) && rawGrid >= 16 ? rawGrid : 128,
-    topology: document.getElementById('nw-topo').value || 'toroidal',
+    topology: document.getElementById('nw-topo').value || 'bounded',
+    preset,
+    origin,
   });
-  showToast('Generated new world.');
+  showToast(`Generating ${preset.replace('_', ' ')} (${origin})...`);
 });
 
-// --- Viewport Pointer / Touch / Wheel Interaction ---
+// --- 3D Viewport Pointer / Orbit / Pan / Touch / Wheel Interaction ---
 
 let pointerDown = false;
-let isPanning = false;
+let dragMode = 'none'; // 'pan' | 'orbit' | 'tool'
 let dragMoved = false;
 let downPt = { x: 0, y: 0 };
 let lastPt = { x: 0, y: 0 };
 let lastBrushSent = 0;
 const activePointers = new Map();
 let pinchStartDist = 0;
-let pinchStartZoom = 1;
+let pinchStartCamDist = 1200;
 let pinchLastMid = { x: 0, y: 0 };
 
-async function applyToolAt(wx, wy, isInitialClick) {
+async function applyToolAt(sx, sy, wp, isInitialClick) {
   if (!state.world) return;
+
   if (activeTool === 'select') {
     if (isInitialClick) {
-      const maxDist = Math.max(18, 26 / Math.max(renderer.camera.zoom, 0.1));
-      conn.send({ cmd: 'pick_entity', x: wx, y: wy, max_dist: maxDist });
+      // Exact 3D ray picking against all articulated creatures!
+      const ray = renderer.screenToRay(sx, sy);
+      const maxDist = Math.max(12, Math.min(80, renderer.camera.distance * 0.032));
+      conn.send({
+        cmd: 'pick_entity',
+        ox: ray.origin[0],
+        oy: ray.origin[1],
+        oz: ray.origin[2],
+        dx: ray.dir[0],
+        dy: ray.dir[1],
+        dz: ray.dir[2],
+        max_dist: maxDist,
+      });
     }
     return;
   }
+
+  if (!wp) return;
+
   if (activeTool === 'spawn') {
     if (!isInitialClick) return;
     const sel = document.getElementById('spawn-archetype').value;
@@ -406,7 +458,7 @@ async function applyToolAt(wx, wy, isInitialClick) {
         return;
       }
       try {
-        const res = await fetch(`/api/genome/import?x=${encodeURIComponent(wx)}&y=${encodeURIComponent(wy)}`, {
+        const res = await fetch(`/api/genome/import?x=${encodeURIComponent(wp.x)}&y=${encodeURIComponent(wp.y)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: importedGenomeBytes,
@@ -423,7 +475,7 @@ async function applyToolAt(wx, wy, isInitialClick) {
         showToast(`Spawn error: ${e.message}`);
       }
     } else {
-      conn.send({ cmd: 'spawn', archetype: parseInt(sel, 10) || 0, x: wx, y: wy });
+      conn.send({ cmd: 'spawn', archetype: parseInt(sel, 10) || 0, x: wp.x, y: wp.y });
     }
     return;
   }
@@ -431,25 +483,29 @@ async function applyToolAt(wx, wy, isInitialClick) {
   const now = performance.now();
   if (!isInitialClick && now - lastBrushSent < 45) return;
   lastBrushSent = now;
+  const radius = parseFloat(brushRadInput.value) || 64;
+  const strength = parseFloat(brushStrInput.value) || 1.0;
+
+  if (activeTool === 'sculpt_raise' || activeTool === 'sculpt_lower') {
+    conn.send({
+      cmd: 'sculpt_terrain',
+      mode: activeTool === 'sculpt_raise' ? 'raise' : 'lower',
+      x: wp.x,
+      y: wp.y,
+      radius,
+      strength,
+    });
+    return;
+  }
+
   conn.send({
     cmd: 'brush',
     tool: activeTool,
-    x: wx,
-    y: wy,
-    radius: parseFloat(brushRadInput.value) || 56,
-    strength: parseFloat(brushStrInput.value) || 1.0,
+    x: wp.x,
+    y: wp.y,
+    radius,
+    strength,
   });
-}
-
-function wrapCameraToroidal() {
-  if (state.world && state.world.topology === 0) {
-    const ww = state.world.worldWidth;
-    const wh = state.world.worldHeight;
-    if (ww > 0 && wh > 0) {
-      renderer.camera.x = ((renderer.camera.x % ww) + ww) % ww;
-      renderer.camera.y = ((renderer.camera.y % wh) + wh) % wh;
-    }
-  }
 }
 
 glCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
@@ -464,9 +520,9 @@ glCanvas.addEventListener('pointerdown', (ev) => {
   if (activePointers.size === 2) {
     const pts = Array.from(activePointers.values());
     pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-    pinchStartZoom = renderer.camera.zoom;
+    pinchStartCamDist = renderer.camera.distance;
     pinchLastMid = { x: 0.5 * (pts[0].x + pts[1].x), y: 0.5 * (pts[0].y + pts[1].y) };
-    isPanning = true;
+    dragMode = 'pinch';
     dragMoved = true;
     pointerDown = true;
     return;
@@ -476,13 +532,20 @@ glCanvas.addEventListener('pointerdown', (ev) => {
   dragMoved = false;
   downPt = { x: sx, y: sy };
   lastPt = { x: sx, y: sy };
-  const rightOrMid = ev.button === 1 || ev.button === 2 || ev.shiftKey;
-  isPanning = rightOrMid || activeTool === 'pan' || activeTool === 'select';
 
-  const wp = renderer.screenToWorld(sx, sy);
+  const isOrbitBtn = ev.button === 2 || ev.button === 1 || ev.altKey || ev.shiftKey;
+  if (isOrbitBtn || activeTool === 'orbit') {
+    dragMode = 'orbit';
+  } else if (activeTool === 'pan' || activeTool === 'select') {
+    dragMode = 'pan';
+  } else {
+    dragMode = 'tool';
+  }
+
+  const wp = renderer.screenToWorld(sx, sy, state);
   renderer.cursorWorld = wp;
-  if (!isPanning) {
-    applyToolAt(wp.x, wp.y, true);
+  if (dragMode === 'tool') {
+    applyToolAt(sx, sy, wp, true);
   }
 });
 
@@ -490,7 +553,7 @@ glCanvas.addEventListener('pointermove', (ev) => {
   const rect = glCanvas.getBoundingClientRect();
   const sx = ev.clientX - rect.left;
   const sy = ev.clientY - rect.top;
-  const wp = renderer.screenToWorld(sx, sy);
+  const wp = renderer.screenToWorld(sx, sy, state);
   renderer.cursorWorld = wp;
 
   if (activePointers.has(ev.pointerId)) {
@@ -503,16 +566,16 @@ glCanvas.addEventListener('pointermove', (ev) => {
     const pts = Array.from(activePointers.values());
     const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
     const mid = { x: 0.5 * (pts[0].x + pts[1].x), y: 0.5 * (pts[0].y + pts[1].y) };
-    setFollow(0);
-    const before = renderer.screenToWorld(pinchLastMid.x, pinchLastMid.y);
-    if (pinchStartDist > 10) {
-      renderer.camera.zoom = Math.max(0.08, Math.min(20.0, pinchStartZoom * (dist / pinchStartDist)));
+    if (pinchStartDist > 10 && dist > 10) {
+      renderer.camera.distance = Math.max(32, Math.min(3400, pinchStartCamDist * (pinchStartDist / dist)));
     }
-    const after = renderer.screenToWorld(mid.x, mid.y);
-    renderer.camera.x += before.x - after.x;
-    renderer.camera.y += before.y - after.y;
-    wrapCameraToroidal();
-    renderer.cursorWorld = renderer.screenToWorld(sx, sy);
+    const mdx = mid.x - pinchLastMid.x;
+    const mdy = mid.y - pinchLastMid.y;
+    if (followEntityId > 0) {
+      renderer.orbitDelta(mdx, mdy);
+    } else {
+      renderer.panScreenDelta(mdx, mdy, state.world, state.fields);
+    }
     pinchLastMid = mid;
     return;
   }
@@ -521,14 +584,17 @@ glCanvas.addEventListener('pointermove', (ev) => {
   const dy = sy - lastPt.y;
   if (Math.hypot(sx - downPt.x, sy - downPt.y) > 5) dragMoved = true;
 
-  if (isPanning) {
-    setFollow(0);
-    renderer.camera.x -= dx / renderer.camera.zoom;
-    renderer.camera.y -= dy / renderer.camera.zoom;
-    wrapCameraToroidal();
-    renderer.cursorWorld = renderer.screenToWorld(sx, sy);
-  } else {
-    applyToolAt(wp.x, wp.y, false);
+  if (dragMode === 'orbit') {
+    renderer.orbitDelta(dx, dy);
+  } else if (dragMode === 'pan') {
+    if (followEntityId > 0) {
+      // Orbit smoothly around followed creature when dragging!
+      renderer.orbitDelta(dx, dy);
+    } else {
+      renderer.panScreenDelta(dx, dy, state.world, state.fields);
+    }
+  } else if (dragMode === 'tool') {
+    applyToolAt(sx, sy, wp, false);
   }
   lastPt = { x: sx, y: sy };
 });
@@ -539,9 +605,9 @@ function onPointerEnd(ev) {
   const sy = ev.clientY - rect.top;
   activePointers.delete(ev.pointerId);
 
-  if (pointerDown && activeTool === 'select' && !dragMoved && ev.button === 0 && activePointers.size === 0) {
-    const wp = renderer.screenToWorld(sx, sy);
-    applyToolAt(wp.x, wp.y, true);
+  if (ev.type === 'pointerup' && pointerDown && activeTool === 'select' && dragMode === 'pan' && !dragMoved && ev.button === 0 && activePointers.size === 0) {
+    const wp = renderer.screenToWorld(sx, sy, state);
+    applyToolAt(sx, sy, wp, true);
   }
   if (activePointers.size === 1) {
     const remaining = activePointers.values().next().value;
@@ -551,7 +617,7 @@ function onPointerEnd(ev) {
     }
   } else if (activePointers.size === 0) {
     pointerDown = false;
-    isPanning = false;
+    dragMode = 'none';
   }
 }
 
@@ -567,21 +633,17 @@ glCanvas.addEventListener('wheel', (ev) => {
   const rect = glCanvas.getBoundingClientRect();
   const sx = ev.clientX - rect.left;
   const sy = ev.clientY - rect.top;
-  const before = renderer.screenToWorld(sx, sy);
-  const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
-  renderer.camera.zoom = Math.max(0.08, Math.min(20.0, renderer.camera.zoom * factor));
-  const after = renderer.screenToWorld(sx, sy);
-  renderer.camera.x += before.x - after.x;
-  renderer.camera.y += before.y - after.y;
-  wrapCameraToroidal();
-  renderer.cursorWorld = renderer.screenToWorld(sx, sy);
+  const wp = followEntityId > 0 ? null : renderer.screenToWorld(sx, sy, state);
+  const factor = ev.deltaY < 0 ? 0.87 : 1.15;
+  renderer.zoomBy(factor, wp, state.world);
 }, { passive: false });
 
-// Keyboard Shortcuts
+// Keyboard Shortcuts & Smooth 3D WASD/QE Camera Flight
 window.addEventListener('keydown', (ev) => {
   if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'TEXTAREA')) {
     return;
   }
+  keysHeld.add(ev.code);
   if (ev.code === 'Space') {
     ev.preventDefault();
     conn.send({ cmd: 'set_pause', paused: !state.frameMeta.paused });
@@ -590,6 +652,8 @@ window.addEventListener('keydown', (ev) => {
   } else if (ev.key === 'f' || ev.key === 'F') {
     setFollow(0);
     renderer.fitWorld(state.world);
+  } else if (ev.key === 'v' || ev.key === 'V') {
+    renderer.setTopDown(state.world);
   } else if (ev.key === 'Escape') {
     setFollow(0);
     renderer.selectedId = 0;
@@ -599,16 +663,62 @@ window.addEventListener('keydown', (ev) => {
   }
 });
 
-// --- Main Render Loop ---
-function frameLoop() {
+window.addEventListener('keyup', (ev) => {
+  keysHeld.delete(ev.code);
+});
+
+window.addEventListener('blur', () => {
+  keysHeld.clear();
+});
+
+// --- Main 60 FPS Render Loop ---
+const hudFpsEl = document.getElementById('hud-fps');
+let lastFpsDomUpdate = 0;
+let lastFrameTime = performance.now();
+const followPos = [0, 0, 0];
+
+function frameLoop(now) {
+  const dtSec = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) * 0.001));
+  lastFrameTime = now;
+
+  // Smooth keyboard 3D camera navigation
+  let panX = 0, panY = 0;
+  if (keysHeld.has('KeyA') || keysHeld.has('ArrowLeft')) panX += 1;
+  if (keysHeld.has('KeyD') || keysHeld.has('ArrowRight')) panX -= 1;
+  if (keysHeld.has('KeyW') || keysHeld.has('ArrowUp')) panY += 1;
+  if (keysHeld.has('KeyS') || keysHeld.has('ArrowDown')) panY -= 1;
+  if (panX !== 0 || panY !== 0) {
+    setFollow(0);
+    const spd = 420 * dtSec;
+    renderer.panScreenDelta(panX * spd, panY * spd, state.world, state.fields);
+  }
+  if (keysHeld.has('KeyQ')) renderer.orbitDelta(-240 * dtSec, 0);
+  if (keysHeld.has('KeyE')) renderer.orbitDelta(240 * dtSec, 0);
+  if (keysHeld.has('KeyR')) renderer.orbitDelta(0, 180 * dtSec);
+  if (keysHeld.has('KeyT')) renderer.orbitDelta(0, -180 * dtSec);
+
+  // Smooth 3D Chase / Orbit Follow-Cam (tracks 60 FPS interpolated entity pose)
+  const interpNow = performance.now();
   if (followEntityId > 0) {
     const ent = state.entities.get(followEntityId);
     if (ent) {
-      renderer.camera.x = ent.x;
-      renderer.camera.y = ent.y;
+      renderer.getInterpolatedEntityPos(ent, state, interpNow, followPos);
+      const s = 1.0 - Math.exp(-dtSec * 12.0);
+      renderer.camera.targetX = lerp(renderer.camera.targetX, followPos[0], s);
+      renderer.camera.targetY = lerp(renderer.camera.targetY, followPos[1], s);
+      renderer.camera.targetZ = lerp(renderer.camera.targetZ, followPos[2], s);
     }
   }
-  renderer.render(state);
+
+  renderer.render(state, interpNow);
+
+  if (now - lastFpsDomUpdate >= 300) {
+    lastFpsDomUpdate = now;
+    if (hudFpsEl) {
+      hudFpsEl.textContent = renderer.fps > 0 ? String(Math.round(renderer.fps)) : '--';
+    }
+  }
+
   requestAnimationFrame(frameLoop);
 }
 

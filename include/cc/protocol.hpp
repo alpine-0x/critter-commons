@@ -10,7 +10,7 @@
 namespace cc {
 
 // Binary WebSocket wire protocol version & message types (little-endian).
-constexpr uint8_t kWireProtocolVersion = 1U;
+constexpr uint8_t kWireProtocolVersion = 2U;
 
 enum class WireMsgType : uint8_t {
     WorldInit = 0x01,
@@ -26,16 +26,29 @@ constexpr uint8_t kFieldLayerTemperature = 1U << 3;
 constexpr uint8_t kFieldLayerPhero0 = 1U << 4;
 constexpr uint8_t kFieldLayerPhero1 = 1U << 5;
 constexpr uint8_t kFieldLayerPhero2 = 1U << 6;
-constexpr uint8_t kFieldLayerTerrain = 1U << 7; // rock_mask + elevation + flow
+constexpr uint8_t kFieldLayerTerrain = 1U << 7; // u16 heightfield + biome + moisture + river_flux + flow
 
-// Compact per-cell wire descriptor (8 bytes).
-struct SnapshotCell {
-    int16_t lx_q = 0;       // local CoM-relative X * 32
-    int16_t ly_q = 0;       // local CoM-relative Y * 32
-    uint8_t cell_type = 0;  // 0..11
-    uint8_t orientation = 0;// 0..5
-    uint8_t hp_u8 = 255;    // [0..255]
-    uint8_t param = 0;
+// Compact per-segment wire descriptor for 3D articulated FK (24 bytes on wire).
+struct SnapshotSegment {
+    int8_t parent_idx = -1;          // Compact parent index in emitted grown segment array (-1 for Core)
+    uint8_t organ_type = 0;          // OrganType 0..11
+    int8_t side = 0;                 // -1 = right, 0 = centerline, +1 = left
+    uint8_t gp_channel = 0;          // 0 = pure CPG, 1 = pitch/hop, 2 = limb action
+    uint8_t hp_u8 = 255;             // [0..255]
+    uint8_t param = 0;               // Organ-specific param
+    uint8_t attach_u_u8 = 128;       // [0..255] -> [0, 1]
+    uint8_t length_u8 = 82;          // [0..255] -> [0, 14.0]
+    uint8_t rx_u8 = 83;              // [0..255] -> [0, 5.5]
+    uint8_t ry_u8 = 83;              // [0..255] -> [0, 5.5]
+    uint8_t cpg_freq_u8 = 64;        // [0..255] -> [0, 4.0]
+    uint8_t cpg_water_scale_u8 = 102;// [0..255] -> [0, 2.5]
+    int16_t attach_yaw_q = 0;        // [-32767..32767] -> [-pi, pi]
+    int16_t attach_pitch_q = 0;      // [-32767..32767] -> [-pi, pi]
+    int16_t rest_yaw_q = 0;          // [-32767..32767] -> [-pi, pi]
+    int16_t rest_pitch_q = 0;        // [-32767..32767] -> [-pi, pi]
+    int8_t cpg_amp_pitch_i8 = 0;     // [-127..127] -> [-1.25, 1.25]
+    int8_t cpg_amp_yaw_i8 = 0;       // [-127..127] -> [-1.25, 1.25]
+    int16_t cpg_phase_q = 0;         // [-32767..32767] -> [-pi, pi]
 };
 
 struct SnapshotEntity {
@@ -43,27 +56,40 @@ struct SnapshotEntity {
     uint32_t species_id = 0;
     uint32_t struct_hash = 0;
     uint32_t grown_mask = 0;
+    float com_x = 0.0f;
+    float com_y = 0.0f;
+    float com_z = 0.0f;
     float x = 0.0f;
     float y = 0.0f;
-    int16_t angle_q = 0;
+    float z = 0.0f;
+    float gait_phase = 0.0f;
+    int16_t yaw_q = 0;
+    int16_t pitch_q = 0;
+    int16_t roll_q = 0;
+    int8_t gait_drive_i8 = 0;
+    int8_t turn_i8 = 0;
+    int8_t pitch_jump_i8 = 0;
+    int8_t limb_action_i8 = 0;
     uint8_t r = 0;
     uint8_t g = 0;
     uint8_t b = 0;
     uint8_t glow = 0;
-    uint8_t flags = 0;       // low 4 bits: entity flags, bits 4..5: latch_type
+    uint8_t flags = 0;               // low 4 bits: entity flags, bits 4..5: latch_type
     uint8_t hp_u8 = 255;
     uint8_t bp_count = 1;
     uint8_t grown_count = 1;
-    uint8_t cell_radius_x10 = 35;
-    uint32_t cell_offset = 0; // Index into FrameSnapshot::cells
+    uint8_t bounding_radius_x10 = 40;
+    uint32_t segment_offset = 0;     // Index into FrameSnapshot::segments
 };
 
 struct SnapshotLatch {
     uint64_t id = 0;
     float ax = 0.0f;
     float ay = 0.0f;
+    float az = 0.0f;
     float bx = 0.0f;
     float by = 0.0f;
+    float bz = 0.0f;
     uint8_t latch_type = 0;
 };
 
@@ -81,11 +107,11 @@ struct FrameSnapshot {
     float season_phase = 0.0f;
 
     std::vector<SnapshotEntity> entities;
-    std::vector<SnapshotCell> cells;
+    std::vector<SnapshotSegment> segments;
     std::vector<SnapshotLatch> latches;
 };
 
-// Captures an immutable snapshot of all living entities & cells for network streaming.
+// Captures an immutable 3D snapshot of all living entities & segment trees for network streaming.
 [[nodiscard]] FrameSnapshot capture_frame_snapshot(
     const Simulation& sim,
     uint32_t world_epoch,
@@ -96,12 +122,17 @@ struct FrameSnapshot {
     bool terrain_dirty
 );
 
-// Per-client delta compression state for MSG_FRAME_DELTA.
+// Per-client delta compression state for MSG_FRAME_DELTA (v2).
 struct ClientTrackedEntity {
     uint32_t struct_hash = 0;
     float x = 0.0f;
     float y = 0.0f;
-    int16_t angle_q = 0;
+    float z = 0.0f;
+    float gait_phase = 0.0f;
+    int16_t yaw_q = 0;
+    int16_t pitch_q = 0;
+    int16_t roll_q = 0;
+    uint32_t act_packed = 0;
     uint32_t rgba_packed = 0;
     uint8_t flags = 0;
     uint8_t hp_u8 = 0;
@@ -120,7 +151,7 @@ public:
     void mark_needs_keyframe() noexcept { needs_keyframe_ = true; }
     [[nodiscard]] bool needs_keyframe() const noexcept { return needs_keyframe_; }
 
-    // Encodes a binary MSG_FRAME_DELTA (or keyframe if needs_keyframe / epoch changed).
+    // Encodes a binary MSG_FRAME_DELTA v2 (or keyframe if needs_keyframe / epoch changed).
     [[nodiscard]] std::vector<uint8_t> encode_delta(const FrameSnapshot& snap, bool force_keyframe = false);
 
 private:
@@ -130,13 +161,13 @@ private:
     bool needs_keyframe_ = true;
 };
 
-// Encodes binary MSG_WORLD_INIT (world metadata + terrain + curl flow).
+// Encodes binary MSG_WORLD_INIT v2 (3D world metadata + u16 heightfield + biomes + moisture + rivers + flow).
 [[nodiscard]] std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epoch);
 
-// Encodes binary MSG_FIELD_SNAPSHOT for the selected layer bitmask.
+// Encodes binary MSG_FIELD_SNAPSHOT v2 for the selected layer bitmask.
 [[nodiscard]] std::vector<uint8_t> encode_field_snapshot(const Simulation& sim, uint8_t layer_mask);
 
-// Encodes JSON messages for low-frequency structured telemetry & deep GP debugging.
+// Encodes JSON messages for low-frequency structured telemetry & deep 3D/GP debugging.
 [[nodiscard]] std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id);
 [[nodiscard]] std::string encode_analytics_json(
     const SimStats& stats,

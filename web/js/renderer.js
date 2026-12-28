@@ -1,331 +1,870 @@
-// WebGL2 Multi-Layer Environmental Field + Instanced Hex-Cell Renderer + 2D Vector HUD.
+// Zero-Dependency Instanced 3D WebGL2 Renderer for Critter Commons 3D (~11-14 Draw Calls/Frame).
+// Features: Eroded multi-biome heightfield + translucent Fresnel water + deterministic 60 FPS FK
+// articulated creatures with organ meshes + grazing-reactive flora + Quality selector + 3D HUD overlay.
+
+import {
+  clamp,
+  evaluateCreatureFK,
+  fkScratch,
+  lerp,
+  lerpAngle,
+  mat4Create,
+  mat4Invert,
+  mat4LookAt,
+  mat4Multiply,
+  mat4Perspective,
+  projectWorldToScreen,
+  quatForward,
+  quatFromEulerYXZ,
+  quatMul,
+  quatRotateVec,
+  raycastHeightfield,
+  sampleHeightBilinear,
+  unprojectScreenRay,
+} from './math3d.js';
+import {
+  createArmorPlateMesh,
+  createEyeMesh,
+  createFinFrondMesh,
+  createKelpMesh,
+  createRockMesh,
+  createShadowDiscMesh,
+  createShrubMesh,
+  createSphere,
+  createSpikeMesh,
+  createTaperedCapsule,
+  createTreeMesh,
+} from './meshes3d.js';
 import { FIELD_LAYER } from './protocol.js';
 
-const FIELD_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 aQuad;
-out vec2 vNdc;
+const QUALITY_PRESETS = {
+  high:     { dprCap: 2.0, floraDensity: 1.00, waterGrid: 96, waterDetail: 1.0, showJoints: true,  showShadows: true,  floraDist: 2600 },
+  balanced: { dprCap: 1.5, floraDensity: 0.62, waterGrid: 64, waterDetail: 0.8, showJoints: true,  showShadows: true,  floraDist: 1950 },
+  fast:     { dprCap: 1.0, floraDensity: 0.28, waterGrid: 32, waterDetail: 0.4, showJoints: false, showShadows: false, floraDist: 1350 },
+};
+
+// Organ role color accents blended subtly onto creature base RGB
+const ORGAN_TINT = [
+  [1.00, 0.96, 0.88, 0.12], // 0 Core
+  [0.35, 0.82, 0.98, 0.24], // 1 Mouth
+  [0.95, 0.88, 0.80, 0.45], // 2 Spike
+  [0.62, 0.70, 0.78, 0.45], // 3 Armor
+  [1.00, 0.65, 0.35, 0.16], // 4 Muscle
+  [0.96, 0.98, 1.00, 0.75], // 5 Eye
+  [0.18, 0.86, 0.38, 0.52], // 6 Photosynthesizer
+  [0.98, 0.88, 0.35, 0.26], // 7 Fat
+  [0.78, 0.35, 0.96, 0.44], // 8 Venom
+  [0.20, 0.88, 0.78, 0.34], // 9 Pheromone
+  [0.90, 0.48, 0.92, 0.34], // 10 Grip
+  [0.68, 0.94, 0.24, 0.42], // 11 SporeSac
+];
+
+// ============================================================================
+// GLSL ES 3.00 Shaders
+// ============================================================================
+
+const TERRAIN_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_meta; // biomeNorm, moisture, riverFlux, slope
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_meta;
+
 void main() {
-  vNdc = aQuad;
-  gl_Position = vec4(vNdc, 0.0, 1.0);
-}`;
+  v_worldPos = a_pos;
+  v_normal = a_normal;
+  v_uv = a_uv;
+  v_meta = a_meta;
+  gl_Position = u_viewProj * vec4(a_pos, 1.0);
+}
+`;
 
-const FIELD_FS = `#version 300 es
+const TERRAIN_FS = `#version 300 es
 precision highp float;
-in vec2 vNdc;
-out vec4 fragColor;
 
-uniform vec2 uViewport;
-uniform vec2 uCamPos;
-uniform float uZoom;
-uniform vec2 uWorldSize;
-uniform int uTopology;
-uniform float uSunlight;
-uniform int uOvBiome;
-uniform int uOvNutrient;
-uniform int uOvTemp;
-uniform int uOvPhero;
+in vec3 v_worldPos;
+in vec3 v_normal;
+in vec2 v_uv;
+in vec4 v_meta;
 
-uniform sampler2D uTexRock;
-uniform sampler2D uTexElev;
-uniform sampler2D uTexPlant;
-uniform sampler2D uTexNutrient;
-uniform sampler2D uTexDetritus;
-uniform sampler2D uTexTemp;
-uniform sampler2D uTexPhero0;
-uniform sampler2D uTexPhero1;
-uniform sampler2D uTexPhero2;
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform float u_seaZ;
+uniform float u_heightScale;
+uniform float u_time;
+uniform vec4 u_ovFlags;     // biomeOn, nutrientOn, tempOn, pheroOn
+uniform vec2 u_fogStartEnd;
+uniform sampler2D u_ecoTex;   // r=plant, g=nutrient, b=detritus, a=temp
+uniform sampler2D u_pheroTex; // r=ph0, g=ph1, b=ph2
 
-vec3 tempColormap(float t) {
-  vec3 c0 = vec3(0.08, 0.25, 0.72);
-  vec3 c1 = vec3(0.08, 0.68, 0.68);
-  vec3 c2 = vec3(0.95, 0.78, 0.16);
-  vec3 c3 = vec3(0.92, 0.18, 0.22);
-  if (t < 0.35) return mix(c0, c1, t / 0.35);
-  if (t < 0.70) return mix(c1, c2, (t - 0.35) / 0.35);
-  return mix(c2, c3, (t - 0.70) / 0.30);
+out vec4 outColor;
+
+float hash2(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash2(i);
+  float b = hash2(i + vec2(1.0, 0.0));
+  float c = hash2(i + vec2(0.0, 1.0));
+  float d = hash2(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm2(vec2 p) {
+  float v = 0.55 * vnoise(p);
+  v += 0.30 * vnoise(p * 2.13 + vec2(17.1, 31.7));
+  v += 0.15 * vnoise(p * 4.47 + vec2(5.4, 9.2));
+  return v;
 }
 
 void main() {
-  vec2 screenPx = vNdc * 0.5 * uViewport;
-  vec2 worldPos = uCamPos + vec2(screenPx.x, -screenPx.y) / uZoom;
-  vec2 uv = worldPos / uWorldSize;
+  vec3 N = normalize(v_normal);
+  float elev = v_worldPos.z;
+  float relH = (elev - u_seaZ) / max(u_heightScale - u_seaZ, 1.0);
+  float waterDepth = u_seaZ - elev;
+  float moisture = v_meta.y;
+  float river = v_meta.z;
+  float slope = clamp(1.0 - N.z, 0.0, 1.0);
 
-  if (uTopology == 1) {
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-      fragColor = vec4(0.025, 0.04, 0.065, 1.0);
-      return;
-    }
+  vec4 eco = texture(u_ecoTex, v_uv);
+  vec4 phero = texture(u_pheroTex, v_uv);
+  float plant = eco.r;
+  float nutrient = eco.g;
+  float detritus = eco.b;
+  float tempN = eco.a;
+
+  // World-space multi-scale procedural detail (zero tile repetition)
+  float nMacro = fbm2(v_worldPos.xy * 0.011);
+  float nMicro = fbm2(v_worldPos.xy * 0.065);
+  float strata = sin(elev * 0.52 + nMacro * 5.0) * 0.5 + 0.5;
+
+  // Procedural multi-biome splatting
+  vec3 deepBed    = mix(vec3(0.05, 0.14, 0.21), vec3(0.09, 0.21, 0.27), nMacro);
+  vec3 reefSand   = mix(vec3(0.42, 0.44, 0.34), vec3(0.56, 0.54, 0.40), nMicro);
+  vec3 wetSand    = mix(vec3(0.45, 0.39, 0.28), vec3(0.58, 0.51, 0.36), nMicro);
+  vec3 drySand    = mix(vec3(0.76, 0.68, 0.49), vec3(0.84, 0.75, 0.56), nMacro);
+  vec3 desertCol  = mix(vec3(0.76, 0.57, 0.35), vec3(0.84, 0.66, 0.43), nMacro * 0.7 + nMicro * 0.3);
+  vec3 grassDry   = mix(vec3(0.38, 0.45, 0.23), vec3(0.48, 0.52, 0.28), nMacro);
+  vec3 grassLush  = mix(vec3(0.18, 0.46, 0.17), vec3(0.28, 0.58, 0.22), nMicro);
+  vec3 forestCol  = mix(vec3(0.12, 0.30, 0.13), vec3(0.19, 0.38, 0.16), nMacro);
+  vec3 cliffRock  = mix(vec3(0.27, 0.28, 0.31), vec3(0.45, 0.44, 0.42), strata * 0.65 + nMicro * 0.35);
+  vec3 alpineSnow = mix(vec3(0.82, 0.87, 0.92), vec3(0.94, 0.96, 0.99), nMicro);
+
+  vec3 albedo;
+  if (waterDepth > 0.0) {
+    float shallowT = 1.0 - smoothstep(2.0, 26.0, waterDepth);
+    albedo = mix(deepBed, reefSand, shallowT);
+    // Underwater algae / seagrass lushness
+    albedo = mix(albedo, vec3(0.10, 0.39, 0.24), clamp(plant * 0.72 * shallowT, 0.0, 0.65));
+  } else {
+    float beachT = smoothstep(0.0, 0.085, relH);
+    float drySoil = mix(0.22, 0.88, clamp(plant * 1.15, 0.0, 1.0));
+    vec3 meadow = mix(grassDry, grassLush, drySoil);
+    vec3 biomeLand = mix(desertCol, meadow, smoothstep(0.16, 0.42, moisture));
+    biomeLand = mix(biomeLand, forestCol, smoothstep(0.54, 0.78, moisture) * (0.45 + 0.55 * plant));
+    vec3 shore = mix(wetSand, drySand, smoothstep(0.0, 0.04, relH));
+    albedo = mix(shore, biomeLand, beachT);
+
+    // Alpine elevation rock & snow
+    float alpineT = smoothstep(0.52, 0.74, relH);
+    albedo = mix(albedo, cliffRock * 1.05, alpineT * 0.8);
+    float snowT = smoothstep(0.68, 0.86, relH) * (1.0 - smoothstep(0.18, 0.50, slope));
+    albedo = mix(albedo, alpineSnow, snowT);
   }
 
-  vec2 sampleUv = (uTopology == 0) ? fract(uv) : clamp(uv, 0.0, 1.0);
+  // Steep slope cliff rock splatting (eroded ridges, canyon walls, volcanic caldera)
+  float rockBlend = smoothstep(0.14, 0.38, slope);
+  albedo = mix(albedo, cliffRock, rockBlend * 0.90);
 
-  float rock = texture(uTexRock, sampleUv).r;
-  float elev = texture(uTexElev, sampleUv).r;
-  float plant = texture(uTexPlant, sampleUv).r;
-  float nutr = texture(uTexNutrient, sampleUv).r;
-  float detr = texture(uTexDetritus, sampleUv).r;
-  float temp = texture(uTexTemp, sampleUv).r;
-  float ph0 = texture(uTexPhero0, sampleUv).r;
-  float ph1 = texture(uTexPhero1, sampleUv).r;
-  float ph2 = texture(uTexPhero2, sampleUv).r;
-
-  vec3 col = vec3(0.035, 0.06, 0.095);
-
-  if (uOvBiome == 1) {
-    float dayTone = mix(0.32, 1.0, uSunlight);
-    vec3 deepCol = vec3(0.025, 0.055, 0.105) * dayTone;
-    vec3 shallowCol = vec3(0.06, 0.17, 0.24) * dayTone;
-    col = mix(deepCol, shallowCol, smoothstep(0.15, 0.75, elev));
-
-    // Algae / plant biomass
-    vec3 plantCol = mix(vec3(0.05, 0.28, 0.15), vec3(0.14, 0.56, 0.26), clamp(plant * 1.2, 0.0, 1.0)) * dayTone;
-    col = mix(col, plantCol, smoothstep(0.03, 0.85, plant) * 0.72);
-
-    // Detritus / edible meat flecks
-    vec3 detrCol = vec3(0.68, 0.44, 0.18) * mix(0.55, 1.0, uSunlight);
-    col = mix(col, detrCol, smoothstep(0.04, 0.85, detr) * 0.58);
+  // River bed & flowing water sparkle on land
+  if (waterDepth <= 0.5 && river > 0.08) {
+    float rivT = smoothstep(0.10, 0.46, river);
+    vec3 rivCol = mix(vec3(0.10, 0.35, 0.48), vec3(0.20, 0.56, 0.68), 0.5 + 0.5 * sin(u_time * 3.0 + v_worldPos.x * 0.15 + v_worldPos.y * 0.15));
+    albedo = mix(albedo, rivCol, rivT * 0.82);
   }
 
-  if (uOvNutrient == 1) {
-    vec3 nCol = vec3(0.08, 0.72, 0.96);
-    col = mix(col, nCol, smoothstep(0.05, 0.95, nutr) * 0.52);
+  // Organic detritus flecks on substrate
+  albedo = mix(albedo, vec3(0.48, 0.34, 0.18), clamp(detritus * 0.52, 0.0, 0.45));
+
+  // If Biomes toggle is off, show clean neutral topographic contour shading
+  if (u_ovFlags.x < 0.5) {
+    float contour = smoothstep(0.90, 0.98, abs(sin(elev * 0.65)));
+    albedo = mix(vec3(0.18, 0.22, 0.27), vec3(0.32, 0.38, 0.45), clamp(elev / max(u_heightScale, 1.0), 0.0, 1.0));
+    albedo += vec3(0.08) * contour;
   }
 
-  if (uOvTemp == 1) {
-    col = mix(col, tempColormap(temp), 0.46);
+  // Ecology overlays
+  if (u_ovFlags.y > 0.5) {
+    albedo = mix(albedo, vec3(0.08, 0.84, 0.96), clamp(nutrient * 0.72, 0.0, 0.72));
+  }
+  if (u_ovFlags.z > 0.5) {
+    vec3 coldC = vec3(0.12, 0.42, 0.95);
+    vec3 midC  = vec3(0.20, 0.84, 0.45);
+    vec3 hotC  = vec3(0.96, 0.26, 0.16);
+    vec3 tCol = tempN < 0.5 ? mix(coldC, midC, tempN * 2.0) : mix(midC, hotC, (tempN - 0.5) * 2.0);
+    albedo = mix(albedo, tCol, 0.55);
+  }
+  if (u_ovFlags.w > 0.5) {
+    vec3 pCol = vec3(phero.r, phero.g, phero.b);
+    float pMag = clamp(max(pCol.r, max(pCol.g, pCol.b)) * 1.4, 0.0, 0.85);
+    albedo = mix(albedo, pCol * 1.35, pMag);
   }
 
-  if (uOvPhero == 1) {
-    vec3 phCol = vec3(ph0 * 1.05, ph1 * 0.95, ph2 * 1.15);
-    col += phCol * 0.65;
+  // Directional Sun + Hemisphere Sky/Ground Lighting
+  float ndl = max(dot(N, u_sunDir), 0.0);
+  vec3 hemi = mix(vec3(0.14, 0.16, 0.18), u_skyColor * 0.75, N.z * 0.5 + 0.5);
+  vec3 lit = albedo * (hemi + u_sunColor * (ndl * 0.98));
+
+  // Subtle animated underwater sun caustics on shallow seabed
+  if (waterDepth > 0.0) {
+    float c1 = sin(v_worldPos.x * 0.19 + u_time * 1.7 + sin(v_worldPos.y * 0.14 - u_time * 1.2));
+    float c2 = cos(v_worldPos.y * 0.21 - u_time * 1.4 + cos(v_worldPos.x * 0.16 + u_time * 1.1));
+    float caustic = pow(max(1e-4, (c1 + c2) * 0.5), 3.0) * (1.0 - smoothstep(1.0, 28.0, waterDepth)) * max(u_sunDir.z, 0.15);
+    lit += u_sunColor * caustic * 0.26;
+    // Deep water absorption tint
+    float depthAbs = 1.0 - exp(-waterDepth * 0.022);
+    lit = mix(lit, vec3(0.03, 0.12, 0.20) * (0.4 + 0.6 * max(u_sunDir.z, 0.1)), depthAbs * 0.62);
   }
 
-  // Rock barriers always render crisply on top of water fields
-  if (rock > 0.35) {
-    float ridge = smoothstep(0.65, 0.98, elev);
-    vec3 rockBase = mix(vec3(0.16, 0.19, 0.24), vec3(0.32, 0.36, 0.43), ridge);
-    float edge = smoothstep(0.35, 0.65, rock) * (1.0 - smoothstep(0.65, 0.95, rock));
-    col = rockBase + vec3(0.12, 0.15, 0.19) * edge;
-  }
+  // Distance atmospheric horizon fog (blends cleanly into sky)
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  fogT = fogT * fogT;
+  vec3 finalCol = mix(lit, u_horizonColor, fogT);
 
-  // Subtle world boundary guide
-  vec2 edgeDist = min(abs(worldPos - floor(uv) * uWorldSize), abs((floor(uv) + 1.0) * uWorldSize - worldPos));
-  float borderPx = min(edgeDist.x, edgeDist.y) * uZoom;
-  if (borderPx < 1.35) {
-    col = mix(col, vec3(0.28, 0.56, 0.82), 0.45);
-  }
+  outColor = vec4(finalCol, 1.0);
+}
+`;
 
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-}`;
-
-const CELL_VS = `#version 300 es
+const WATER_VS = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 
-layout(location = 0) in vec2 aQuad;
-layout(location = 1) in vec4 aPosRadAng;   // xy=worldPos, z=radius, w=cellWorldAngle
-layout(location = 2) in vec4 aColorGlow;   // rgb=activeColor, w=glow
-layout(location = 3) in vec4 aMeta;        // x=cellType, y=hp, z=flags, w=selected
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_uv;
 
-uniform vec2 uViewport;
-uniform vec2 uCamPos;
-uniform float uZoom;
+uniform mat4 u_viewProj;
+uniform float u_seaZ;
+uniform float u_heightScale;
+uniform float u_time;
+uniform float u_detail;
+uniform sampler2D u_heightTex;
 
-out vec2 vLocal;
-out vec4 vColorGlow;
-out vec4 vMeta;
-out float vRadPx;
+out vec3 v_worldPos;
+out vec2 v_uv;
+out float v_waveH;
 
-void main() {
-  vec2 q = aQuad;
-  float pad = 1.28; // extra quad padding for glow halo & spikes
-  float r = aPosRadAng.z * pad;
-  float ang = aPosRadAng.w;
-  float ca = cos(ang);
-  float sa = sin(ang);
+float decodeTerrH(vec4 h) {
+  float hi = floor(h.r * 255.0 + 0.5);
+  float lo = floor(h.g * 255.0 + 0.5);
+  return (hi * 256.0 + lo) / 65535.0;
+}
 
-  vec2 rotOffset = vec2(q.x * ca - q.y * sa, q.x * sa + q.y * ca) * r;
-  vec2 worldPos = aPosRadAng.xy + rotOffset;
-  vec2 rel = (worldPos - uCamPos) * uZoom;
-  vec2 ndc = vec2(rel.x, -rel.y) / (0.5 * uViewport);
+float sampleTerrZ(vec2 uv) {
+  ivec2 sz = textureSize(u_heightTex, 0);
+  ivec2 maxIdx = max(sz - ivec2(1), ivec2(0));
+  vec2 cUv = clamp(uv, 0.0, 1.0);
+  vec2 f = cUv * vec2(sz) - 0.5;
+  vec2 f0 = floor(f);
+  vec2 t = f - f0;
+  ivec2 p0 = clamp(ivec2(f0), ivec2(0), maxIdx);
+  ivec2 p1 = clamp(ivec2(f0) + ivec2(1), ivec2(0), maxIdx);
 
-  gl_Position = vec4(ndc, 0.0, 1.0);
-  vLocal = q * pad;
-  vColorGlow = aColorGlow;
-  vMeta = aMeta;
-  vRadPx = aPosRadAng.z * uZoom;
-}`;
+  float h00 = decodeTerrH(texelFetch(u_heightTex, ivec2(p0.x, p0.y), 0));
+  float h10 = decodeTerrH(texelFetch(u_heightTex, ivec2(p1.x, p0.y), 0));
+  float h01 = decodeTerrH(texelFetch(u_heightTex, ivec2(p0.x, p1.y), 0));
+  float h11 = decodeTerrH(texelFetch(u_heightTex, ivec2(p1.x, p1.y), 0));
 
-const CELL_FS = `#version 300 es
-precision highp float;
-
-in vec2 vLocal;
-in vec4 vColorGlow;
-in vec4 vMeta;
-in float vRadPx;
-out vec4 fragColor;
-
-// Signed distance to a regular pointy/flat hexagon of inscribed radius ~0.92.
-float sdHex(vec2 p, float r) {
-  const vec3 k = vec3(-0.866025404, 0.5, 0.577350269);
-  p = abs(p);
-  p -= 2.0 * min(dot(k.xy, p), 0.0) * k.xy;
-  p -= vec2(clamp(p.x, -k.z * r, k.z * r), r);
-  return length(p) * sign(p.y);
+  float hx0 = mix(h00, h10, t.x);
+  float hx1 = mix(h01, h11, t.x);
+  return mix(hx0, hx1, t.y) * u_heightScale;
 }
 
 void main() {
-  int ctype = int(vMeta.x + 0.5);
-  float hp = clamp(vMeta.y, 0.0, 1.0);
-  int flags = int(vMeta.z + 0.5);
-  float selected = vMeta.w;
+  float tz = sampleTerrZ(a_uv);
+  float depth = max(0.0, u_seaZ - tz);
+  float atten = smoothstep(0.0, 6.0, depth);
+  float w1 = sin(a_pos.x * 0.045 + u_time * 1.45 + a_pos.y * 0.021);
+  float w2 = cos(a_pos.y * 0.058 - u_time * 1.15 + a_pos.x * 0.017);
+  float wave = (w1 * 0.55 + w2 * 0.45) * 0.55 * atten * u_detail;
+
+  vec3 wp = vec3(a_pos.x, a_pos.y, u_seaZ + wave);
+  v_worldPos = wp;
+  v_uv = a_uv;
+  v_waveH = wave;
+  gl_Position = u_viewProj * vec4(wp, 1.0);
+}
+`;
+
+const WATER_FS = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+in vec3 v_worldPos;
+in vec2 v_uv;
+in float v_waveH;
+
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform float u_seaZ;
+uniform float u_heightScale;
+uniform float u_time;
+uniform float u_detail;
+uniform vec2 u_fogStartEnd;
+uniform sampler2D u_heightTex;
+
+out vec4 outColor;
+
+float decodeTerrH(vec4 h) {
+  float hi = floor(h.r * 255.0 + 0.5);
+  float lo = floor(h.g * 255.0 + 0.5);
+  return (hi * 256.0 + lo) / 65535.0;
+}
+
+float sampleTerrZ(vec2 uv) {
+  ivec2 sz = textureSize(u_heightTex, 0);
+  ivec2 maxIdx = max(sz - ivec2(1), ivec2(0));
+  vec2 cUv = clamp(uv, 0.0, 1.0);
+  vec2 f = cUv * vec2(sz) - 0.5;
+  vec2 f0 = floor(f);
+  vec2 t = f - f0;
+  ivec2 p0 = clamp(ivec2(f0), ivec2(0), maxIdx);
+  ivec2 p1 = clamp(ivec2(f0) + ivec2(1), ivec2(0), maxIdx);
+
+  float h00 = decodeTerrH(texelFetch(u_heightTex, ivec2(p0.x, p0.y), 0));
+  float h10 = decodeTerrH(texelFetch(u_heightTex, ivec2(p1.x, p0.y), 0));
+  float h01 = decodeTerrH(texelFetch(u_heightTex, ivec2(p0.x, p1.y), 0));
+  float h11 = decodeTerrH(texelFetch(u_heightTex, ivec2(p1.x, p1.y), 0));
+
+  float hx0 = mix(h00, h10, t.x);
+  float hx1 = mix(h01, h11, t.x);
+  return mix(hx0, hx1, t.y) * u_heightScale;
+}
+
+void main() {
+  float tz = sampleTerrZ(v_uv);
+  float depth = u_seaZ - tz;
+  float outEdge = max(max(-v_uv.x, v_uv.x - 1.0), max(-v_uv.y, v_uv.y - 1.0));
+  if (depth < -0.25 || (outEdge > 0.0 && depth <= 0.0)) discard;
+
+  // Multi-frequency animated ripple normal
+  vec2 p = v_worldPos.xy;
+  float t = u_time;
+  float r1 = cos(p.x * 0.14 + t * 1.8 + p.y * 0.09);
+  float r2 = sin(p.y * 0.17 - t * 1.5 + p.x * 0.11);
+  float r3 = cos((p.x - p.y) * 0.27 + t * 2.3) * u_detail;
+  vec3 N = normalize(vec3((r1 + r3 * 0.5) * 0.09, (r2 - r3 * 0.5) * 0.09, 1.0));
+  if (!gl_FrontFacing) N = -N;
+
+  vec3 toCam = u_camPos - v_worldPos;
+  float toCamLen = length(toCam);
+  vec3 V = toCamLen > 1e-5 ? (toCam / toCamLen) : vec3(0.0, 0.0, 1.0);
+  float ndv = max(dot(N, V), 0.0);
+  float fresnel = 0.04 + 0.96 * pow(max(1e-4, 1.0 - ndv), 4.0);
+
+  // Depth-based turquoise -> deep sapphire tint
+  vec3 shallowCol = vec3(0.08, 0.54, 0.58) * (0.45 + 0.55 * max(u_sunDir.z, 0.15));
+  vec3 deepCol    = vec3(0.02, 0.13, 0.25) * (0.35 + 0.65 * max(u_sunDir.z, 0.15));
+  float depthT = 1.0 - exp(-max(depth, 0.0) * 0.055);
+  vec3 waterBody = mix(shallowCol, deepCol, depthT);
+
+  // Sky reflection + crisp solar specular glints
+  vec3 skyRefl = mix(u_horizonColor, u_skyColor * 1.15, clamp(fresnel * 1.2, 0.0, 1.0));
+  vec3 col = mix(waterBody, skyRefl, clamp(fresnel * 0.72, 0.0, 0.82));
+
+  vec3 hRaw = u_sunDir + V;
+  float hLen = length(hRaw);
+  float spec = 0.0;
+  if (hLen > 1e-4) {
+    vec3 H = hRaw / hLen;
+    spec = pow(max(1e-4, dot(N, H)), 96.0) * (0.75 + 0.4 * u_detail);
+  }
+  col += u_sunColor * spec * (gl_FrontFacing ? 1.35 : 0.45);
+
+  // Animated shoreline foam band where water meets beaches/islands (fade cleanly past world border)
+  float outBlend = smoothstep(0.0, 0.015, outEdge);
+  float inBounds = 1.0 - outBlend;
+  float foamBand = (1.0 - smoothstep(0.15, 3.6, max(depth, 0.0))) * smoothstep(-0.2, 0.25, depth) * inBounds;
+  float foamRipple = 0.55 + 0.45 * sin(depth * 3.8 - t * 3.2 + sin(p.x * 0.12 + p.y * 0.12) * 2.5);
+  float foam = foamBand * smoothstep(0.32, 0.82, foamRipple);
+  col = mix(col, vec3(0.92, 0.97, 1.0) * (0.55 + 0.45 * max(u_sunDir.z, 0.2)), foam * 0.78);
+
+  float alpha = clamp(mix(0.28, 0.86, depthT) + fresnel * 0.22 + foam * 0.45, 0.12, 0.94);
+  // Feather shallow side-edges of extended apron without affecting interior or deep ocean horizons
+  alpha *= mix(1.0, smoothstep(0.0, 1.5, depth), outBlend);
+
+  // Distance fog into horizon
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  fogT = fogT * fogT;
+  col = mix(col, u_horizonColor, fogT);
+  alpha = mix(alpha, 1.0, fogT * 0.85);
+
+  outColor = vec4(col, alpha);
+}
+`;
+
+const CREATURE_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 3) in vec4 a_instPosLen; // jx, jy, jz, length
+layout(location = 4) in vec4 a_instQuat;   // qx, qy, qz, qw
+layout(location = 5) in vec4 a_instRadHP;  // rx, ry, hpFrac, glow
+layout(location = 6) in vec4 a_instColor;  // r, g, b, flagsPacked
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec3 v_color;
+out vec2 v_hpGlow; // hpFrac, glow
+flat out int v_flags;
+
+vec3 qrot(vec4 q, vec3 v) {
+  vec3 t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+
+void main() {
+  vec3 scale = vec3(max(a_instPosLen.w, 0.1), max(a_instRadHP.x, 0.1), max(a_instRadHP.y, 0.1));
+  vec3 localP = a_pos * scale;
+  vec3 worldP = a_instPosLen.xyz + qrot(a_instQuat, localP);
+
+  vec3 scaledN = a_normal / max(scale, vec3(0.05));
+  vec3 worldN = normalize(qrot(a_instQuat, scaledN));
+
+  v_worldPos = worldP;
+  v_normal = worldN;
+  v_uv = a_uv;
+  v_color = a_instColor.rgb;
+  v_hpGlow = vec2(a_instRadHP.z, a_instRadHP.w);
+  v_flags = int(a_instColor.a + 0.5);
+
+  gl_Position = u_viewProj * vec4(worldP, 1.0);
+}
+`;
+
+const CREATURE_FS = `#version 300 es
+precision highp float;
+
+in vec3 v_worldPos;
+in vec3 v_normal;
+in vec2 v_uv;
+in vec3 v_color;
+in vec2 v_hpGlow;
+flat in int v_flags;
+
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform float u_seaZ;
+uniform int u_meshKind; // 0=body, 1=joint, 2=eye, 3=spike, 4=armor, 5=frond
+uniform vec2 u_fogStartEnd;
+
+out vec4 outColor;
+
+void main() {
+  vec3 N = normalize(v_normal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 toCam = u_camPos - v_worldPos;
+  float toCamLen = length(toCam);
+  vec3 V = toCamLen > 1e-5 ? (toCam / toCamLen) : vec3(0.0, 0.0, 1.0);
+
+  float hpFrac = v_hpGlow.x;
+  float glow = v_hpGlow.y;
+  int flags = v_flags;
   bool isDormant = (flags & 2) != 0;
   bool isSpore = (flags & 8) != 0;
+  bool isSelected = (flags & 64) != 0;
 
-  vec2 p = vLocal;
-  // Swap axes (p.yx) for pointy-top hex alignment matching C++ hex_to_local (flat edges along +/-X).
-  float d = sdHex(p.yx, 0.92);
+  vec3 base = v_color;
 
-  // Spike cell protrudes forward (+X in cell local frame)
-  if (ctype == 2) {
-    float tri = max(abs(p.y) * 1.9 + (p.x - 0.15) * 0.72 - 0.78, -p.x - 0.2);
-    d = min(d, tri);
+  // Organic per-mesh surface detail
+  float specPow = 24.0;
+  float specStr = 0.25;
+
+  if (u_meshKind == 0) {
+    // Subtle dorsal/ventral countershading & organic band along limb
+    float belly = smoothstep(-0.6, 0.5, N.z);
+    base = mix(base * 0.72, base * 1.12, belly);
+    base *= 0.92 + 0.14 * sin(v_uv.x * 3.14159);
+  } else if (u_meshKind == 2) {
+    // Eye: crisp sclera + dark glossy pupil at forward pole (v_uv.x near 0)
+    float pupil = 1.0 - smoothstep(0.18, 0.32, v_uv.x);
+    float iris = (1.0 - smoothstep(0.30, 0.46, v_uv.x)) * (1.0 - pupil);
+    base = mix(vec3(0.95, 0.96, 0.94), vec3(0.18, 0.48, 0.65), iris);
+    base = mix(base, vec3(0.03, 0.04, 0.06), pupil);
+    specPow = 80.0;
+    specStr = 0.85;
+  } else if (u_meshKind == 3) {
+    // Spike/Claw: keratin bone-to-crimson tip gradient
+    base = mix(base * 0.85, vec3(0.98, 0.94, 0.86), smoothstep(0.25, 0.85, v_uv.x));
+    specPow = 48.0;
+    specStr = 0.55;
+  } else if (u_meshKind == 4) {
+    // Armor carapace: metallic chitinous bevel sheen
+    specPow = 64.0;
+    specStr = 0.65;
+  } else if (u_meshKind == 5) {
+    // Solar Frond / Fin: luminous leaf midrib & translucent tip
+    float vein = 1.0 - smoothstep(0.0, 0.16, abs(v_uv.y - 0.5));
+    base = mix(base, base * 1.35 + vec3(0.06, 0.14, 0.04), vein * 0.45);
+    specStr = 0.20;
   }
 
-  float aa = max(0.035, 1.35 / max(vRadPx, 1.0));
-  float alpha = 1.0 - smoothstep(-aa, aa, d);
-
-  // Bioluminescent glow or selection halo outside hex
-  float halo = 0.0;
-  if (vColorGlow.w > 0.04) {
-    halo = exp(-max(d, 0.0) * 4.5) * vColorGlow.w * 0.55;
+  // Damage & Dormancy / Spore visual indicators
+  if (hpFrac < 0.75) {
+    float dmg = clamp((0.75 - hpFrac) / 0.75, 0.0, 1.0);
+    base = mix(base, vec3(0.75, 0.12, 0.14), dmg * 0.55);
   }
-  if (selected > 0.5) {
-    float ring = 1.0 - smoothstep(0.0, 0.12, abs(d - 0.14));
-    halo = max(halo, ring * 0.95);
-  }
-
-  if (alpha < 0.01 && halo < 0.02) {
-    discard;
-  }
-
-  vec3 base = vColorGlow.rgb;
-  vec3 tint = base;
-  float rLen = length(p);
-
-  // Distinct procedural visual cues per cell type (all 12 cell types)
-  if (ctype == 0) { // Core: warm nucleus ring
-    tint = mix(base, vec3(1.0, 0.78, 0.22), 0.35);
-    float ring = smoothstep(0.32, 0.40, rLen) * (1.0 - smoothstep(0.50, 0.58, rLen));
-    float dotC = 1.0 - smoothstep(0.16, 0.24, rLen);
-    tint = mix(tint, vec3(1.0, 0.95, 0.72), max(ring * 0.7, dotC * 0.85));
-  } else if (ctype == 1) { // Mouth: forward jaw notch
-    tint = mix(base, vec3(0.25, 0.82, 1.0), 0.32);
-    float mouthCavity = 1.0 - smoothstep(0.22, 0.32, length(p - vec2(0.48, 0.0)));
-    tint = mix(tint, vec3(0.05, 0.08, 0.14), mouthCavity * 0.85);
-  } else if (ctype == 2) { // Spike: metallic forward blade
-    tint = mix(base, vec3(0.96, 0.30, 0.42), 0.45);
-    float tip = smoothstep(0.25, 1.05, p.x);
-    tint = mix(tint, vec3(0.98, 0.92, 0.95), tip * 0.75);
-  } else if (ctype == 3) { // Armor: heavy beveled shell plates
-    tint = mix(base * 0.75, vec3(0.68, 0.76, 0.85), 0.55);
-    float rim = smoothstep(-0.34, -0.10, d);
-    tint = mix(tint, vec3(0.88, 0.93, 0.98), rim * 0.55);
-  } else if (ctype == 4) { // Muscle: directional thrust chevrons
-    tint = mix(base, vec3(0.98, 0.52, 0.18), 0.38);
-    float stripe = sin((p.x - abs(p.y) * 0.75) * 15.0);
-    tint *= (0.85 + 0.18 * smoothstep(-0.2, 0.4, stripe));
-  } else if (ctype == 5) { // Eye: white sclera + directional dark pupil
-    float sclera = 1.0 - smoothstep(0.45, 0.56, rLen);
-    float pupil = 1.0 - smoothstep(0.18, 0.27, length(p - vec2(0.24, 0.0)));
-    tint = mix(base, vec3(0.96, 0.98, 1.0), sclera * 0.92);
-    tint = mix(tint, vec3(0.05, 0.07, 0.12), pupil * 0.95);
-  } else if (ctype == 6) { // Photosynthesizer: lush chloroplast emerald
-    tint = mix(base, vec3(0.16, 0.88, 0.42), 0.55);
-    float vein = 1.0 - smoothstep(0.0, 0.08, abs(p.y)) * smoothstep(0.0, 0.08, abs(p.x));
-    tint = mix(tint, vec3(0.65, 1.0, 0.72), vein * 0.35);
-  } else if (ctype == 7) { // Fat: warm lipid sheen
-    tint = mix(base, vec3(0.98, 0.86, 0.26), 0.50);
-    float sheen = 1.0 - smoothstep(0.15, 0.48, length(p - vec2(-0.22, -0.22)));
-    tint = mix(tint, vec3(1.0, 0.98, 0.82), sheen * 0.45);
-  } else if (ctype == 8) { // Venom: neon violet/toxic core
-    tint = mix(base, vec3(0.76, 0.28, 0.98), 0.55);
-    float sac = 1.0 - smoothstep(0.22, 0.38, rLen);
-    tint = mix(tint, vec3(0.55, 1.0, 0.22), sac * 0.75);
-  } else if (ctype == 9) { // PheromoneGland: concentric rings
-    tint = mix(base, vec3(0.18, 0.86, 0.78), 0.48);
-    float rings = smoothstep(0.3, 0.6, sin(rLen * 18.0));
-    tint = mix(tint, vec3(0.8, 1.0, 0.96), rings * 0.4);
-  } else if (ctype == 10) { // Grip: anchoring claw ring
-    tint = mix(base, vec3(0.92, 0.35, 0.88), 0.48);
-    float ring = smoothstep(0.36, 0.44, rLen) * (1.0 - smoothstep(0.56, 0.64, rLen));
-    tint = mix(tint, vec3(1.0, 0.82, 0.98), ring * 0.7);
-  } else if (ctype == 11) { // SporeSac: clustered pods
-    tint = mix(base, vec3(0.68, 0.94, 0.22), 0.48);
-    float pods = min(
-      min(length(p - vec2(0.26, 0.16)), length(p - vec2(-0.24, 0.20))),
-      length(p - vec2(0.02, -0.28))
-    );
-    tint = mix(tint, vec3(0.98, 1.0, 0.78), (1.0 - smoothstep(0.14, 0.22, pods)) * 0.75);
-  }
-
-  // Cell border shading
-  float border = smoothstep(-0.18, -0.02, d);
-  tint = mix(tint, tint * 0.52, border * 0.65);
-
-  // Damage visualization when cell HP drops
-  if (hp < 0.85) {
-    float dmg = 1.0 - hp / 0.85;
-    float crack = smoothstep(0.06, 0.0, abs(p.x * 0.7 + p.y * 0.9 - 0.1));
-    tint = mix(tint, vec3(0.75, 0.10, 0.14), dmg * 0.55 + crack * dmg * 0.35);
-  }
-
-  // Dormancy & Spore visual states
   if (isDormant) {
-    tint = mix(tint, vec3(0.45, 0.62, 0.82), 0.52) * 0.72;
+    float lum = dot(base, vec3(0.299, 0.587, 0.114));
+    base = mix(base, vec3(lum * 0.72), 0.62);
   }
   if (isSpore) {
-    tint = mix(tint, vec3(0.85, 1.0, 0.78), 0.42);
-    alpha *= 0.78;
+    glow = max(glow, 0.45);
   }
 
-  // Active bioluminescence boost
-  tint += vColorGlow.rgb * vColorGlow.w * 0.45;
+  // Soft organic wrap lighting + hemisphere bounce + specular + rim
+  float ndl = clamp((dot(N, u_sunDir) + 0.25) / 1.25, 0.0, 1.0);
+  vec3 hemi = mix(vec3(0.16, 0.19, 0.22), u_skyColor * 0.85, N.z * 0.5 + 0.5);
+  vec3 hRaw = u_sunDir + V;
+  float hLen = length(hRaw);
+  float spec = 0.0;
+  if (hLen > 1e-4) {
+    vec3 H = hRaw / hLen;
+    spec = pow(max(1e-4, dot(N, H)), specPow) * specStr;
+  }
+  float rim = pow(max(1e-4, 1.0 - max(dot(N, V), 0.0)), 3.0);
 
-  vec3 haloCol = (selected > 0.5) ? vec3(0.35, 0.90, 1.0) : (vColorGlow.rgb + 0.2);
-  vec3 finalRgb = mix(haloCol, tint, alpha);
-  float finalA = max(alpha, halo);
-  fragColor = vec4(clamp(finalRgb, 0.0, 1.0), finalA);
-}`;
+  vec3 lit = base * (hemi + u_sunColor * (ndl * 0.95)) + u_sunColor * spec;
+  lit += base * rim * 0.25;
+  lit += base * glow * 1.15;
+
+  if (isSelected) {
+    lit += vec3(0.22, 0.75, 1.0) * (0.35 + 0.55 * rim);
+  }
+
+  // Subtle underwater absorption if submerged
+  if (v_worldPos.z < u_seaZ) {
+    float sub = u_seaZ - v_worldPos.z;
+    float absT = 1.0 - exp(-sub * 0.020);
+    lit = mix(lit, vec3(0.04, 0.19, 0.28), absT * 0.42);
+  }
+
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  lit = mix(lit, u_horizonColor, fogT * fogT);
+
+  outColor = vec4(lit, 1.0);
+}
+`;
+
+const SHADOW_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 3) in vec4 a_shPosRad; // x, y, z, radius
+layout(location = 4) in vec4 a_shMeta;   // alpha, yaw, elong, 0
+
+uniform mat4 u_viewProj;
+
+out vec2 v_uv;
+out float v_alpha;
+
+void main() {
+  float c = cos(a_shMeta.y);
+  float s = sin(a_shMeta.y);
+  vec2 p = vec2(a_pos.x * a_shMeta.z, a_pos.y) * a_shPosRad.w;
+  vec2 rotP = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+  vec3 wp = vec3(a_shPosRad.x + rotP.x, a_shPosRad.y + rotP.y, a_shPosRad.z);
+  v_uv = a_uv;
+  v_alpha = a_shMeta.x;
+  gl_Position = u_viewProj * vec4(wp, 1.0);
+}
+`;
+
+const SHADOW_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in float v_alpha;
+out vec4 outColor;
+void main() {
+  float r2 = dot(v_uv, v_uv);
+  if (r2 > 1.0) discard;
+  float a = exp(-r2 * 3.2) * (1.0 - r2) * v_alpha;
+  outColor = vec4(0.02, 0.04, 0.07, a);
+}
+`;
+
+const FLORA_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 3) in vec4 a_flPosScale;  // x, y, z, scale
+layout(location = 4) in vec4 a_flColorMeta; // r, g, b, yaw
+
+uniform mat4 u_viewProj;
+uniform float u_time;
+uniform float u_swayAmp;
+uniform float u_swayFreq;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec3 v_color;
+
+void main() {
+  float yaw = a_flColorMeta.w;
+  float c = cos(yaw);
+  float s = sin(yaw);
+
+  vec3 lp = a_pos;
+  // Wind / underwater current sway increases quadratically from base to tip
+  float phase = a_flPosScale.x * 0.05 + a_flPosScale.y * 0.04 + yaw;
+  float bend = lp.z * lp.z * u_swayAmp;
+  lp.x += sin(u_time * u_swayFreq + phase) * bend;
+  lp.y += cos(u_time * (u_swayFreq * 0.83) + phase * 1.3) * bend * 0.75;
+
+  vec3 rotP = vec3(lp.x * c - lp.y * s, lp.x * s + lp.y * c, lp.z) * a_flPosScale.w;
+  vec3 rotN = normalize(vec3(a_normal.x * c - a_normal.y * s, a_normal.x * s + a_normal.y * c, a_normal.z));
+
+  v_worldPos = a_flPosScale.xyz + rotP;
+  v_normal = rotN;
+  v_uv = a_uv;
+  v_color = a_flColorMeta.rgb;
+
+  gl_Position = u_viewProj * vec4(v_worldPos, 1.0);
+}
+`;
+
+const FLORA_FS = `#version 300 es
+precision highp float;
+
+in vec3 v_worldPos;
+in vec3 v_normal;
+in vec2 v_uv;
+in vec3 v_color;
+
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform float u_seaZ;
+uniform int u_floraKind; // 0=tree, 1=shrub, 2=kelp, 3=rock
+uniform vec2 u_fogStartEnd;
+
+out vec4 outColor;
+
+void main() {
+  vec3 N = normalize(v_normal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 base = v_color;
+
+  if (u_floraKind == 0) {
+    // Tree: bark trunk (uv.x < 0.3) vs lush foliage canopy
+    vec3 bark = vec3(0.28, 0.20, 0.14);
+    float canopyT = smoothstep(0.24, 0.34, v_uv.x);
+    base = mix(bark, base * (0.78 + 0.36 * v_uv.x), canopyT);
+  } else if (u_floraKind == 1 || u_floraKind == 2) {
+    // Shrub / Kelp: darker root to sunlit tip
+    base *= (0.62 + 0.52 * v_uv.x);
+  }
+
+  float ndl = clamp((dot(N, u_sunDir) + 0.25) / 1.25, 0.0, 1.0);
+  vec3 hemi = mix(vec3(0.14, 0.17, 0.19), u_skyColor * 0.78, N.z * 0.5 + 0.5);
+  vec3 lit = base * (hemi + u_sunColor * (ndl * 0.92));
+
+  if (v_worldPos.z < u_seaZ) {
+    float sub = u_seaZ - v_worldPos.z;
+    float absT = 1.0 - exp(-sub * 0.022);
+    lit = mix(lit, vec3(0.03, 0.16, 0.24), absT * 0.50);
+  }
+
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  lit = mix(lit, u_horizonColor, fogT * fogT);
+
+  outColor = vec4(lit, 1.0);
+}
+`;
+
+// ============================================================================
+// WebGL2 Helpers
+// ============================================================================
 
 function compileShader(gl, type, src) {
-  const sh = gl.createShader(type);
-  gl.shaderSource(sh, src);
-  gl.compileShader(sh);
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(sh);
-    gl.deleteShader(sh);
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s);
+    gl.deleteShader(s);
     throw new Error(`Shader compile error: ${log}`);
   }
-  return sh;
+  return s;
 }
 
 function linkProgram(gl, vsSrc, fsSrc) {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
+  const p = gl.createProgram();
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
   gl.deleteShader(vs);
   gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    const log = gl.getProgramInfoLog(prog);
-    gl.deleteProgram(prog);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p);
+    gl.deleteProgram(p);
     throw new Error(`Program link error: ${log}`);
   }
-  return prog;
+  return p;
 }
+
+function createInstancedBucket(gl, mesh, initialCap, floatsPerInstance, attribSpecs) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const posBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+  const normBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, mesh.normals, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+  const uvBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, mesh.uvs, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
+
+  const idxBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+
+  const instBuf = gl.createBuffer();
+  const data = new Float32Array(initialCap * floatsPerInstance);
+  gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+
+  const stride = floatsPerInstance * 4;
+  for (const spec of attribSpecs) {
+    gl.enableVertexAttribArray(spec.loc);
+    gl.vertexAttribPointer(spec.loc, spec.size, gl.FLOAT, false, stride, spec.offset * 4);
+    gl.vertexAttribDivisor(spec.loc, 1);
+  }
+
+  gl.bindVertexArray(null);
+  return {
+    vao,
+    instBuf,
+    indexCount: mesh.indices.length,
+    floatsPerInstance,
+    capacity: initialCap,
+    count: 0,
+    data,
+  };
+}
+
+function ensureBucketCapacity(gl, bucket, needed) {
+  if (needed <= bucket.capacity) return;
+  let cap = bucket.capacity;
+  while (cap < needed) cap *= 2;
+  const next = new Float32Array(cap * bucket.floatsPerInstance);
+  next.set(bucket.data.subarray(0, bucket.count * bucket.floatsPerInstance));
+  bucket.data = next;
+  bucket.capacity = cap;
+  gl.bindBuffer(gl.ARRAY_BUFFER, bucket.instBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, bucket.data.byteLength, gl.DYNAMIC_DRAW);
+}
+
+function pushCreatureInstance(gl, bucket, jx, jy, jz, len, q, rx, ry, hp, glow, r, g, b, flags) {
+  const idx = bucket.count;
+  if (idx >= bucket.capacity) ensureBucketCapacity(gl, bucket, idx + 256);
+  const o = idx * 16;
+  const d = bucket.data;
+  d[o]      = jx;
+  d[o + 1]  = jy;
+  d[o + 2]  = jz;
+  d[o + 3]  = len;
+  // Shader quaternion order: (qx, qy, qz, qw); JS math3d order: [w, x, y, z]
+  d[o + 4]  = q[1];
+  d[o + 5]  = q[2];
+  d[o + 6]  = q[3];
+  d[o + 7]  = q[0];
+  d[o + 8]  = rx;
+  d[o + 9]  = ry;
+  d[o + 10] = hp;
+  d[o + 11] = glow;
+  d[o + 12] = r;
+  d[o + 13] = g;
+  d[o + 14] = b;
+  d[o + 15] = flags;
+  bucket.count = idx + 1;
+}
+
+function pushShadowInstance(gl, bucket, x, y, z, radius, alpha, yaw, elong) {
+  const idx = bucket.count;
+  if (idx >= bucket.capacity) ensureBucketCapacity(gl, bucket, idx + 256);
+  const o = idx * 8;
+  const d = bucket.data;
+  d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = radius;
+  d[o + 4] = alpha; d[o + 5] = yaw; d[o + 6] = elong; d[o + 7] = 0;
+  bucket.count = idx + 1;
+}
+
+function pushFloraInstance(gl, bucket, x, y, z, scale, r, g, b, yaw) {
+  const idx = bucket.count;
+  if (idx >= bucket.capacity) ensureBucketCapacity(gl, bucket, idx + 256);
+  const o = idx * 8;
+  const d = bucket.data;
+  d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = scale;
+  d[o + 4] = r; d[o + 5] = g; d[o + 6] = b; d[o + 7] = yaw;
+  bucket.count = idx + 1;
+}
+
+function hashSeed(a, b, seed) {
+  let h = (a * 374761393 + b * 668265263 + (seed | 0) * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296.0;
+}
+
+// ============================================================================
+// WorldRenderer 3D
+// ============================================================================
 
 export class WorldRenderer {
   constructor(glCanvas, hudCanvas) {
@@ -333,13 +872,35 @@ export class WorldRenderer {
     this.hudCanvas = hudCanvas;
     this.hudCtx = hudCanvas.getContext('2d');
 
-    const gl = glCanvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
-    if (!gl) {
-      throw new Error('WebGL2 is required but not available in this browser.');
-    }
-    this.gl = gl;
+    this.gl = glCanvas.getContext('webgl2', {
+      antialias: true,
+      alpha: false,
+      depth: true,
+      powerPreference: 'high-performance',
+    });
 
-    this.camera = { x: 1024, y: 1024, zoom: 0.45 };
+    this.quality = 'balanced';
+    this.qualityCfg = QUALITY_PRESETS.balanced;
+
+    // 3D Orbit / RTS Camera (Z-up)
+    this.camera = {
+      targetX: 1024,
+      targetY: 1024,
+      targetZ: 68,
+      yaw: 0.78,      // azimuth radians
+      pitch: 0.62,    // elevation from horizon [0.04 .. 1.54]
+      distance: 1500, // distance from target [32 .. 3400]
+      fov: (45 * Math.PI) / 180,
+      eye: [1024, 1024, 900],
+    };
+
+    this.viewMat = mat4Create();
+    this.projMat = mat4Create();
+    this.viewProj = mat4Create();
+    this.invViewProj = mat4Create();
+    this.cssWidth = 800;
+    this.cssHeight = 600;
+
     this.overlays = {
       biome: true,
       nutrient: false,
@@ -351,534 +912,1335 @@ export class WorldRenderer {
 
     this.selectedId = 0;
     this.inspectorData = null;
-    this.cursorWorld = null;
     this.activeTool = 'select';
     this.brushRadius = 56;
+    this.cursorWorld = null;
+    this.lastDrawCalls = 0;
+    this.fps = 0;
+    this._fpsFrames = 0;
+    this._fpsLastMs = performance.now();
+    this._startMs = performance.now();
 
-    this.width = 1;
-    this.height = 1;
-    this.dpr = 1;
+    // Dynamic terrain/water/flora caches
+    this.terrainVao = null;
+    this.terrainVbo = null;
+    this.terrainIbo = null;
+    this.terrainIndexCount = 0;
+    this.terrainGridW = 0;
+    this.terrainGridH = 0;
 
-    this._initGL();
+    this.waterVao = null;
+    this.waterVbo = null;
+    this.waterIbo = null;
+    this.waterIndexCount = 0;
+    this.waterBuiltGrid = 0;
+    this.waterBuiltSize = 0;
+    this.waterBuiltH = 0;
+    this.waterBuiltTopology = -1;
+    this._scratchFwd = [1, 0, 0];
+    this._scratchQRoll = [Math.SQRT1_2, Math.SQRT1_2, 0, 0];
+    this._scratchQFin = [1, 0, 0, 0];
+    this._scratchQVis = [1, 0, 0, 0];
+    this._scratchVisDir = [1, 0, 0];
+    this._scratchSelPose = [0, 0, 0, 0, 0, 0];
+
+    this.floraSites = []; // Precomputed deterministic biome flora sites
+
+    if (this.gl) {
+      this._initGL();
+    }
   }
 
   _initGL() {
     const gl = this.gl;
-    this.fieldProg = linkProgram(gl, FIELD_VS, FIELD_FS);
-    this.cellProg = linkProgram(gl, CELL_VS, CELL_FS);
+    this.terrainProg = linkProgram(gl, TERRAIN_VS, TERRAIN_FS);
+    this.waterProg = linkProgram(gl, WATER_VS, WATER_FS);
+    this.creatureProg = linkProgram(gl, CREATURE_VS, CREATURE_FS);
+    this.shadowProg = linkProgram(gl, SHADOW_VS, SHADOW_FS);
+    this.floraProg = linkProgram(gl, FLORA_VS, FLORA_FS);
 
-    this.fieldUniforms = {
-      uViewport: gl.getUniformLocation(this.fieldProg, 'uViewport'),
-      uCamPos: gl.getUniformLocation(this.fieldProg, 'uCamPos'),
-      uZoom: gl.getUniformLocation(this.fieldProg, 'uZoom'),
-      uWorldSize: gl.getUniformLocation(this.fieldProg, 'uWorldSize'),
-      uTopology: gl.getUniformLocation(this.fieldProg, 'uTopology'),
-      uSunlight: gl.getUniformLocation(this.fieldProg, 'uSunlight'),
-      uOvBiome: gl.getUniformLocation(this.fieldProg, 'uOvBiome'),
-      uOvNutrient: gl.getUniformLocation(this.fieldProg, 'uOvNutrient'),
-      uOvTemp: gl.getUniformLocation(this.fieldProg, 'uOvTemp'),
-      uOvPhero: gl.getUniformLocation(this.fieldProg, 'uOvPhero'),
-      uTexRock: gl.getUniformLocation(this.fieldProg, 'uTexRock'),
-      uTexElev: gl.getUniformLocation(this.fieldProg, 'uTexElev'),
-      uTexPlant: gl.getUniformLocation(this.fieldProg, 'uTexPlant'),
-      uTexNutrient: gl.getUniformLocation(this.fieldProg, 'uTexNutrient'),
-      uTexDetritus: gl.getUniformLocation(this.fieldProg, 'uTexDetritus'),
-      uTexTemp: gl.getUniformLocation(this.fieldProg, 'uTexTemp'),
-      uTexPhero0: gl.getUniformLocation(this.fieldProg, 'uTexPhero0'),
-      uTexPhero1: gl.getUniformLocation(this.fieldProg, 'uTexPhero1'),
-      uTexPhero2: gl.getUniformLocation(this.fieldProg, 'uTexPhero2'),
+    this.uTerrain = this._getUniforms(this.terrainProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_seaZ', 'u_heightScale', 'u_time', 'u_ovFlags', 'u_fogStartEnd', 'u_ecoTex', 'u_pheroTex',
+    ]);
+    this.uWater = this._getUniforms(this.waterProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_seaZ', 'u_heightScale', 'u_time', 'u_detail', 'u_fogStartEnd', 'u_heightTex',
+    ]);
+    this.uCreature = this._getUniforms(this.creatureProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_seaZ', 'u_meshKind', 'u_fogStartEnd',
+    ]);
+    this.uShadow = this._getUniforms(this.shadowProg, ['u_viewProj']);
+    this.uFlora = this._getUniforms(this.floraProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_seaZ', 'u_time', 'u_swayAmp', 'u_swayFreq', 'u_floraKind', 'u_fogStartEnd',
+    ]);
+
+    const creatureAttribs = [
+      { loc: 3, size: 4, offset: 0 },
+      { loc: 4, size: 4, offset: 4 },
+      { loc: 5, size: 4, offset: 8 },
+      { loc: 6, size: 4, offset: 12 },
+    ];
+    this.buckets = {
+      body:   createInstancedBucket(gl, createTaperedCapsule(12, 8), 8192, 16, creatureAttribs),
+      joint:  createInstancedBucket(gl, createSphere(8, 5, 0.0),     8192, 16, creatureAttribs),
+      eye:    createInstancedBucket(gl, createEyeMesh(),             2048, 16, creatureAttribs),
+      spike:  createInstancedBucket(gl, createSpikeMesh(8, 5),       2048, 16, creatureAttribs),
+      armor:  createInstancedBucket(gl, createArmorPlateMesh(),      2048, 16, creatureAttribs),
+      frond:  createInstancedBucket(gl, createFinFrondMesh(),        2048, 16, creatureAttribs),
+      shadow: createInstancedBucket(gl, createShadowDiscMesh(),      2048, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      tree:   createInstancedBucket(gl, createTreeMesh(),            2048, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      shrub:  createInstancedBucket(gl, createShrubMesh(),           3072, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      kelp:   createInstancedBucket(gl, createKelpMesh(),            2048, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      rock:   createInstancedBucket(gl, createRockMesh(),            1536, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
     };
 
-    this.cellUniforms = {
-      uViewport: gl.getUniformLocation(this.cellProg, 'uViewport'),
-      uCamPos: gl.getUniformLocation(this.cellProg, 'uCamPos'),
-      uZoom: gl.getUniformLocation(this.cellProg, 'uZoom'),
-    };
-
-    // Static 4-vertex quad VBO shared by field & instanced cell VAOs (divisor=0)
-    // for broad Android GLES3 / ANGLE WebGL2 compatibility.
-    const quadVerts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
-    this.quadVbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
-
-    // Full-screen quad VAO
-    this.quadVao = gl.createVertexArray();
-    gl.bindVertexArray(this.quadVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.vertexAttribDivisor(0, 0);
-    gl.bindVertexArray(null);
-
-    // Instanced hex-cell VAO + dynamic buffer (12 floats per instance)
-    this.instanceFloats = 12;
-    this.maxInstances = 8192;
-    this.instanceData = new Float32Array(this.maxInstances * this.instanceFloats);
-
-    this.cellVao = gl.createVertexArray();
-    this.cellVbo = gl.createBuffer();
-    gl.bindVertexArray(this.cellVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.vertexAttribDivisor(0, 0);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.cellVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
-
-    const stride = this.instanceFloats * 4;
-    for (let i = 0; i < 3; ++i) {
-      const loc = i + 1;
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, i * 16);
-      gl.vertexAttribDivisor(loc, 1);
-    }
-    gl.bindVertexArray(null);
-
-    // 9 R8 textures for environmental fields
-    this.texKeys = ['rock', 'elevation', 'plant', 'nutrient', 'detritus', 'temperature', 'phero0', 'phero1', 'phero2'];
-    this.textures = {};
-    this.texGridW = 0;
-    this.texGridH = 0;
-    for (const k of this.texKeys) {
-      const tex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, k === 'rock' ? gl.NEAREST : gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, k === 'rock' ? gl.NEAREST : gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-      this.textures[k] = tex;
-    }
+    // Dynamic RGBA8 textures for ecology, pheromones, and 16-bit packed heightfield
+    this.ecoTex = this._createDataTex(gl.LINEAR);
+    this.pheroTex = this._createDataTex(gl.LINEAR);
+    this.heightTex = this._createDataTex(gl.NEAREST);
+    this._texW = 0;
+    this._texH = 0;
+    this._rgbaBuf = null;
   }
 
-  resize() {
-    const rect = this.glCanvas.parentElement.getBoundingClientRect();
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.width = Math.max(1, Math.floor(rect.width));
-    this.height = Math.max(1, Math.floor(rect.height));
-    const pw = Math.floor(this.width * this.dpr);
-    const ph = Math.floor(this.height * this.dpr);
-    if (this.glCanvas.width !== pw || this.glCanvas.height !== ph) {
-      this.glCanvas.width = pw;
-      this.glCanvas.height = ph;
-      this.hudCanvas.width = pw;
-      this.hudCanvas.height = ph;
+  _getUniforms(prog, names) {
+    const gl = this.gl;
+    const map = {};
+    for (const n of names) map[n] = gl.getUniformLocation(prog, n);
+    return map;
+  }
+
+  _createDataTex(filter = this.gl.LINEAR) {
+    const gl = this.gl;
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    return t;
+  }
+
+  setQuality(mode) {
+    if (QUALITY_PRESETS[mode]) {
+      this.quality = mode;
+      this.qualityCfg = QUALITY_PRESETS[mode];
     }
   }
 
   fitWorld(world) {
     if (!world) return;
-    if (this.glCanvas && this.glCanvas.parentElement) {
-      this.resize();
+    this.camera.targetX = world.worldWidth * 0.5;
+    this.camera.targetY = world.worldHeight * 0.5;
+    this.camera.targetZ = world.seaZ;
+    this.camera.yaw = 0.76;
+    this.camera.pitch = 0.62;
+    this.camera.distance = Math.max(world.worldWidth, world.worldHeight) * 0.88;
+  }
+
+  setTopDown(world) {
+    if (world) {
+      this.camera.targetX = clamp(this.camera.targetX, 0, world.worldWidth);
+      this.camera.targetY = clamp(this.camera.targetY, 0, world.worldHeight);
     }
-    this.camera.x = world.worldWidth * 0.5;
-    this.camera.y = world.worldHeight * 0.5;
-    const pad = 0.90;
-    this.camera.zoom = Math.min(
-      (this.width * pad) / world.worldWidth,
-      (this.height * pad) / world.worldHeight
-    );
+    this.camera.pitch = 1.54;
+    this.camera.yaw = Math.PI * 0.5;
   }
 
-  screenToWorld(sx, sy) {
-    const wx = this.camera.x + (sx - this.width * 0.5) / this.camera.zoom;
-    const wy = this.camera.y + (sy - this.height * 0.5) / this.camera.zoom;
-    return { x: wx, y: wy };
+  panScreenDelta(dx, dy, world, fields) {
+    const scale = this.camera.distance * 0.00145;
+    const cy = Math.cos(this.camera.yaw);
+    const sy = Math.sin(this.camera.yaw);
+    // Right vector in XY plane is (sy, -cy); Forward in XY plane is (cy, sy)
+    this.camera.targetX += (-dx * sy + dy * cy) * scale;
+    this.camera.targetY += ( dx * cy + dy * sy) * scale;
+    if (world) {
+      if (world.topology === 0) {
+        this.camera.targetX = ((this.camera.targetX % world.worldWidth) + world.worldWidth) % world.worldWidth;
+        this.camera.targetY = ((this.camera.targetY % world.worldHeight) + world.worldHeight) % world.worldHeight;
+      } else {
+        this.camera.targetX = clamp(this.camera.targetX, 0, world.worldWidth);
+        this.camera.targetY = clamp(this.camera.targetY, 0, world.worldHeight);
+      }
+      const tz = sampleHeightBilinear(this.camera.targetX, this.camera.targetY, world, fields);
+      this.camera.targetZ = lerp(this.camera.targetZ, Math.max(tz, world.seaZ * 0.72), 0.25);
+    }
   }
 
-  worldToScreen(wx, wy) {
-    return {
-      x: (wx - this.camera.x) * this.camera.zoom + this.width * 0.5,
-      y: (wy - this.camera.y) * this.camera.zoom + this.height * 0.5,
-    };
+  orbitDelta(dx, dy) {
+    this.camera.yaw -= dx * 0.0055;
+    this.camera.pitch = clamp(this.camera.pitch + dy * 0.0052, 0.04, 1.54);
   }
 
-  _nearestWorld(wx, wy, world) {
-    if (!world || world.topology !== 0) return { x: wx, y: wy };
+  zoomBy(factor, cursorWorld = null, world = null) {
+    const nextDist = clamp(this.camera.distance * factor, 32, 3400);
+    if (cursorWorld && factor < 1.0 && world) {
+      const pull = (1.0 - nextDist / this.camera.distance) * 0.35;
+      this.camera.targetX = lerp(this.camera.targetX, clamp(cursorWorld.x, 0, world.worldWidth), pull);
+      this.camera.targetY = lerp(this.camera.targetY, clamp(cursorWorld.y, 0, world.worldHeight), pull);
+    }
+    this.camera.distance = nextDist;
+  }
+
+  _updateCamera(world, fields) {
+    const cam = this.camera;
+    const cp = Math.cos(cam.pitch);
+    const sp = Math.sin(cam.pitch);
+    const cy = Math.cos(cam.yaw);
+    const sy = Math.sin(cam.yaw);
+
+    let ex = cam.targetX - cp * cy * cam.distance;
+    let ey = cam.targetY - cp * sy * cam.distance;
+    let ez = cam.targetZ + sp * cam.distance;
+
+    // Prevent camera from clipping below terrain surface when over world (still permits underwater diving!)
+    if (world && fields && fields.heightU16) {
+      const overWorld = world.topology === 0 ||
+        (ex >= 0 && ex <= world.worldWidth && ey >= 0 && ey <= world.worldHeight);
+      if (overWorld) {
+        const terrAtEye = sampleHeightBilinear(ex, ey, world, fields);
+        if (ez < terrAtEye + 2.5) ez = terrAtEye + 2.5;
+      }
+    }
+
+    cam.eye[0] = ex;
+    cam.eye[1] = ey;
+    cam.eye[2] = ez;
+
+    const aspect = this.cssWidth / Math.max(this.cssHeight, 1);
+    const near = Math.max(1.0, cam.distance * 0.004);
+    const far = Math.max(6000.0, cam.distance * 4.5 + (world ? world.worldWidth * 2.0 : 4000));
+    mat4Perspective(cam.fov, aspect, near, far, this.projMat);
+    mat4LookAt(cam.eye, [cam.targetX, cam.targetY, cam.targetZ], [0, 0, 1], this.viewMat);
+    mat4Multiply(this.projMat, this.viewMat, this.viewProj);
+    mat4Invert(this.viewProj, this.invViewProj);
+  }
+
+  screenToRay(sx, sy) {
+    return unprojectScreenRay(sx, sy, this.cssWidth, this.cssHeight, this.invViewProj);
+  }
+
+  screenToWorld(sx, sy, state) {
+    const ray = this.screenToRay(sx, sy);
+    if (!state || !state.world || !state.fields || !state.fields.heightU16) return null;
+    return raycastHeightfield(ray.origin, ray.dir, state.world, state.fields);
+  }
+
+  // ==========================================================================
+  // Terrain, Water & Flora GPU Rebuild
+  // ==========================================================================
+
+  _rebuildTerrainMesh(world, fields) {
+    const gl = this.gl;
+    const gw = fields.width;
+    const gh = fields.height;
     const ww = world.worldWidth;
     const wh = world.worldHeight;
-    let dx = wx - this.camera.x;
-    let dy = wy - this.camera.y;
-    dx -= Math.round(dx / ww) * ww;
-    dy -= Math.round(dy / wh) * wh;
-    return { x: this.camera.x + dx, y: this.camera.y + dy };
-  }
+    const hScale = world.terrainHeightScale / 65535.0;
+    const hArr = fields.heightU16;
+    const biomes = fields.biome;
+    const moist = fields.moisture;
+    const rflux = fields.riverFlux;
 
-  _syncFieldTextures(state) {
-    const f = state.fields;
-    if (!state.world || f.width === 0 || f.height === 0) return;
-    if (f.dirtyMask === 0 && !f.terrainDirty && this.texGridW === f.width && this.texGridH === f.height) {
-      return;
-    }
+    // 12 floats per vertex: pos(3), normal(3), uv(2), meta(4)
+    const verts = new Float32Array(gw * gh * 12);
+    const cw = ww / gw;
+    const ch = wh / gh;
 
-    const gl = this.gl;
-    const wrap = state.world.topology === 0 ? gl.REPEAT : gl.CLAMP_TO_EDGE;
-    const needAlloc = this.texGridW !== f.width || this.texGridH !== f.height;
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-
-    const upload = (key, data, scaleRock = false) => {
-      if (!data) return;
-      gl.bindTexture(gl.TEXTURE_2D, this.textures[key]);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
-      let src = data;
-      if (scaleRock) {
-        src = new Uint8Array(data.length);
-        for (let i = 0; i < data.length; ++i) src[i] = data[i] ? 255 : 0;
-      }
-      if (needAlloc) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, f.width, f.height, 0, gl.RED, gl.UNSIGNED_BYTE, src);
-      } else {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, f.width, f.height, gl.RED, gl.UNSIGNED_BYTE, src);
-      }
+    const hAt = (gx, gy) => {
+      const cx = gx < 0 ? 0 : (gx >= gw ? gw - 1 : gx);
+      const cy = gy < 0 ? 0 : (gy >= gh ? gh - 1 : gy);
+      return hArr[cy * gw + cx] * hScale;
     };
 
-    if (needAlloc || f.terrainDirty) {
-      upload('rock', f.rock, true);
-      upload('elevation', f.elevation);
-      f.terrainDirty = false;
-    }
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.PLANT)) upload('plant', f.plant);
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.NUTRIENT)) upload('nutrient', f.nutrient);
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.DETRITUS)) upload('detritus', f.detritus);
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.TEMPERATURE)) upload('temperature', f.temperature);
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.PHERO0)) upload('phero0', f.phero0);
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.PHERO1)) upload('phero1', f.phero1);
-    if (needAlloc || (f.dirtyMask & FIELD_LAYER.PHERO2)) upload('phero2', f.phero2);
+    for (let gy = 0; gy < gh; ++gy) {
+      const wy = gy === 0 ? 0.0 : (gy === gh - 1 ? wh : (gy + 0.5) * ch);
+      for (let gx = 0; gx < gw; ++gx) {
+        const wx = gx === 0 ? 0.0 : (gx === gw - 1 ? ww : (gx + 0.5) * cw);
+        const idx = gy * gw + gx;
+        const wz = hArr[idx] * hScale;
 
-    this.texGridW = f.width;
-    this.texGridH = f.height;
-    f.dirtyMask = 0;
+        const dzdx = (hAt(gx + 1, gy) - hAt(gx - 1, gy)) / (2.0 * cw);
+        const dzdy = (hAt(gx, gy + 1) - hAt(gx, gy - 1)) / (2.0 * ch);
+        let nx = -dzdx, ny = -dzdy, nz = 1.0;
+        const nLen = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nLen; ny /= nLen; nz /= nLen;
+
+        const o = idx * 12;
+        verts[o]      = wx;
+        verts[o + 1]  = wy;
+        verts[o + 2]  = wz;
+        verts[o + 3]  = nx;
+        verts[o + 4]  = ny;
+        verts[o + 5]  = nz;
+        verts[o + 6]  = (gx + 0.5) / gw;
+        verts[o + 7]  = (gy + 0.5) / gh;
+        verts[o + 8]  = biomes[idx] / 6.0;
+        verts[o + 9]  = moist[idx] / 255.0;
+        verts[o + 10] = rflux[idx] / 255.0;
+        verts[o + 11] = clamp(1.0 - nz, 0.0, 1.0);
+      }
+    }
+
+    if (!this.terrainVao) {
+      this.terrainVao = gl.createVertexArray();
+      this.terrainVbo = gl.createBuffer();
+      this.terrainIbo = gl.createBuffer();
+      gl.bindVertexArray(this.terrainVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainVbo);
+      const stride = 12 * 4;
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 24);
+      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 32);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.terrainIbo);
+      gl.bindVertexArray(null);
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+    if (this.terrainGridW !== gw || this.terrainGridH !== gh) {
+      const cellsX = gw - 1;
+      const cellsY = gh - 1;
+      const indices = new Uint32Array(cellsX * cellsY * 6);
+      let p = 0;
+      for (let gy = 0; gy < cellsY; ++gy) {
+        for (let gx = 0; gx < cellsX; ++gx) {
+          const a = gy * gw + gx;
+          const b = a + 1;
+          const c = a + gw;
+          const d = c + 1;
+          indices[p++] = a; indices[p++] = b; indices[p++] = d;
+          indices[p++] = a; indices[p++] = d; indices[p++] = c;
+        }
+      }
+      gl.bindVertexArray(this.terrainVao);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.terrainIbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+      this.terrainIndexCount = indices.length;
+      this.terrainGridW = gw;
+      this.terrainGridH = gh;
+    }
+
+    // Upload packed 16-bit heightfield texture for water depth/shoreline foam
+    this._uploadHeightTex(fields);
+    // Rebuild deterministic living flora scatter sites for this heightfield
+    this._rebuildFloraSites(world, fields);
   }
 
-  render(state) {
-    this.resize();
+  _rebuildWaterMesh(world) {
     const gl = this.gl;
-    const pw = this.glCanvas.width;
-    const ph = this.glCanvas.height;
-    gl.viewport(0, 0, pw, ph);
-    gl.clearColor(0.025, 0.045, 0.075, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
-    if (!state.world) {
-      this._renderHud(state);
+    const grid = this.qualityCfg.waterGrid;
+    const ww = world.worldWidth;
+    const wh = world.worldHeight;
+    if (
+      this.waterBuiltGrid === grid &&
+      Math.abs(this.waterBuiltSize - ww) < 1 &&
+      Math.abs(this.waterBuiltH - wh) < 1 &&
+      this.waterBuiltTopology === world.topology
+    ) {
       return;
     }
 
-    const world = state.world;
-    this._syncFieldTextures(state);
+    // Extend water plane subtly beyond bounded world edges for seamless ocean horizon
+    const pad = world.topology === 1 ? ww * 0.65 : 0.0;
+    const x0 = -pad, x1 = ww + pad;
+    const y0 = -pad, y1 = wh + pad;
 
-    // Pass 1: Environmental Field Quad
-    gl.disable(gl.BLEND);
-    gl.useProgram(this.fieldProg);
-    gl.bindVertexArray(this.quadVao);
-
-    const fu = this.fieldUniforms;
-    gl.uniform2f(fu.uViewport, this.width, this.height);
-    gl.uniform2f(fu.uCamPos, this.camera.x, this.camera.y);
-    gl.uniform1f(fu.uZoom, this.camera.zoom);
-    gl.uniform2f(fu.uWorldSize, world.worldWidth, world.worldHeight);
-    gl.uniform1i(fu.uTopology, world.topology);
-    gl.uniform1f(fu.uSunlight, state.frameMeta.sunlight);
-    gl.uniform1i(fu.uOvBiome, this.overlays.biome ? 1 : 0);
-    gl.uniform1i(fu.uOvNutrient, this.overlays.nutrient ? 1 : 0);
-    gl.uniform1i(fu.uOvTemp, this.overlays.temp ? 1 : 0);
-    gl.uniform1i(fu.uOvPhero, this.overlays.phero ? 1 : 0);
-
-    const uTexLocs = [
-      fu.uTexRock, fu.uTexElev, fu.uTexPlant, fu.uTexNutrient,
-      fu.uTexDetritus, fu.uTexTemp, fu.uTexPhero0, fu.uTexPhero1, fu.uTexPhero2,
-    ];
-    for (let unit = 0; unit < this.texKeys.length; ++unit) {
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, this.textures[this.texKeys[unit]]);
-      gl.uniform1i(uTexLocs[unit], unit);
+    const verts = new Float32Array((grid + 1) * (grid + 1) * 5);
+    let vp = 0;
+    for (let j = 0; j <= grid; ++j) {
+      const ty = j / grid;
+      const wy = lerp(y0, y1, ty);
+      const v = wy / wh;
+      for (let i = 0; i <= grid; ++i) {
+        const tx = i / grid;
+        const wx = lerp(x0, x1, tx);
+        const u = wx / ww;
+        verts[vp++] = wx;
+        verts[vp++] = wy;
+        verts[vp++] = 0;
+        verts[vp++] = u;
+        verts[vp++] = v;
+      }
     }
 
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    const indices = new Uint32Array(grid * grid * 6);
+    let ip = 0;
+    const row = grid + 1;
+    for (let j = 0; j < grid; ++j) {
+      for (let i = 0; i < grid; ++i) {
+        const a = j * row + i;
+        const b = a + 1;
+        const c = a + row;
+        const d = c + 1;
+        indices[ip++] = a; indices[ip++] = b; indices[ip++] = d;
+        indices[ip++] = a; indices[ip++] = d; indices[ip++] = c;
+      }
+    }
+
+    if (!this.waterVao) {
+      this.waterVao = gl.createVertexArray();
+      this.waterVbo = gl.createBuffer();
+      this.waterIbo = gl.createBuffer();
+      gl.bindVertexArray(this.waterVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.waterVbo);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.waterIbo);
+      gl.bindVertexArray(null);
+    }
+
+    gl.bindVertexArray(this.waterVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.waterVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.waterIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     gl.bindVertexArray(null);
 
-    // Pass 2: Instanced Hex-Cell Creatures
+    this.waterIndexCount = indices.length;
+    this.waterBuiltGrid = grid;
+    this.waterBuiltSize = ww;
+    this.waterBuiltH = wh;
+    this.waterBuiltTopology = world.topology;
+  }
+
+  _rebuildFloraSites(world, fields) {
+    const sites = [];
+    const gw = fields.width;
+    const gh = fields.height;
     const ww = world.worldWidth;
     const wh = world.worldHeight;
-    const toroidal = world.topology === 0;
-    const halfViewW = (this.width * 0.5) / this.camera.zoom + 64;
-    const halfViewH = (this.height * 0.5) / this.camera.zoom + 64;
+    const cw = ww / gw;
+    const ch = wh / gh;
+    const seaZ = world.seaZ;
+    const seed = world.seed | 0;
 
-    let count = 0;
-    let buf = this.instanceData;
-    const strideF = this.instanceFloats;
+    // Sample every 2nd grid cell with jitter for rich, non-grid natural biome distribution
+    const step = Math.max(1, Math.floor(gw / 64));
+    for (let gy = 1; gy < gh - 1; gy += step) {
+      for (let gx = 1; gx < gw - 1; gx += step) {
+        const idx = gy * gw + gx;
+        const biome = fields.biome[idx];
+        const r0 = hashSeed(gx, gy, seed + 11);
+        const r1 = hashSeed(gx, gy, seed + 37);
+        const r2 = hashSeed(gx, gy, seed + 73);
+        const r3 = hashSeed(gx, gy, seed + 131);
 
-    const ensureCap = (needed) => {
-      if (needed <= this.maxInstances) return;
-      while (this.maxInstances < needed) this.maxInstances *= 2;
-      const next = new Float32Array(this.maxInstances * strideF);
-      next.set(buf);
-      buf = next;
-      this.instanceData = next;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.cellVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, buf.byteLength, gl.DYNAMIC_DRAW);
-    };
+        const wx = (gx + 0.15 + r1 * 0.7) * cw;
+        const wy = (gy + 0.15 + r2 * 0.7) * ch;
+        const wz = sampleHeightBilinear(wx, wy, world, fields);
+        const depth = seaZ - wz;
+        const yaw = r3 * Math.PI * 2;
 
-    // Determine visible toroidal tile offsets
-    const txMin = toroidal ? Math.floor((this.camera.x - halfViewW) / ww) : 0;
-    const txMax = toroidal ? Math.floor((this.camera.x + halfViewW) / ww) : 0;
-    const tyMin = toroidal ? Math.floor((this.camera.y - halfViewH) / wh) : 0;
-    const tyMax = toroidal ? Math.floor((this.camera.y + halfViewH) / wh) : 0;
+        // Estimate local slope from height neighbors
+        const hScale = world.terrainHeightScale / 65535.0;
+        const slx = Math.abs(fields.heightU16[idx + 1] - fields.heightU16[idx - 1]) * hScale / (2 * cw);
+        const sly = Math.abs(fields.heightU16[idx + gw] - fields.heightU16[idx - gw]) * hScale / (2 * ch);
+        const slope = Math.hypot(slx, sly);
 
-    for (const ent of state.entities.values()) {
-      const cells = ent.cells;
-      if (!cells || cells.length === 0) continue;
-      const ca = Math.cos(ent.angle);
-      const sa = Math.sin(ent.angle);
-      const sel = ent.id === this.selectedId ? 1.0 : 0.0;
-      const cr = ent.cellRadius;
-
-      for (let ty = tyMin; ty <= tyMax; ++ty) {
-        const ey = ent.y + ty * wh;
-        if (Math.abs(ey - this.camera.y) > halfViewH) continue;
-        for (let tx = txMin; tx <= txMax; ++tx) {
-          const ex = ent.x + tx * ww;
-          if (Math.abs(ex - this.camera.x) > halfViewW) continue;
-
-          ensureCap(count + cells.length);
-          for (let c = 0; c < cells.length; ++c) {
-            const cell = cells[c];
-            const wx = ex + cell.lx * ca - cell.ly * sa;
-            const wy = ey + cell.lx * sa + cell.ly * ca;
-            const cellAng = ent.angle + cell.ori * (Math.PI / 3.0);
-            const o = count * strideF;
-            buf[o] = wx;
-            buf[o + 1] = wy;
-            buf[o + 2] = cr;
-            buf[o + 3] = cellAng;
-            buf[o + 4] = ent.r;
-            buf[o + 5] = ent.g;
-            buf[o + 6] = ent.b;
-            buf[o + 7] = ent.glow;
-            buf[o + 8] = cell.type;
-            buf[o + 9] = cell.hp;
-            buf[o + 10] = ent.flags;
-            buf[o + 11] = sel;
-            ++count;
+        if (biome === 4 && depth < -1.0 && slope < 0.75) {
+          // Forest: trees + understory shrubs
+          if (r0 < 0.72) {
+            sites.push({ kind: 'tree', idx, x: wx, y: wy, z: wz - 0.3, baseScale: 13 + r3 * 12, r: 0.16 + r1 * 0.10, g: 0.42 + r2 * 0.16, b: 0.15 + r1 * 0.06, yaw, prio: r0 });
+          } else {
+            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.2, baseScale: 6 + r3 * 5, r: 0.20, g: 0.50 + r2 * 0.12, b: 0.18, yaw, prio: r0 });
+          }
+        } else if (biome === 3 && depth < -0.5 && slope < 0.65) {
+          // Meadow: vibrant grass shrubs + scattered lone trees
+          if (r0 < 0.14) {
+            sites.push({ kind: 'tree', idx, x: wx, y: wy, z: wz - 0.3, baseScale: 11 + r3 * 9, r: 0.24 + r1 * 0.08, g: 0.52 + r2 * 0.14, b: 0.18, yaw, prio: r0 });
+          } else if (r0 < 0.72) {
+            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.15, baseScale: 5.5 + r3 * 4.5, r: 0.26 + r1 * 0.10, g: 0.58 + r2 * 0.16, b: 0.18, yaw, prio: r0 });
+          }
+        } else if (biome === 2 && depth < 1.5 && slope < 0.6) {
+          // Beach / Marsh: coastal reeds & occasional shore rock
+          if (r0 < 0.34 && depth < 0.2) {
+            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.1, baseScale: 5.0 + r3 * 5.0, r: 0.38, g: 0.54 + r2 * 0.1, b: 0.22, yaw, prio: r0 });
+          } else if (r0 > 0.88) {
+            sites.push({ kind: 'rock', idx, x: wx, y: wy, z: wz - 0.4, baseScale: 3.5 + r3 * 5.0, r: 0.44, g: 0.43, b: 0.41, yaw, prio: r0 * 0.5 });
+          }
+        } else if ((biome === 1 || biome === 0) && depth > 3.0 && depth < 42.0) {
+          // Shallows Reef & mid-depth: swaying underwater kelp + reef boulders
+          if (r0 < 0.55) {
+            const maxKelpH = Math.max(4.0, Math.min(depth * 0.85, 22.0));
+            sites.push({ kind: 'kelp', idx, x: wx, y: wy, z: wz - 0.2, baseScale: Math.min(maxKelpH, 9 + r3 * 12), r: 0.12 + r1 * 0.08, g: 0.52 + r2 * 0.18, b: 0.28 + r1 * 0.12, yaw, prio: r0 });
+          } else if (r0 > 0.86 && depth < 24.0) {
+            sites.push({ kind: 'rock', idx, x: wx, y: wy, z: wz - 0.5, baseScale: 4.0 + r3 * 6.0, r: 0.36 + r1 * 0.12, g: 0.40 + r2 * 0.10, b: 0.38, yaw, prio: r0 * 0.5 });
+          }
+        } else if ((biome === 5 || biome === 6) && depth < -1.0) {
+          // Desert / Alpine: weathered boulders & sparse scrub
+          if (r0 < 0.22) {
+            const isAlpine = biome === 6;
+            sites.push({ kind: 'rock', idx, x: wx, y: wy, z: wz - 0.4, baseScale: 4.5 + r3 * 6.5, r: isAlpine ? 0.48 : 0.62, g: isAlpine ? 0.50 : 0.48, b: isAlpine ? 0.54 : 0.34, yaw, prio: r0 });
+          } else if (biome === 5 && r0 > 0.86) {
+            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.1, baseScale: 4.0 + r3 * 3.5, r: 0.46, g: 0.50, b: 0.24, yaw, prio: r0 });
           }
         }
       }
     }
-
-    if (count > 0) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.useProgram(this.cellProg);
-      gl.bindVertexArray(this.cellVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.cellVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf.subarray(0, count * strideF));
-
-      gl.uniform2f(this.cellUniforms.uViewport, this.width, this.height);
-      gl.uniform2f(this.cellUniforms.uCamPos, this.camera.x, this.camera.y);
-      gl.uniform1f(this.cellUniforms.uZoom, this.camera.zoom);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
-      gl.bindVertexArray(null);
-    }
-
-    this._renderHud(state);
+    this.floraSites = sites;
   }
 
-  _renderHud(state) {
-    const ctx = this.hudCtx;
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, this.width, this.height);
-    if (!state.world) return;
+  _uploadHeightTex(fields) {
+    const gl = this.gl;
+    const gw = fields.width, gh = fields.height;
+    const n = gw * gh;
+    if (this._texW !== gw || this._texH !== gh || !this._rgbaBuf) {
+      this._texW = gw;
+      this._texH = gh;
+      this._rgbaBuf = new Uint8Array(n * 4);
+    }
+    const buf = this._rgbaBuf;
+    const h16 = fields.heightU16;
+    for (let i = 0; i < n; ++i) {
+      const v = h16[i];
+      const o = i * 4;
+      buf[o] = (v >> 8) & 255;
+      buf[o + 1] = v & 255;
+      buf[o + 2] = fields.biome[i];
+      buf[o + 3] = 255;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  }
+
+  _uploadDynamicFieldTextures(fields) {
+    const gl = this.gl;
+    const gw = fields.width, gh = fields.height;
+    const n = gw * gh;
+    if (n === 0) return;
+    if (this._texW !== gw || this._texH !== gh || !this._rgbaBuf) {
+      this._texW = gw;
+      this._texH = gh;
+      this._rgbaBuf = new Uint8Array(n * 4);
+    }
+    const buf = this._rgbaBuf;
+
+    if ((fields.dirtyMask & (FIELD_LAYER.PLANT | FIELD_LAYER.NUTRIENT | FIELD_LAYER.DETRITUS | FIELD_LAYER.TEMPERATURE)) !== 0) {
+      const pl = fields.plant, nu = fields.nutrient, de = fields.detritus, te = fields.temperature;
+      for (let i = 0; i < n; ++i) {
+        const o = i * 4;
+        buf[o]     = pl ? pl[i] : 0;
+        buf[o + 1] = nu ? nu[i] : 0;
+        buf[o + 2] = de ? de[i] : 0;
+        buf[o + 3] = te ? te[i] : 128;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, this.ecoTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    }
+
+    if ((fields.dirtyMask & (FIELD_LAYER.PHERO0 | FIELD_LAYER.PHERO1 | FIELD_LAYER.PHERO2)) !== 0) {
+      const p0 = fields.phero0, p1 = fields.phero1, p2 = fields.phero2;
+      for (let i = 0; i < n; ++i) {
+        const o = i * 4;
+        buf[o]     = p0 ? p0[i] : 0;
+        buf[o + 1] = p1 ? p1[i] : 0;
+        buf[o + 2] = p2 ? p2[i] : 0;
+        buf[o + 3] = 255;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, this.pheroTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    }
+
+    fields.dirtyMask = 0;
+  }
+
+  // ==========================================================================
+  // Main Frame Render Loop
+  // ==========================================================================
+
+  render(state, nowMs = performance.now()) {
+    const now = nowMs;
+    this._fpsFrames++;
+    if (now - this._fpsLastMs >= 250) {
+      this.fps = (this._fpsFrames * 1000) / (now - this._fpsLastMs);
+      this._fpsFrames = 0;
+      this._fpsLastMs = now;
+    }
+
+    const rect = this.glCanvas.getBoundingClientRect();
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
+    this.cssWidth = cssW;
+    this.cssHeight = cssH;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, this.qualityCfg.dprCap);
+    const pxW = Math.max(1, Math.floor(cssW * dpr));
+    const pxH = Math.max(1, Math.floor(cssH * dpr));
+
+    if (this.glCanvas.width !== pxW || this.glCanvas.height !== pxH) {
+      this.glCanvas.width = pxW;
+      this.glCanvas.height = pxH;
+    }
+    const hudDpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    const hudPxW = Math.max(1, Math.floor(cssW * hudDpr));
+    const hudPxH = Math.max(1, Math.floor(cssH * hudDpr));
+    if (this.hudCanvas.width !== hudPxW || this.hudCanvas.height !== hudPxH) {
+      this.hudCanvas.width = hudPxW;
+      this.hudCanvas.height = hudPxH;
+    }
+
+    const gl = this.gl;
+    if (!gl) return;
 
     const world = state.world;
-    const f = state.fields;
+    const fields = state.fields;
+    const meta = state.frameMeta;
 
-    // 1. Current / Flow Field Vectors Overlay
-    if (this.overlays.flow && f.flowVx && f.flowVy && f.width > 0 && f.height > 0) {
-      const cw = world.worldWidth / f.width;
-      const ch = world.worldHeight / f.height;
-      const step = Math.max(1, Math.round(28 / Math.max(cw * this.camera.zoom, 1)));
-      const minW = this.screenToWorld(0, 0);
-      const maxW = this.screenToWorld(this.width, this.height);
-      const gx0 = Math.floor(minW.x / cw) - 1;
-      const gx1 = Math.ceil(maxW.x / cw) + 1;
-      const gy0 = Math.floor(minW.y / ch) - 1;
-      const gy1 = Math.ceil(maxW.y / ch) + 1;
+    // Day/night dynamic lighting & sky palette
+    const dayAngle = (meta.dayPhase || 0) * Math.PI * 2;
+    const sunElev = Math.sin(dayAngle); // +1 noon, 0 dawn/dusk, -1 midnight
+    const sunVis = clamp(sunElev * 1.4 + 0.25, 0.0, 1.0);
+    const sunDirRaw = [Math.cos(dayAngle) * 0.72, 0.42, Math.max(0.18, sunElev * 0.85 + 0.20)];
+    const sdLen = Math.hypot(sunDirRaw[0], sunDirRaw[1], sunDirRaw[2]) || 1;
+    const sunDir = [sunDirRaw[0] / sdLen, sunDirRaw[1] / sdLen, sunDirRaw[2] / sdLen];
+
+    const sunsetT = Math.exp(-Math.pow((sunElev - 0.05) * 4.5, 2));
+    const sunColor = [
+      lerp(0.24, 1.05, sunVis) + sunsetT * 0.28,
+      lerp(0.32, 0.96, sunVis) + sunsetT * 0.04,
+      lerp(0.50, 0.86, sunVis) - sunsetT * 0.14,
+    ];
+    const skyColor = [
+      lerp(0.06, 0.44, sunVis) + sunsetT * 0.18,
+      lerp(0.10, 0.68, sunVis) + sunsetT * 0.06,
+      lerp(0.20, 0.94, sunVis),
+    ];
+    const horizonColor = [
+      lerp(0.04, 0.56, sunVis) + sunsetT * 0.24,
+      lerp(0.07, 0.73, sunVis) + sunsetT * 0.08,
+      lerp(0.14, 0.88, sunVis) - sunsetT * 0.08,
+    ];
+
+    gl.viewport(0, 0, pxW, pxH);
+    gl.clearColor(horizonColor[0], horizonColor[1], horizonColor[2], 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    if (!world || !fields || !fields.heightU16) {
+      this._renderHud(state, hudDpr, now);
+      return;
+    }
+
+    if (fields.terrainDirty) {
+      this._rebuildTerrainMesh(world, fields);
+      fields.terrainDirty = false;
+    }
+    if (fields.dirtyMask !== 0) {
+      this._uploadDynamicFieldTextures(fields);
+    }
+    this._rebuildWaterMesh(world);
+    this._updateCamera(world, fields);
+
+    const timeSec = (now - this._startMs) * 0.001;
+    const fogStart = Math.max(900, this.camera.distance * 1.15);
+    const fogEnd = Math.max(2800, this.camera.distance * 3.1 + world.worldWidth * 0.85);
+    let drawCalls = 0;
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+
+    // ------------------------------------------------------------------------
+    // PASS 1: Continuous Eroded Multi-Biome 3D Terrain (1 Draw Call)
+    // ------------------------------------------------------------------------
+    if (this.terrainVao && this.terrainIndexCount > 0) {
+      gl.useProgram(this.terrainProg);
+      gl.uniformMatrix4fv(this.uTerrain.u_viewProj, false, this.viewProj);
+      gl.uniform3fv(this.uTerrain.u_camPos, this.camera.eye);
+      gl.uniform3fv(this.uTerrain.u_sunDir, sunDir);
+      gl.uniform3fv(this.uTerrain.u_sunColor, sunColor);
+      gl.uniform3fv(this.uTerrain.u_skyColor, skyColor);
+      gl.uniform3fv(this.uTerrain.u_horizonColor, horizonColor);
+      gl.uniform1f(this.uTerrain.u_seaZ, world.seaZ);
+      gl.uniform1f(this.uTerrain.u_heightScale, world.terrainHeightScale);
+      gl.uniform1f(this.uTerrain.u_time, timeSec);
+      gl.uniform4f(
+        this.uTerrain.u_ovFlags,
+        this.overlays.biome ? 1 : 0,
+        this.overlays.nutrient ? 1 : 0,
+        this.overlays.temp ? 1 : 0,
+        this.overlays.phero ? 1 : 0
+      );
+      gl.uniform2f(this.uTerrain.u_fogStartEnd, fogStart, fogEnd);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.ecoTex);
+      gl.uniform1i(this.uTerrain.u_ecoTex, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.pheroTex);
+      gl.uniform1i(this.uTerrain.u_pheroTex, 1);
+
+      gl.bindVertexArray(this.terrainVao);
+      gl.drawElements(gl.TRIANGLES, this.terrainIndexCount, gl.UNSIGNED_INT, 0);
+      drawCalls++;
+    }
+
+    // ------------------------------------------------------------------------
+    // PASS 2: Instanced Living Flora & Boulders (~3-4 Draw Calls)
+    // ------------------------------------------------------------------------
+    this._populateFloraBuckets(world, fields);
+    gl.useProgram(this.floraProg);
+    gl.uniformMatrix4fv(this.uFlora.u_viewProj, false, this.viewProj);
+    gl.uniform3fv(this.uFlora.u_camPos, this.camera.eye);
+    gl.uniform3fv(this.uFlora.u_sunDir, sunDir);
+    gl.uniform3fv(this.uFlora.u_sunColor, sunColor);
+    gl.uniform3fv(this.uFlora.u_skyColor, skyColor);
+    gl.uniform3fv(this.uFlora.u_horizonColor, horizonColor);
+    gl.uniform1f(this.uFlora.u_seaZ, world.seaZ);
+    gl.uniform1f(this.uFlora.u_time, timeSec);
+    gl.uniform2f(this.uFlora.u_fogStartEnd, fogStart, fogEnd);
+
+    const floraPasses = [
+      { bucket: this.buckets.tree,  kind: 0, swayAmp: 0.045, swayFreq: 1.4, cull: true },
+      { bucket: this.buckets.shrub, kind: 1, swayAmp: 0.085, swayFreq: 2.1, cull: false },
+      { bucket: this.buckets.kelp,  kind: 2, swayAmp: 0.160, swayFreq: 1.8, cull: false },
+      { bucket: this.buckets.rock,  kind: 3, swayAmp: 0.000, swayFreq: 0.0, cull: true },
+    ];
+    for (const fp of floraPasses) {
+      if (fp.bucket.count === 0) continue;
+      if (fp.cull) gl.enable(gl.CULL_FACE);
+      else gl.disable(gl.CULL_FACE);
+      gl.uniform1i(this.uFlora.u_floraKind, fp.kind);
+      gl.uniform1f(this.uFlora.u_swayAmp, fp.swayAmp);
+      gl.uniform1f(this.uFlora.u_swayFreq, fp.swayFreq);
+      drawCalls += this._drawInstancedBucket(fp.bucket);
+    }
+    gl.enable(gl.CULL_FACE);
+
+    // ------------------------------------------------------------------------
+    // PASS 3: Populate & Draw Articulated 3D Creatures + Contact Shadows
+    // ------------------------------------------------------------------------
+    this._populateCreatureBuckets(state, now);
+
+    // 3a. Soft Ground Contact Shadow Decals (1 Draw Call)
+    if (this.qualityCfg.showShadows && this.buckets.shadow.count > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE);
+      gl.useProgram(this.shadowProg);
+      gl.uniformMatrix4fv(this.uShadow.u_viewProj, false, this.viewProj);
+      drawCalls += this._drawInstancedBucket(this.buckets.shadow);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
+    }
+
+    // 3b. Organic Tapered Segments, Joints, Eyes, Spikes, Armor, Fronds (~4-6 Draw Calls)
+    gl.useProgram(this.creatureProg);
+    gl.uniformMatrix4fv(this.uCreature.u_viewProj, false, this.viewProj);
+    gl.uniform3fv(this.uCreature.u_camPos, this.camera.eye);
+    gl.uniform3fv(this.uCreature.u_sunDir, sunDir);
+    gl.uniform3fv(this.uCreature.u_sunColor, sunColor);
+    gl.uniform3fv(this.uCreature.u_skyColor, skyColor);
+    gl.uniform3fv(this.uCreature.u_horizonColor, horizonColor);
+    gl.uniform1f(this.uCreature.u_seaZ, world.seaZ);
+    gl.uniform2f(this.uCreature.u_fogStartEnd, fogStart, fogEnd);
+
+    const creaturePasses = [
+      { bucket: this.buckets.body,  kind: 0, cull: true },
+      { bucket: this.buckets.joint, kind: 1, cull: true },
+      { bucket: this.buckets.eye,   kind: 2, cull: true },
+      { bucket: this.buckets.spike, kind: 3, cull: true },
+      { bucket: this.buckets.armor, kind: 4, cull: true },
+      { bucket: this.buckets.frond, kind: 5, cull: false },
+    ];
+    for (const cp of creaturePasses) {
+      if (cp.bucket.count === 0) continue;
+      if (cp.cull) gl.enable(gl.CULL_FACE);
+      else gl.disable(gl.CULL_FACE);
+      gl.uniform1i(this.uCreature.u_meshKind, cp.kind);
+      drawCalls += this._drawInstancedBucket(cp.bucket);
+    }
+    gl.enable(gl.CULL_FACE);
+
+    // ------------------------------------------------------------------------
+    // PASS 4: Translucent Animated Water Surface (1 Draw Call)
+    // ------------------------------------------------------------------------
+    if (this.waterVao && this.waterIndexCount > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE); // Visible from above AND looking up from underwater!
+
+      gl.useProgram(this.waterProg);
+      gl.uniformMatrix4fv(this.uWater.u_viewProj, false, this.viewProj);
+      gl.uniform3fv(this.uWater.u_camPos, this.camera.eye);
+      gl.uniform3fv(this.uWater.u_sunDir, sunDir);
+      gl.uniform3fv(this.uWater.u_sunColor, sunColor);
+      gl.uniform3fv(this.uWater.u_skyColor, skyColor);
+      gl.uniform3fv(this.uWater.u_horizonColor, horizonColor);
+      gl.uniform1f(this.uWater.u_seaZ, world.seaZ);
+      gl.uniform1f(this.uWater.u_heightScale, world.terrainHeightScale);
+      gl.uniform1f(this.uWater.u_time, timeSec);
+      gl.uniform1f(this.uWater.u_detail, this.qualityCfg.waterDetail);
+      gl.uniform2f(this.uWater.u_fogStartEnd, fogStart, fogEnd);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+      gl.uniform1i(this.uWater.u_heightTex, 0);
+
+      gl.bindVertexArray(this.waterVao);
+      gl.drawElements(gl.TRIANGLES, this.waterIndexCount, gl.UNSIGNED_INT, 0);
+      drawCalls++;
+
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
+    }
+
+    gl.bindVertexArray(null);
+    this.lastDrawCalls = drawCalls;
+
+    // 3D Projected HUD Overlay (Latch Tethers, Vision Cones, Terrain Brush Ring, Flow Vectors)
+    this._renderHud(state, hudDpr, now);
+  }
+
+  _drawInstancedBucket(bucket) {
+    if (bucket.count === 0) return 0;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, bucket.instBuf);
+    gl.bufferSubData(
+      gl.ARRAY_BUFFER,
+      0,
+      bucket.data.subarray(0, bucket.count * bucket.floatsPerInstance)
+    );
+    gl.bindVertexArray(bucket.vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, bucket.indexCount, gl.UNSIGNED_SHORT, 0, bucket.count);
+    return 1;
+  }
+
+  _populateFloraBuckets(world, fields) {
+    const gl = this.gl;
+    this.buckets.tree.count = 0;
+    this.buckets.shrub.count = 0;
+    this.buckets.kelp.count = 0;
+    this.buckets.rock.count = 0;
+
+    if (!this.overlays.biome) return;
+
+    const sites = this.floraSites;
+    const plantArr = fields.plant;
+    const density = this.qualityCfg.floraDensity;
+    const maxDistSq = this.qualityCfg.floraDist * this.qualityCfg.floraDist;
+    const ex = this.camera.eye[0], ey = this.camera.eye[1];
+
+    for (let i = 0; i < sites.length; ++i) {
+      const s = sites[i];
+      if (s.prio > density) continue;
+      const dx = s.x - ex;
+      const dy = s.y - ey;
+      if (dx * dx + dy * dy > maxDistSq) continue;
+
+      let scale = s.baseScale;
+      if (s.kind !== 'rock' && plantArr) {
+        const pNorm = plantArr[s.idx] / 255.0;
+        // Grazing-reactive flora: shrinks smoothly when grazed down!
+        if (pNorm < 0.035) continue;
+        scale *= (0.35 + 0.95 * Math.pow(pNorm, 0.55));
+      }
+      pushFloraInstance(gl, this.buckets[s.kind], s.x, s.y, s.z, scale, s.r, s.g, s.b, s.yaw);
+    }
+  }
+
+  _computeEntityInterpT(ent, state, nowMs) {
+    const interpT = (state.frameMeta && state.frameMeta.paused)
+      ? 1.0
+      : clamp((nowMs - state.lastDeltaMs) / Math.max(state.deltaIntervalMs || 33.3, 16.0), 0.0, 1.15);
+    if (!ent.hasPrev) return 1.0;
+    const dx = ent.x - ent.px;
+    const dy = ent.y - ent.py;
+    const dz = ent.z - ent.pz;
+    const jumpSq = dx * dx + dy * dy + dz * dz;
+    return jumpSq < 25000 ? interpT : 1.0;
+  }
+
+  _computeEntityGaitPhase(ent, t) {
+    const cur = ent.gaitPhase || 0;
+    if (t === 1.0 || !Number.isFinite(ent.pGaitPhase)) return cur;
+    const phaseDiff = cur - ent.pGaitPhase;
+    if (Math.abs(phaseDiff) > 50.0) return cur;
+    return ent.pGaitPhase + phaseDiff * t;
+  }
+
+  getInterpolatedEntityPos(ent, state, nowMs = performance.now(), out = [0, 0, 0]) {
+    if (!ent) return null;
+    const t = this._computeEntityInterpT(ent, state, nowMs);
+    if (t === 1.0) {
+      out[0] = ent.x;
+      out[1] = ent.y;
+      out[2] = ent.z;
+    } else {
+      out[0] = lerp(ent.px, ent.x, t);
+      out[1] = lerp(ent.py, ent.y, t);
+      out[2] = lerp(ent.pz, ent.z, t);
+    }
+    return out;
+  }
+
+  getInterpolatedEntityPose(ent, state, nowMs = performance.now(), out = [0, 0, 0, 0, 0, 0]) {
+    if (!ent) return null;
+    const t = this._computeEntityInterpT(ent, state, nowMs);
+    if (t === 1.0) {
+      out[0] = ent.x;
+      out[1] = ent.y;
+      out[2] = ent.z;
+      out[3] = ent.yaw || 0;
+      out[4] = ent.pitch || 0;
+      out[5] = ent.roll || 0;
+    } else {
+      out[0] = lerp(ent.px, ent.x, t);
+      out[1] = lerp(ent.py, ent.y, t);
+      out[2] = lerp(ent.pz, ent.z, t);
+      out[3] = lerpAngle(ent.pyaw || 0, ent.yaw || 0, t);
+      out[4] = lerpAngle(ent.ppitch || 0, ent.pitch || 0, t);
+      out[5] = lerpAngle(ent.proll || 0, ent.roll || 0, t);
+    }
+    return out;
+  }
+
+  _populateCreatureBuckets(state, nowMs) {
+    const gl = this.gl;
+    const bBody = this.buckets.body;
+    const bJoint = this.buckets.joint;
+    const bEye = this.buckets.eye;
+    const bSpike = this.buckets.spike;
+    const bArmor = this.buckets.armor;
+    const bFrond = this.buckets.frond;
+    const bShadow = this.buckets.shadow;
+
+    bBody.count = 0;
+    bJoint.count = 0;
+    bEye.count = 0;
+    bSpike.count = 0;
+    bArmor.count = 0;
+    bFrond.count = 0;
+    bShadow.count = 0;
+
+    const world = state.world;
+    const fields = state.fields;
+    const seaZ = world.seaZ;
+    const showJoints = this.qualityCfg.showJoints;
+    const showShadows = this.qualityCfg.showShadows;
+    const posBuf = [0, 0, 0, 0, 0, 0];
+
+    for (const ent of state.entities.values()) {
+      const segs = ent.segments;
+      if (!segs || segs.length === 0) continue;
+
+      // Smoothly interpolate torso 3D pose & unwrapped gait phase between snapshots
+      const t = this._computeEntityInterpT(ent, state, nowMs);
+      let x, y, z, yaw, pitch, roll;
+      if (t === 1.0) {
+        x = ent.x;
+        y = ent.y;
+        z = ent.z;
+        yaw = ent.yaw || 0;
+        pitch = ent.pitch || 0;
+        roll = ent.roll || 0;
+      } else {
+        x = lerp(ent.px, ent.x, t);
+        y = lerp(ent.py, ent.y, t);
+        z = lerp(ent.pz, ent.z, t);
+        yaw = lerpAngle(ent.pyaw || 0, ent.yaw || 0, t);
+        pitch = lerpAngle(ent.ppitch || 0, ent.pitch || 0, t);
+        roll = lerpAngle(ent.proll || 0, ent.roll || 0, t);
+      }
+      const phase = this._computeEntityGaitPhase(ent, t);
+
+      posBuf[0] = x; posBuf[1] = y; posBuf[2] = z;
+      posBuf[3] = yaw; posBuf[4] = pitch; posBuf[5] = roll;
+
+      evaluateCreatureFK(ent, seaZ, phase, posBuf);
+
+      const isSelected = ent.id === this.selectedId;
+      const flagsPacked = (ent.flags & 63) | (isSelected ? 64 : 0);
+
+      // Cheap soft ground contact shadow decal directly beneath torso
+      if (showShadows) {
+        const terrZ = sampleHeightBilinear(x, y, world, fields);
+        const hAbove = Math.max(0, z - terrZ);
+        if (hAbove < 55) {
+          const shAlpha = 0.42 * Math.exp(-hAbove * 0.055);
+          if (shAlpha > 0.03) {
+            const shRad = Math.max(2.6, ent.boundingRadius * (0.95 + hAbove * 0.015));
+            pushShadowInstance(gl, bShadow, x, y, terrZ + 0.24, shRad, shAlpha, yaw, 1.25);
+          }
+        }
+      }
+
+      const segCount = fkScratch.count;
+      for (let k = 0; k < segCount; ++k) {
+        const seg = segs[k];
+        const jx = fkScratch.jointX[k];
+        const jy = fkScratch.jointY[k];
+        const jz = fkScratch.jointZ[k];
+        const q = fkScratch.worldQuats[k];
+        const ot = seg.type < ORGAN_TINT.length ? seg.type : 0;
+        const tint = ORGAN_TINT[ot];
+        const sr = lerp(ent.r, tint[0], tint[3]);
+        const sg = lerp(ent.g, tint[1], tint[3]);
+        const sb = lerp(ent.b, tint[2], tint[3]);
+        const hp = seg.hp;
+        const glow = ent.glow + (ot === 9 ? 0.15 : 0);
+
+        if (ot === 5) {
+          // Eye: stalk + glossy spherical eyeball seated at stalk tip
+          pushCreatureInstance(gl, bBody, jx, jy, jz, seg.length * 0.72, q, seg.rx * 0.68, seg.ry * 0.68, hp, glow, ent.r * 0.85, ent.g * 0.85, ent.b * 0.85, flagsPacked);
+          const eyeR = Math.max(seg.rx, seg.ry) * 0.90;
+          const fwd = quatForward(q, this._scratchFwd);
+          const eyeOff = seg.length * 0.72;
+          pushCreatureInstance(
+            gl, bEye,
+            jx + fwd[0] * eyeOff, jy + fwd[1] * eyeOff, jz + fwd[2] * eyeOff,
+            eyeR, q, eyeR, eyeR, hp, glow, 0.96, 0.98, 1.0, flagsPacked
+          );
+        } else if (ot === 2) {
+          // Spike / Claw
+          pushCreatureInstance(gl, bSpike, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 3) {
+          // Armor Carapace Plate
+          pushCreatureInstance(gl, bArmor, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 6) {
+          // Photosynthesizer Solar Frond
+          pushCreatureInstance(gl, bFrond, jx, jy, jz, seg.length, q, seg.rx * 1.15, seg.ry * 1.05, hp, glow, sr, sg, sb, flagsPacked);
+        } else {
+          // Organic tapered limb/torso segment (vertical fins roll 90 deg around +X to align wide blade with ry)
+          const isHorizFin = k > 0 && seg.rx > seg.ry * 1.65 && ot === 4;
+          const isVertFin = k > 0 && seg.ry > seg.rx * 1.65 && ot === 4;
+          if (isHorizFin) {
+            pushCreatureInstance(gl, bFrond, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+          } else if (isVertFin) {
+            const qVert = quatMul(q, this._scratchQRoll, this._scratchQFin);
+            pushCreatureInstance(gl, bFrond, jx, jy, jz, seg.length, qVert, seg.ry, seg.rx, hp, glow, sr, sg, sb, flagsPacked);
+          } else {
+            pushCreatureInstance(gl, bBody, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+          }
+        }
+
+        // Rounded organic joint sphere at articulated limb bases
+        if (showJoints && k > 0 && ot !== 5) {
+          const jr = Math.min(seg.rx, seg.ry) * 0.86;
+          if (jr > 0.35) {
+            pushCreatureInstance(gl, bJoint, jx, jy, jz, jr, q, jr, jr, hp, glow, sr * 0.92, sg * 0.92, sb * 0.92, flagsPacked);
+          }
+        }
+      }
+    }
+  }
+
+  // ==========================================================================
+  // 3D Projected HUD Overlay (Canvas2D HiDPI)
+  // ==========================================================================
+
+  _renderHud(state, dpr, nowMs = performance.now()) {
+    const ctx = this.hudCtx;
+    const w = this.cssWidth;
+    const h = this.cssHeight;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const world = state.world;
+    const fields = state.fields;
+    if (!world || !fields || !fields.heightU16) return;
+
+    const p0 = { x: 0, y: 0, ndcZ: 0, visible: false };
+    const p1 = { x: 0, y: 0, ndcZ: 0, visible: false };
+
+    // 1. 3D Current / River Flow Vectors (when Currents overlay active)
+    if (this.overlays.flow && fields.flowVx && fields.flowVy) {
+      const gw = fields.width, gh = fields.height;
+      const cw = world.worldWidth / gw;
+      const ch = world.worldHeight / gh;
+      const step = Math.max(3, Math.floor(gw / 26));
+      const maxFlow = Math.max(fields.maxFlow || 1, 1e-4);
 
       ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
-      ctx.fillStyle = 'rgba(186, 230, 253, 0.7)';
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-
-      for (let gy = Math.floor(gy0 / step) * step; gy <= gy1; gy += step) {
-        if (world.topology === 1 && (gy < 0 || gy >= f.height)) continue;
-        const igy = ((gy % f.height) + f.height) % f.height;
-        for (let gx = Math.floor(gx0 / step) * step; gx <= gx1; gx += step) {
-          if (world.topology === 1 && (gx < 0 || gx >= f.width)) continue;
-          const igx = ((gx % f.width) + f.width) % f.width;
-          const idx = igy * f.width + igx;
-          if (f.rock && f.rock[idx]) continue;
-
-          const vx = (f.flowVx[idx] / 127.0);
-          const vy = (f.flowVy[idx] / 127.0);
+      for (let gy = step >> 1; gy < gh; gy += step) {
+        for (let gx = step >> 1; gx < gw; gx += step) {
+          const idx = gy * gw + gx;
+          const vx = (fields.flowVx[idx] / 127.0) * maxFlow;
+          const vy = (fields.flowVy[idx] / 127.0) * maxFlow;
           const mag = Math.hypot(vx, vy);
-          if (mag < 0.06) continue;
-
-          const p = this.worldToScreen((gx + 0.5) * cw, (gy + 0.5) * ch);
-          const len = Math.min(22, Math.max(6, mag * 20));
-          const dx = (vx / mag) * len;
-          const dy = (vy / mag) * len;
-          ctx.moveTo(p.x - dx * 0.4, p.y - dy * 0.4);
-          ctx.lineTo(p.x + dx * 0.6, p.y + dy * 0.6);
-          // Tiny arrowhead
-          const hx = p.x + dx * 0.6;
-          const hy = p.y + dy * 0.6;
-          const px = -dy * 0.25;
-          const py = dx * 0.25;
-          ctx.moveTo(hx, hy);
-          ctx.lineTo(hx - dx * 0.3 + px, hy - dy * 0.3 + py);
-          ctx.moveTo(hx, hy);
-          ctx.lineTo(hx - dx * 0.3 - px, hy - dy * 0.3 - py);
+          if (mag < 0.8) continue;
+          const wx = (gx + 0.5) * cw;
+          const wy = (gy + 0.5) * ch;
+          const wz = Math.max(sampleHeightBilinear(wx, wy, world, fields) + 1.5, world.seaZ + 0.8);
+          const scale = Math.min(34, 8 + mag * 1.1) / mag;
+          const ex = wx + vx * scale;
+          const ey = wy + vy * scale;
+          const ez = Math.max(sampleHeightBilinear(ex, ey, world, fields) + 1.5, world.seaZ + 0.8);
+          projectWorldToScreen(wx, wy, wz, this.viewProj, w, h, p0);
+          projectWorldToScreen(ex, ey, ez, this.viewProj, w, h, p1);
+          if (!p0.visible || !p1.visible) continue;
+          if (p0.x < -30 || p0.x > w + 30 || p0.y < -30 || p0.y > h + 30) continue;
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+          const ah = 4.5;
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p1.x - Math.cos(ang - 0.55) * ah, p1.y - Math.sin(ang - 0.55) * ah);
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p1.x - Math.cos(ang + 0.55) * ah, p1.y - Math.sin(ang + 0.55) * ah);
         }
       }
       ctx.stroke();
     }
 
-    // 2. Active Latch Tethers (Rock Anchors & Parasite Siphons)
-    if (state.latches.length > 0) {
-      const ww = world.worldWidth;
-      const wh = world.worldHeight;
+    // 2. 3D Active Latch Tethers (Rock/Terrain Anchor & Host Parasite)
+    if (state.latches && state.latches.length > 0) {
       for (const l of state.latches) {
-        let dx = l.bx - l.ax;
-        let dy = l.by - l.ay;
-        if (world.topology === 0) {
-          if (dx > ww * 0.5) dx -= ww;
-          if (dx < -ww * 0.5) dx += ww;
-          if (dy > wh * 0.5) dy -= wh;
-          if (dy < -wh * 0.5) dy += wh;
-        }
-        const na = this._nearestWorld(l.ax, l.ay, world);
-        const pa = this.worldToScreen(na.x, na.y);
-        const pb = this.worldToScreen(na.x + dx, na.y + dy);
-        if (pa.x < -50 || pa.x > this.width + 50 || pa.y < -50 || pa.y > this.height + 50) continue;
-
-        ctx.strokeStyle = l.type === 2 ? 'rgba(232, 121, 249, 0.92)' : 'rgba(251, 191, 36, 0.85)';
-        ctx.lineWidth = l.type === 2 ? 2.2 : 1.6;
+        projectWorldToScreen(l.ax, l.ay, l.az, this.viewProj, w, h, p0);
+        projectWorldToScreen(l.bx, l.by, l.bz, this.viewProj, w, h, p1);
+        if (!p0.visible || !p1.visible) continue;
+        ctx.strokeStyle = l.type === 2 ? 'rgba(232, 121, 249, 0.88)' : 'rgba(251, 191, 36, 0.82)';
+        ctx.lineWidth = l.type === 2 ? 2.0 : 1.5;
         ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
         ctx.stroke();
-
-        ctx.fillStyle = l.type === 2 ? '#f0abfc' : '#fde68a';
+        ctx.fillStyle = ctx.strokeStyle;
         ctx.beginPath();
-        ctx.arc(pb.x, pb.y, 3.0, 0, Math.PI * 2);
+        ctx.arc(p1.x, p1.y, 2.8, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // 3. Selected Creature Reticle & Vision Cone / Ray Overlay
+    // 3. Selected Creature 3D Halo & 3D Eye Vision Cone / Ray
     if (this.selectedId > 0) {
-      const ent = state.entities.get(this.selectedId);
-      if (ent) {
-        const ne = this._nearestWorld(ent.x, ent.y, world);
-        const sc = this.worldToScreen(ne.x, ne.y);
-        const retR = Math.max(16, (ent.cellRadius * 4.5) * this.camera.zoom);
-
-        // Eye Vision Cones & Detected Ray (computed live from 30Hz entity pose + cells)
-        if (this.overlays.vision && this.inspectorData && this.inspectorData.found && this.inspectorData.id === ent.id) {
-          const vis = this.inspectorData.vision;
-          if (vis) {
-            const rangePx = vis.max_range * this.camera.zoom;
-            const hfov = vis.half_fov;
-            const ca = Math.cos(ent.angle);
-            const sa = Math.sin(ent.angle);
-            let drewEye = false;
-            if (ent.cells && ent.cells.length > 0) {
-              for (const cell of ent.cells) {
-                if (cell.type !== 5) continue; // CellType::Eye
-                drewEye = true;
-                const wx = ne.x + cell.lx * ca - cell.ly * sa;
-                const wy = ne.y + cell.lx * sa + cell.ly * ca;
-                const eyeAng = ent.angle + cell.ori * (Math.PI / 3.0);
-                const ep = this.worldToScreen(wx, wy);
-                ctx.fillStyle = 'rgba(56, 189, 248, 0.10)';
-                ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.moveTo(ep.x, ep.y);
-                ctx.arc(ep.x, ep.y, rangePx, eyeAng - hfov, eyeAng + hfov);
-                ctx.closePath();
-                ctx.fill();
-                ctx.stroke();
-              }
-            }
-            if (drewEye && vis.target_class > 0 && vis.distance < 0.999) {
-              const rayAng = ent.angle + vis.rel_angle;
-              const hitDist = vis.distance * vis.max_range;
-              const hp = this.worldToScreen(ne.x + Math.cos(rayAng) * hitDist, ne.y + Math.sin(rayAng) * hitDist);
-              const rgb = vis.color || [1, 1, 1];
-              const colCss = `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
-              ctx.strokeStyle = '#fbbf24';
-              ctx.lineWidth = 1.8;
-              ctx.setLineDash([5, 3]);
-              ctx.beginPath();
-              ctx.moveTo(sc.x, sc.y);
-              ctx.lineTo(hp.x, hp.y);
-              ctx.stroke();
-              ctx.setLineDash([]);
-
-              ctx.fillStyle = colCss;
-              ctx.strokeStyle = '#fff';
-              ctx.lineWidth = 1.5;
-              ctx.beginPath();
-              ctx.arc(hp.x, hp.y, 4.5, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.stroke();
-            }
+      const sel = state.entities.get(this.selectedId);
+      let selPose = null;
+      if (sel) {
+        selPose = this.getInterpolatedEntityPose(sel, state, nowMs, this._scratchSelPose);
+        const sx = selPose[0];
+        const sy = selPose[1];
+        const sz = selPose[2];
+        const ringR = Math.max(6.0, sel.boundingRadius * 1.45);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        let started = false;
+        const steps = 28;
+        for (let i = 0; i <= steps; ++i) {
+          const a = (i / steps) * Math.PI * 2;
+          const rx = sx + Math.cos(a) * ringR;
+          const ry = sy + Math.sin(a) * ringR;
+          projectWorldToScreen(rx, ry, sz, this.viewProj, w, h, p0);
+          if (p0.visible) {
+            if (!started) { ctx.moveTo(p0.x, p0.y); started = true; }
+            else ctx.lineTo(p0.x, p0.y);
+          } else {
+            started = false;
           }
         }
-
-        // Selection Reticle
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(sc.x, sc.y, retR, 0, Math.PI * 2);
         ctx.stroke();
+
+        // Label tag above selected creature
+        projectWorldToScreen(sx, sy, sz + ringR * 0.9 + 4, this.viewProj, w, h, p0);
+        if (p0.visible) {
+          const label = `#${sel.id} Sp${sel.speciesId}`;
+          ctx.font = '600 11px ui-monospace, monospace';
+          const tw = ctx.measureText(label).width;
+          ctx.fillStyle = 'rgba(7, 13, 21, 0.78)';
+          ctx.fillRect(p0.x - tw * 0.5 - 5, p0.y - 16, tw + 10, 16);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(p0.x - tw * 0.5 - 5, p0.y - 16, tw + 10, 16);
+          ctx.fillStyle = '#e0f2fe';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, p0.x, p0.y - 8);
+        }
+      }
+
+      // 3D Eye Vision Cones & Target Ray (60 FPS FK-interpolated eye cones with server fallback)
+      const insp = this.inspectorData;
+      if (this.overlays.vision && insp && insp.found && insp.id === this.selectedId && insp.vision) {
+        const vis = insp.vision;
+        const range = vis.max_range || 96;
+        const hfov = vis.half_fov || 0.85;
+        let eyes = [];
+        if (sel && selPose && sel.segments && sel.segments.length > 0) {
+          const selT = this._computeEntityInterpT(sel, state, nowMs);
+          const selPhase = this._computeEntityGaitPhase(sel, selT);
+          evaluateCreatureFK(sel, world.seaZ, selPhase, selPose);
+          for (let k = 0; k < fkScratch.count; ++k) {
+            if (sel.segments[k].type !== 5) continue;
+            const fwd = quatForward(fkScratch.worldQuats[k], this._scratchFwd);
+            eyes.push({
+              x: 0.5 * (fkScratch.jointX[k] + fkScratch.tipX[k]),
+              y: 0.5 * (fkScratch.jointY[k] + fkScratch.tipY[k]),
+              z: 0.5 * (fkScratch.jointZ[k] + fkScratch.tipZ[k]),
+              dx: fwd[0],
+              dy: fwd[1],
+              dz: fwd[2],
+            });
+          }
+        }
+        if (eyes.length === 0) {
+          eyes = vis.eyes || [];
+        }
+
+        for (const eye of eyes) {
+          const ex = eye.x, ey = eye.y, ez = eye.z !== undefined ? eye.z : (insp.z || 0);
+          const dx = eye.dx !== undefined ? eye.dx : Math.cos(eye.angle || 0);
+          const dy = eye.dy !== undefined ? eye.dy : Math.sin(eye.angle || 0);
+          const dz = eye.dz !== undefined ? eye.dz : 0;
+
+          // Build local tangent basis around 3D eye forward vector
+          let ux = 0, uy = 0, uz = 1;
+          if (Math.abs(dz) > 0.92) { ux = 1; uy = 0; uz = 0; }
+          let rx = dy * uz - dz * uy, ry = dz * ux - dx * uz, rz = dx * uy - dy * ux;
+          const rLen = Math.hypot(rx, ry, rz) || 1;
+          rx /= rLen; ry /= rLen; rz /= rLen;
+          const bx = ry * dz - rz * dy, by = rz * dx - rx * dz, bz = rx * dy - ry * dx;
+
+          projectWorldToScreen(ex, ey, ez, this.viewProj, w, h, p0);
+          if (!p0.visible) continue;
+
+          const coneR = Math.sin(hfov) * range;
+          const coneL = Math.cos(hfov) * range;
+
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.34)';
+          ctx.lineWidth = 1.2;
+          // 4 cone edge rays + far arc circle
+          const rimPts = [];
+          const rimSegs = 16;
+          for (let i = 0; i <= rimSegs; ++i) {
+            const phi = (i / rimSegs) * Math.PI * 2;
+            const c = Math.cos(phi), s = Math.sin(phi);
+            const fx = ex + dx * coneL + (rx * c + bx * s) * coneR;
+            const fy = ey + dy * coneL + (ry * c + by * s) * coneR;
+            const fz = ez + dz * coneL + (rz * c + bz * s) * coneR;
+            const proj = projectWorldToScreen(fx, fy, fz, this.viewProj, w, h, { x: 0, y: 0, ndcZ: 0, visible: false });
+            rimPts.push(proj);
+          }
+
+          ctx.beginPath();
+          for (let q = 0; q < 4; ++q) {
+            const rp = rimPts[q * 4];
+            if (rp.visible) {
+              ctx.moveTo(p0.x, p0.y);
+              ctx.lineTo(rp.x, rp.y);
+            }
+          }
+          let arcStart = false;
+          for (const rp of rimPts) {
+            if (rp.visible) {
+              if (!arcStart) { ctx.moveTo(rp.x, rp.y); arcStart = true; }
+              else ctx.lineTo(rp.x, rp.y);
+            } else {
+              arcStart = false;
+            }
+          }
+          ctx.stroke();
+        }
+
+        // Vision hit ray to target (transform creature-local rel_angle/rel_pitch via interpolated 3D root quat)
+        if (vis.target_class > 0 && vis.distance < 0.999 && sel && selPose) {
+          const hitDist = vis.distance * range;
+          const ra = vis.rel_angle || 0;
+          const rp = vis.rel_pitch || 0;
+          const ldx = Math.cos(rp) * Math.cos(ra);
+          const ldy = Math.cos(rp) * Math.sin(ra);
+          const ldz = Math.sin(rp);
+          const sx = selPose[0];
+          const sy = selPose[1];
+          const sz = selPose[2];
+          const qRoot = quatFromEulerYXZ(selPose[3], selPose[4], selPose[5], this._scratchQVis);
+          const wDir = quatRotateVec(qRoot, ldx, ldy, ldz, this._scratchVisDir);
+          const tx = sx + wDir[0] * hitDist;
+          const ty = sy + wDir[1] * hitDist;
+          const tz = sz + wDir[2] * hitDist;
+          projectWorldToScreen(sx, sy, sz, this.viewProj, w, h, p0);
+          projectWorldToScreen(tx, ty, tz, this.viewProj, w, h, p1);
+          if (p0.visible && p1.visible) {
+            ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
+            ctx.lineWidth = 1.8;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#fde047';
+            ctx.beginPath();
+            ctx.arc(p1.x, p1.y, 4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
       }
     }
 
-    // 4. God-Mode Brush Cursor Preview
-    if (this.cursorWorld && this.activeTool !== 'select' && this.activeTool !== 'pan') {
-      const cp = this.worldToScreen(this.cursorWorld.x, this.cursorWorld.y);
-      const rPx = this.activeTool === 'spawn' ? 14 : this.brushRadius * this.camera.zoom;
-      ctx.strokeStyle = this.activeTool === 'cull' ? 'rgba(251, 113, 133, 0.9)' : 'rgba(56, 189, 248, 0.85)';
-      ctx.fillStyle = this.activeTool === 'cull' ? 'rgba(251, 113, 133, 0.12)' : 'rgba(56, 189, 248, 0.08)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(cp.x, cp.y, Math.max(4, rPx), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
+    // 4. Terrain-Conforming 3D Brush Ring
+    if (this.cursorWorld && this.activeTool !== 'select' && this.activeTool !== 'pan' && this.activeTool !== 'orbit') {
+      const cx = this.cursorWorld.x;
+      const cy = this.cursorWorld.y;
+      const isSpawn = this.activeTool === 'spawn';
+      const br = isSpawn ? 12 : this.brushRadius;
+      const ringCol = this.activeTool === 'cull'
+        ? 'rgba(251, 113, 133, 0.90)'
+        : this.activeTool === 'sculpt_raise'
+          ? 'rgba(251, 191, 36, 0.92)'
+          : this.activeTool === 'sculpt_lower'
+            ? 'rgba(56, 189, 248, 0.92)'
+            : 'rgba(52, 211, 153, 0.90)';
 
-    // 5. World Scale Bar (bottom-right of viewport)
-    const barWorld = 100;
-    const barPx = barWorld * this.camera.zoom;
-    if (barPx >= 20 && barPx <= 240) {
-      const x0 = this.width - barPx - 16;
-      const y0 = this.height - 16;
-      ctx.strokeStyle = 'rgba(200, 225, 250, 0.65)';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = ringCol;
+      ctx.lineWidth = 2.0;
       ctx.beginPath();
-      ctx.moveTo(x0, y0 - 4);
-      ctx.lineTo(x0, y0);
-      ctx.lineTo(x0 + barPx, y0);
-      ctx.lineTo(x0 + barPx, y0 - 4);
+      const segs = 36;
+      let started = false;
+      for (let i = 0; i <= segs; ++i) {
+        const a = (i / segs) * Math.PI * 2;
+        const px = cx + Math.cos(a) * br;
+        const py = cy + Math.sin(a) * br;
+        const pz = sampleHeightBilinear(px, py, world, fields) + 1.0;
+        projectWorldToScreen(px, py, pz, this.viewProj, w, h, p0);
+        if (p0.visible) {
+          if (!started) { ctx.moveTo(p0.x, p0.y); started = true; }
+          else ctx.lineTo(p0.x, p0.y);
+        }
+      }
       ctx.stroke();
-      ctx.fillStyle = 'rgba(200, 225, 250, 0.75)';
-      ctx.font = '10px ui-monospace, monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`${barWorld}u`, x0 + barPx * 0.5, y0 - 6);
+
+      // Center elevation crosshair dot
+      const cz = sampleHeightBilinear(cx, cy, world, fields) + 1.0;
+      projectWorldToScreen(cx, cy, cz, this.viewProj, w, h, p0);
+      if (p0.visible) {
+        ctx.fillStyle = ringCol;
+        ctx.beginPath();
+        ctx.arc(p0.x, p0.y, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
 }

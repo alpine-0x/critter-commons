@@ -22,11 +22,22 @@ std::string to_hex(const std::array<uint8_t, 20>& d) {
     return os.str();
 }
 
+uint16_t read_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
 uint32_t read_le32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+float read_f32(const uint8_t* p) {
+    const uint32_t bits = read_le32(p);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
 }
 
 uint64_t read_le64(const uint8_t* p) {
@@ -210,7 +221,11 @@ void test_embedded_assets_present() {
     CC_CHECK(idx->size > 200U);
     CC_CHECK(std::string(idx->mime_type).find("text/html") != std::string::npos);
 
-    for (const char* path : {"/index.html", "/styles.css", "/js/app.js", "/js/protocol.js", "/js/renderer.js", "/js/inspector.js", "/js/charts.js"}) {
+    for (const char* path : {
+             "/index.html", "/styles.css",
+             "/js/math3d.js", "/js/meshes3d.js",
+             "/js/app.js", "/js/protocol.js", "/js/renderer.js", "/js/inspector.js", "/js/charts.js"
+         }) {
         const auto* a = cc::find_embedded_asset(path);
         CC_CHECK(a != nullptr);
         CC_CHECK(a->size > 100U);
@@ -228,6 +243,10 @@ void test_binary_delta_protocol_and_trophic_stats() {
     cfg.max_entities = 256;
     cfg.num_threads = 2;
     cfg.seed = 12345;
+    cfg.map_preset = cc::MapPreset::VolcanicAtoll;
+    cfg.start_origin = cc::StartOrigin::MultiHabitat;
+    cfg.sea_level = 0.44f;
+    cfg.terrain_height_scale = 180.0f;
 
     cc::Simulation sim(cfg);
     const auto st = sim.compute_stats();
@@ -235,22 +254,56 @@ void test_binary_delta_protocol_and_trophic_stats() {
                                  st.trophic_carnivores + st.trophic_parasites + st.trophic_scavengers;
     CC_CHECK_EQ(trophic_sum, st.alive_entities);
 
-    // World init payload exact size check
-    const auto init = cc::encode_world_init(sim, 1);
-    CC_CHECK_EQ(init.size(), 92U + 32U * 32U * 4U);
+    // World init v2 payload exact size & header check (104 + 7 * n)
+    const size_t n_cells = 32U * 32U;
+    const auto init = cc::encode_world_init(sim, 3);
+    CC_CHECK_EQ(init.size(), 104U + n_cells * 7U);
     CC_CHECK_EQ(init[0], static_cast<uint8_t>(cc::WireMsgType::WorldInit));
+    CC_CHECK_EQ(init[1], cc::kWireProtocolVersion);
+    CC_CHECK_EQ(cc::kWireProtocolVersion, 2U);
+    CC_CHECK_EQ(read_le32(init.data() + 4), 3U);
+    CC_CHECK_NEAR(read_f32(init.data() + 32), 0.44f, 1e-5f);
+    CC_CHECK_NEAR(read_f32(init.data() + 36), 180.0f, 1e-4f);
+    CC_CHECK_EQ(init[40], static_cast<uint8_t>(cc::MapPreset::VolcanicAtoll));
+    CC_CHECK_EQ(init[41], static_cast<uint8_t>(cc::StartOrigin::MultiHabitat));
 
-    // Field snapshot exact size check
+    // Verify uint16 heightfield accuracy against FieldGrid::elevation()
+    const float h_decoded_0 = (static_cast<float>(read_le16(init.data() + 104)) / 65535.0f) * 180.0f;
+    CC_CHECK_NEAR(h_decoded_0, sim.fields().elevation()[0], 0.02f);
+
+    // Field snapshot v2 exact size check (20 + 2*n + 4 + 7*n)
     const uint8_t mask = static_cast<uint8_t>(cc::kFieldLayerPlant | cc::kFieldLayerNutrient | cc::kFieldLayerTerrain);
     const auto fsnap = cc::encode_field_snapshot(sim, mask);
-    CC_CHECK_EQ(fsnap.size(), 20U + 32U * 32U * 2U + 4U + 32U * 32U * 4U);
+    CC_CHECK_EQ(fsnap.size(), 20U + n_cells * 2U + 4U + n_cells * 7U);
+    CC_CHECK_EQ(fsnap[1], cc::kWireProtocolVersion);
 
     // Keyframe followed by no-change delta, then movement/death/spawn delta
     cc::DeltaEncoderState enc;
-    const auto snap0 = cc::capture_frame_snapshot(sim, 1, false, false, 10, 60.0f, false);
+    const auto snap0 = cc::capture_frame_snapshot(sim, 3, false, false, 10, 60.0f, false);
     const auto kf = enc.encode_delta(snap0);
     CC_CHECK_EQ(kf[0], static_cast<uint8_t>(cc::WireMsgType::FrameDelta));
+    CC_CHECK_EQ(kf[1], cc::kWireProtocolVersion);
     CC_CHECK((kf[2] & 4U) != 0U); // is_keyframe bit set
+
+    // Validate keyframe structural + kinematic layout parses cleanly to exact byte length
+    {
+        size_t off = 44;
+        const uint32_t rem = read_le32(kf.data() + off); off += 4 + rem * 8U;
+        CC_CHECK_EQ(rem, 0U);
+        const uint32_t st_cnt = read_le32(kf.data() + off); off += 4;
+        CC_CHECK_EQ(st_cnt, static_cast<uint32_t>(snap0.entities.size()));
+        for (uint32_t i = 0; i < st_cnt; ++i) {
+            const uint8_t seg_cnt = kf[off + 24];
+            CC_CHECK(seg_cnt >= 1U && seg_cnt <= cc::kMaxBodySegments);
+            off += 28U + static_cast<size_t>(seg_cnt) * 24U;
+        }
+        const uint32_t kin_cnt = read_le32(kf.data() + off); off += 4;
+        CC_CHECK_EQ(kin_cnt, static_cast<uint32_t>(snap0.entities.size()));
+        off += static_cast<size_t>(kin_cnt) * 40U;
+        const uint32_t latch_cnt = read_le32(kf.data() + off); off += 4;
+        off += static_cast<size_t>(latch_cnt) * 33U;
+        CC_CHECK_EQ(off, kf.size());
+    }
 
     // Encoding identical snapshot again => 0 removed, 0 struct, 0 kin updates!
     const auto empty_delta = enc.encode_delta(snap0);
@@ -264,7 +317,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
     const uint64_t victim_id = sim.entities().id[0];
     CC_CHECK(sim.kill_entity_by_id(victim_id));
     sim.step();
-    const auto snap1 = cc::capture_frame_snapshot(sim, 1, false, false, 10, 60.0f, false);
+    const auto snap1 = cc::capture_frame_snapshot(sim, 3, false, false, 10, 60.0f, false);
     const auto d1 = enc.encode_delta(snap1);
     const uint32_t rem_cnt = read_le32(d1.data() + 44);
     CC_CHECK(rem_cnt >= 1U);
@@ -276,12 +329,33 @@ void test_binary_delta_protocol_and_trophic_stats() {
     }
     CC_CHECK(found_victim);
 
-    // Inspector JSON contains GP disassembly & registers
+    // Inspector JSON v2 contains 3D segment tree, CPG specs, oxygen/hydration, aquatic_terrestrial, and 3D GP registers
     const uint64_t alive_id = sim.entities().id[0];
     const std::string insp = cc::encode_inspector_json(sim, alive_id);
     CC_CHECK(insp.find("\"found\":true") != std::string::npos);
-    CC_CHECK(insp.find("\"S_ENERGY\"") != std::string::npos);
+    CC_CHECK(insp.find("\"oxygen\":") != std::string::npos);
+    CC_CHECK(insp.find("\"hydration\":") != std::string::npos);
+    CC_CHECK(insp.find("\"aquatic_terrestrial\":") != std::string::npos);
+    CC_CHECK(insp.find("\"cpg_amp_pitch\":") != std::string::npos);
+    CC_CHECK(insp.find("\"cpg_freq\":") != std::string::npos);
+    CC_CHECK(insp.find("\"S_OXYGEN\"") != std::string::npos);
+    CC_CHECK(insp.find("\"S_WATER_DEPTH\"") != std::string::npos);
     CC_CHECK(insp.find("\"O_GAIT_DRIVE\"") != std::string::npos);
+    CC_CHECK(insp.find("\"O_PITCH_JUMP\"") != std::string::npos);
+
+    // 3D ray picking & 3D point picking
+    const auto& pool = sim.entities();
+    const uint32_t target_idx = 0;
+    const cc::Vec3 cpos{pool.x[target_idx], pool.y[target_idx], pool.z[target_idx]};
+    const uint32_t picked_pt = sim.pick_entity_at_3d(cpos.x, cpos.y, cpos.z, 24.0f);
+    CC_CHECK(picked_pt != cc::EntityHandle::kInvalidSlot);
+    const cc::Vec3 ray_origin{cpos.x, cpos.y, cpos.z + 120.0f};
+    const cc::Vec3 ray_down{0.0f, 0.0f, -1.0f};
+    const uint32_t picked_ray = sim.pick_entity_ray(ray_origin, ray_down, 16.0f);
+    CC_CHECK(picked_ray != cc::EntityHandle::kInvalidSlot);
+    // Ray pointing away upward should NOT pick anything
+    const cc::Vec3 ray_up{0.0f, 0.0f, 1.0f};
+    CC_CHECK_EQ(sim.pick_entity_ray({cpos.x, cpos.y, cpos.z + 200.0f}, ray_up, 8.0f), cc::EntityHandle::kInvalidSlot);
 }
 
 void test_god_mode_brushes_and_climate() {

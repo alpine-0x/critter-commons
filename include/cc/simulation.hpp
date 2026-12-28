@@ -155,6 +155,8 @@ public:
     // Interactive inspection & God-mode sandbox helpers (caller invokes between steps).
     [[nodiscard]] uint32_t find_dense_by_id(uint64_t entity_id) const noexcept;
     [[nodiscard]] uint32_t pick_entity_at(float wx, float wy, float max_dist) const noexcept;
+    [[nodiscard]] uint32_t pick_entity_at_3d(float wx, float wy, float wz, float max_dist) const noexcept;
+    [[nodiscard]] uint32_t pick_entity_ray(Vec3 ray_origin, Vec3 ray_dir, float max_dist) const noexcept;
     [[nodiscard]] uint32_t find_species_member(uint32_t species_id) const noexcept;
     void apply_live_climate(const LiveClimateUpdate& upd);
     uint32_t apply_terrain_sculpt_brush(float wx, float wy, float radius, float delta_height);

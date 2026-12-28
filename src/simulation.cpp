@@ -3454,6 +3454,93 @@ uint32_t Simulation::pick_entity_at(float wx, float wy, float max_dist) const no
     return best;
 }
 
+uint32_t Simulation::pick_entity_at_3d(float wx, float wy, float wz, float max_dist) const noexcept {
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) ||
+        !std::isfinite(max_dist) || max_dist <= 0.0f) {
+        return EntityHandle::kInvalidSlot;
+    }
+    const float qx = apply_topology_coord(wx, config_.world_width, config_.topology);
+    const float qy = apply_topology_coord(wy, config_.world_height, config_.topology);
+    uint32_t best = EntityHandle::kInvalidSlot;
+    float best_score = max_dist;
+    const uint32_t n = pool_.count();
+    for (uint32_t i = 0; i < n; ++i) {
+        const Vec2 dxy = shortest_delta_vec(
+            {qx, qy}, {pool_.x[i], pool_.y[i]},
+            config_.world_width, config_.world_height, config_.topology
+        );
+        const float dz = pool_.z[i] - wz;
+        const float dist = std::sqrt(dxy.length_sq() + dz * dz);
+        const float eff_dist = std::max(0.0f, dist - pool_.radius[i]);
+        if (eff_dist <= best_score) {
+            best_score = eff_dist;
+            best = i;
+        }
+    }
+    return best;
+}
+
+uint32_t Simulation::pick_entity_ray(Vec3 ray_origin, Vec3 ray_dir, float max_dist) const noexcept {
+    if (!std::isfinite(ray_origin.x) || !std::isfinite(ray_origin.y) || !std::isfinite(ray_origin.z) ||
+        !std::isfinite(max_dist) || max_dist <= 0.0f) {
+        return EntityHandle::kInvalidSlot;
+    }
+    const Vec3 dir = ray_dir.normalized({0.0f, 0.0f, 0.0f});
+    if (dir.length_sq() < 0.5f) {
+        return EntityHandle::kInvalidSlot;
+    }
+
+    uint32_t best = EntityHandle::kInvalidSlot;
+    bool best_direct = false;
+    float best_metric = max_dist;
+    float best_t = std::numeric_limits<float>::infinity();
+
+    const uint32_t n = pool_.count();
+    const bool toroidal = (config_.topology == Topology::Toroidal);
+    const int wrap_lo = toroidal ? -1 : 0;
+    const int wrap_hi = toroidal ? 1 : 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float hit_r = std::max(pool_.radius[i], 2.5f);
+        for (int wy = wrap_lo; wy <= wrap_hi; ++wy) {
+            for (int wx = wrap_lo; wx <= wrap_hi; ++wx) {
+                const Vec3 center{
+                    pool_.x[i] + static_cast<float>(wx) * config_.world_width,
+                    pool_.y[i] + static_cast<float>(wy) * config_.world_height,
+                    pool_.z[i]
+                };
+                const Vec3 oc = center - ray_origin;
+                const float t = oc.dot(dir);
+                if (t < 0.0f) {
+                    continue;
+                }
+                const Vec3 closest = ray_origin + dir * t;
+                const float perp = (center - closest).length();
+                const float eff_dist = std::max(0.0f, perp - hit_r);
+                if (eff_dist > max_dist) {
+                    continue;
+                }
+                const bool is_direct = (eff_dist <= 1e-4f);
+                if (is_direct) {
+                    if (!best_direct || t < best_t) {
+                        best_direct = true;
+                        best_t = t;
+                        best_metric = 0.0f;
+                        best = i;
+                    }
+                } else if (!best_direct) {
+                    if (eff_dist < best_metric - 1e-4f ||
+                        (std::abs(eff_dist - best_metric) <= 1e-4f && t < best_t)) {
+                        best_metric = eff_dist;
+                        best_t = t;
+                        best = i;
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
 uint32_t Simulation::find_species_member(uint32_t species_id) const noexcept {
     uint32_t best = EntityHandle::kInvalidSlot;
     float best_energy = -1.0f;

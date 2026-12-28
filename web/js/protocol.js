@@ -1,4 +1,6 @@
-// Binary WebSocket protocol decoder & connection manager for Critter Commons.
+// Binary WebSocket protocol v2 decoder & connection manager for Critter Commons 3D.
+
+export const WIRE_PROTOCOL_VERSION = 2;
 
 export const WIRE_MSG = {
   WORLD_INIT: 0x01,
@@ -16,6 +18,23 @@ export const FIELD_LAYER = {
   PHERO2: 1 << 6,
   TERRAIN: 1 << 7,
 };
+
+export const BIOME_NAMES = [
+  'Deep Sea', 'Shallows Reef', 'Beach / Marsh', 'Meadow', 'Forest', 'Desert', 'Alpine',
+];
+
+export const MAP_PRESETS = [
+  { id: 0, key: 'archipelago', label: 'Archipelago' },
+  { id: 1, key: 'river_delta', label: 'River Delta' },
+  { id: 2, key: 'volcanic_atoll', label: 'Volcanic Atoll' },
+  { id: 3, key: 'alpine_lakes', label: 'Alpine Lakes' },
+  { id: 4, key: 'canyon_oasis', label: 'Canyon Oasis' },
+];
+
+export const START_ORIGINS = [
+  { id: 0, key: 'multi', label: 'Multi-Habitat' },
+  { id: 1, key: 'aquatic', label: 'Aquatic Origin' },
+];
 
 export const CELL_NAMES = [
   'Core', 'Mouth', 'Spike', 'Armor', 'Muscle', 'Eye',
@@ -37,16 +56,26 @@ export const CELL_COLORS = [
   '#a3e635', // 11 SporeSac
 ];
 
+function decodeUint16LE(dv, offset, count) {
+  const arr = new Uint16Array(count);
+  for (let i = 0; i < count; ++i) {
+    arr[i] = dv.getUint16(offset + i * 2, true);
+  }
+  return arr;
+}
+
 export class WorldClientState {
   constructor() {
     this.world = null;
-    this.entities = new Map(); // id (number) -> { id, speciesId, cellRadius, cells[], x, y, angle, r, g, b, glow, flags, hp }
-    this.latches = [];         // { id, ax, ay, bx, by, type }
+    this.entities = new Map();
+    this.latches = [];
     this.fields = {
       width: 0,
       height: 0,
-      rock: null,
-      elevation: null,
+      heightU16: null,
+      biome: null,
+      moisture: null,
+      riverFlux: null,
       flowVx: null,
       flowVy: null,
       maxFlow: 1,
@@ -74,6 +103,8 @@ export class WorldClientState {
       seasonPhase: 0,
       aliveCount: 0,
     };
+    this.lastDeltaMs = performance.now();
+    this.deltaIntervalMs = 33.3;
   }
 
   decodeBinary(buffer) {
@@ -83,7 +114,7 @@ export class WorldClientState {
 
     const msgType = dv.getUint8(0);
     const version = dv.getUint8(1);
-    if (version !== 1) return null;
+    if (version !== WIRE_PROTOCOL_VERSION) return null;
 
     if (msgType === WIRE_MSG.WORLD_INIT) {
       return this._decodeWorldInit(dv, bytes);
@@ -98,7 +129,7 @@ export class WorldClientState {
   }
 
   _decodeWorldInit(dv, bytes) {
-    if (dv.byteLength < 92) return null;
+    if (dv.byteLength < 104) return null;
     const topology = dv.getUint8(2);
     const cfgFlags = dv.getUint8(3);
     const worldEpoch = dv.getUint32(4, true);
@@ -107,24 +138,27 @@ export class WorldClientState {
     const worldHeight = dv.getFloat32(20, true);
     const gridWidth = dv.getUint32(24, true);
     const gridHeight = dv.getUint32(28, true);
-    const hexCellRadius = dv.getFloat32(32, true);
-    const eyeVisionRange = dv.getFloat32(36, true);
-    const eyeHalfFov = dv.getFloat32(40, true);
-    const baseTemperature = dv.getFloat32(44, true);
-    const tempSeasonAmp = dv.getFloat32(48, true);
-    const tempDayAmp = dv.getFloat32(52, true);
-    const plantGrowthRate = dv.getFloat32(56, true);
-    const plantCarryingCapacity = dv.getFloat32(60, true);
-    const currentStrength = dv.getFloat32(64, true);
-    const mutationRateScale = dv.getFloat32(68, true);
-    const abiogenesisFloor = dv.getUint32(72, true);
-    const maxEntities = dv.getUint32(76, true);
-    const dayLengthTicks = dv.getUint32(80, true);
-    const seasonLengthTicks = dv.getUint32(84, true);
-    const maxFlow = dv.getFloat32(88, true);
+    const seaLevel = dv.getFloat32(32, true);
+    const terrainHeightScale = dv.getFloat32(36, true);
+    const mapPreset = dv.getUint8(40);
+    const startOrigin = dv.getUint8(41);
+    const eyeVisionRange = dv.getFloat32(44, true);
+    const eyeHalfFov = dv.getFloat32(48, true);
+    const baseTemperature = dv.getFloat32(52, true);
+    const tempSeasonAmp = dv.getFloat32(56, true);
+    const tempDayAmp = dv.getFloat32(60, true);
+    const plantGrowthRate = dv.getFloat32(64, true);
+    const plantCarryingCapacity = dv.getFloat32(68, true);
+    const currentStrength = dv.getFloat32(72, true);
+    const mutationRateScale = dv.getFloat32(76, true);
+    const abiogenesisFloor = dv.getUint32(80, true);
+    const maxEntities = dv.getUint32(84, true);
+    const dayLengthTicks = dv.getUint32(88, true);
+    const seasonLengthTicks = dv.getUint32(92, true);
+    const maxFlow = dv.getFloat32(96, true);
 
     const n = gridWidth * gridHeight;
-    if (dv.byteLength < 92 + n * 4) return null;
+    if (dv.byteLength < 104 + n * 7) return null;
 
     this.world = {
       worldEpoch,
@@ -136,7 +170,11 @@ export class WorldClientState {
       worldHeight,
       gridWidth,
       gridHeight,
-      hexCellRadius,
+      seaLevel,
+      terrainHeightScale,
+      seaZ: seaLevel * terrainHeightScale,
+      mapPreset,
+      startOrigin,
       eyeVisionRange,
       eyeHalfFov,
       baseTemperature,
@@ -159,10 +197,13 @@ export class WorldClientState {
     f.width = gridWidth;
     f.height = gridHeight;
     f.maxFlow = maxFlow;
-    f.rock = new Uint8Array(bytes.subarray(92, 92 + n));
-    f.elevation = new Uint8Array(bytes.subarray(92 + n, 92 + 2 * n));
-    f.flowVx = new Int8Array(bytes.buffer.slice(bytes.byteOffset + 92 + 2 * n, bytes.byteOffset + 92 + 3 * n));
-    f.flowVy = new Int8Array(bytes.buffer.slice(bytes.byteOffset + 92 + 3 * n, bytes.byteOffset + 92 + 4 * n));
+    let off = 104;
+    f.heightU16 = decodeUint16LE(dv, off, n); off += n * 2;
+    f.biome = new Uint8Array(bytes.subarray(off, off + n)); off += n;
+    f.moisture = new Uint8Array(bytes.subarray(off, off + n)); off += n;
+    f.riverFlux = new Uint8Array(bytes.subarray(off, off + n)); off += n;
+    f.flowVx = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + n)); off += n;
+    f.flowVy = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + n)); off += n;
     f.plant = new Uint8Array(n);
     f.nutrient = new Uint8Array(n);
     f.detritus = new Uint8Array(n);
@@ -177,7 +218,36 @@ export class WorldClientState {
   }
 
   _decodeFrameDelta(dv) {
-    if (dv.byteLength < 48 || !this.world) return null;
+    if (dv.byteLength < 60 || !this.world) return null;
+
+    // Fast structural bounds pre-validation so a truncated frame never mutates client state
+    {
+      let probe = 44;
+      const remCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + remCnt * 8 + 4 > dv.byteLength) return null;
+      probe += remCnt * 8;
+      const stCnt = dv.getUint32(probe, true); probe += 4;
+      for (let i = 0; i < stCnt; ++i) {
+        if (probe + 28 > dv.byteLength) return null;
+        const gCnt = dv.getUint8(probe + 24);
+        probe += 28 + gCnt * 24;
+        if (probe > dv.byteLength) return null;
+      }
+      if (probe + 4 > dv.byteLength) return null;
+      const kCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + kCnt * 40 + 4 > dv.byteLength) return null;
+      probe += kCnt * 40;
+      const lCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + lCnt * 33 > dv.byteLength) return null;
+    }
+
+    const now = performance.now();
+    const dtMs = now - this.lastDeltaMs;
+    if (dtMs > 5 && dtMs < 250) {
+      this.deltaIntervalMs = this.deltaIntervalMs * 0.7 + dtMs * 0.3;
+    }
+    this.lastDeltaMs = now;
+
     const simFlags = dv.getUint8(2);
     const speedX10 = dv.getUint8(3);
     const isKeyframe = (simFlags & 4) !== 0;
@@ -212,55 +282,122 @@ export class WorldClientState {
       aliveCount,
     };
 
+    // Snapshot previous poses for smooth 60 FPS interpolation
+    for (const ent of this.entities.values()) {
+      ent.px = ent.x;
+      ent.py = ent.y;
+      ent.pz = ent.z;
+      ent.pyaw = ent.yaw;
+      ent.ppitch = ent.pitch;
+      ent.proll = ent.roll;
+      ent.pGaitPhase = ent.gaitPhase;
+    }
+
     // Section A: Removed entity IDs
+    if (off + 4 > dv.byteLength) return null;
     const removedCount = dv.getUint32(off, true); off += 4;
+    if (off + removedCount * 8 > dv.byteLength) return null;
     for (let i = 0; i < removedCount; ++i) {
       const rid = Number(dv.getBigUint64(off, true)); off += 8;
       this.entities.delete(rid);
     }
 
-    // Section B: Added / Structurally Changed Entities
+    // Section B: Added / Structurally Changed Entities (28 bytes + 24 bytes/segment)
+    if (off + 4 > dv.byteLength) return null;
     const structCount = dv.getUint32(off, true); off += 4;
+    const invAngle = Math.PI / 32767.0;
+    const invLen = 14.0 / 255.0;
+    const invRad = 5.5 / 255.0;
+    const invFreq = 4.0 / 255.0;
+    const invWater = 2.5 / 255.0;
+    const invAmp = 1.25 / 127.0;
+
     for (let i = 0; i < structCount; ++i) {
+      if (off + 28 > dv.byteLength) return null;
       const id = Number(dv.getBigUint64(off, true)); off += 8;
       const speciesId = dv.getUint32(off, true); off += 4;
+      const comX = dv.getFloat32(off, true); off += 4;
+      const comY = dv.getFloat32(off, true); off += 4;
+      const comZ = dv.getFloat32(off, true); off += 4;
       const grownCount = dv.getUint8(off); off += 1;
-      const cellRadX10 = dv.getUint8(off); off += 1;
-      off += 2; // padding
+      const boundRadX10 = dv.getUint8(off); off += 1;
+      off += 2; // reserved
+      if (off + grownCount * 24 > dv.byteLength) return null;
 
-      const cells = new Array(grownCount);
-      for (let c = 0; c < grownCount; ++c) {
-        const lx = dv.getInt16(off, true) / 32.0; off += 2;
-        const ly = dv.getInt16(off, true) / 32.0; off += 2;
-        const cellType = dv.getUint8(off); off += 1;
-        const ori = dv.getUint8(off); off += 1;
+      const segments = new Array(grownCount);
+      for (let s = 0; s < grownCount; ++s) {
+        const parentIdx = dv.getInt8(off); off += 1;
+        const type = dv.getUint8(off); off += 1;
+        const side = dv.getInt8(off); off += 1;
+        const gpChannel = dv.getUint8(off); off += 1;
         const hp = dv.getUint8(off) / 255.0; off += 1;
         const param = dv.getUint8(off); off += 1;
-        cells[c] = { lx, ly, type: cellType, ori, hp, param };
+        const attachU = dv.getUint8(off) / 255.0; off += 1;
+        const length = dv.getUint8(off) * invLen; off += 1;
+        const rx = dv.getUint8(off) * invRad; off += 1;
+        const ry = dv.getUint8(off) * invRad; off += 1;
+        const cpgFreq = dv.getUint8(off) * invFreq; off += 1;
+        const cpgWaterScale = dv.getUint8(off) * invWater; off += 1;
+        const attachYaw = dv.getInt16(off, true) * invAngle; off += 2;
+        const attachPitch = dv.getInt16(off, true) * invAngle; off += 2;
+        const restYaw = dv.getInt16(off, true) * invAngle; off += 2;
+        const restPitch = dv.getInt16(off, true) * invAngle; off += 2;
+        const cpgAmpPitch = dv.getInt8(off) * invAmp; off += 1;
+        const cpgAmpYaw = dv.getInt8(off) * invAmp; off += 1;
+        const cpgPhase = dv.getInt16(off, true) * invAngle; off += 2;
+
+        segments[s] = {
+          parentIdx, type, side, gpChannel, hp, param,
+          attachU, length, rx, ry,
+          cpgFreq, cpgWaterScale,
+          attachYaw, attachPitch, restYaw, restPitch,
+          cpgAmpPitch, cpgAmpYaw, cpgPhase,
+        };
       }
 
       let ent = this.entities.get(id);
       if (!ent) {
         ent = {
-          id, speciesId, cellRadius: cellRadX10 / 10.0, cells,
-          x: 0, y: 0, angle: 0, r: 0.4, g: 0.8, b: 0.5, glow: 0, flags: 1, hp: 1,
+          id, speciesId,
+          comX, comY, comZ,
+          boundingRadius: boundRadX10 / 10.0,
+          segments,
+          x: 0, y: 0, z: 0, px: 0, py: 0, pz: 0,
+          yaw: 0, pitch: 0, roll: 0, pyaw: 0, ppitch: 0, proll: 0,
+          gaitPhase: 0, pGaitPhase: 0,
+          gaitDrive: 0, turn: 0, pitchJump: 0, limbAction: 0,
+          r: 0.4, g: 0.8, b: 0.5, glow: 0, flags: 1, hp: 1,
+          hasPrev: false,
         };
         this.entities.set(id, ent);
       } else {
         ent.speciesId = speciesId;
-        ent.cellRadius = cellRadX10 / 10.0;
-        ent.cells = cells;
+        ent.comX = comX;
+        ent.comY = comY;
+        ent.comZ = comZ;
+        ent.boundingRadius = boundRadX10 / 10.0;
+        ent.segments = segments;
       }
     }
 
-    // Section C: Kinematic & Visual Updates
+    // Section C: 3D Kinematic & Visual Updates (40 bytes each)
+    if (off + 4 > dv.byteLength) return null;
     const kinCount = dv.getUint32(off, true); off += 4;
-    const invAngle = Math.PI / 32767.0;
+    if (off + kinCount * 40 > dv.byteLength) return null;
+    const invAct = 1.0 / 127.0;
     for (let i = 0; i < kinCount; ++i) {
       const id = Number(dv.getBigUint64(off, true)); off += 8;
       const x = dv.getFloat32(off, true); off += 4;
       const y = dv.getFloat32(off, true); off += 4;
-      const angle = dv.getInt16(off, true) * invAngle; off += 2;
+      const z = dv.getFloat32(off, true); off += 4;
+      const gaitPhase = dv.getFloat32(off, true); off += 4;
+      const yaw = dv.getInt16(off, true) * invAngle; off += 2;
+      const pitch = dv.getInt16(off, true) * invAngle; off += 2;
+      const roll = dv.getInt16(off, true) * invAngle; off += 2;
+      const gaitDrive = dv.getInt8(off) * invAct; off += 1;
+      const turn = dv.getInt8(off) * invAct; off += 1;
+      const pitchJump = dv.getInt8(off) * invAct; off += 1;
+      const limbAction = dv.getInt8(off) * invAct; off += 1;
       const r = dv.getUint8(off) / 255.0; off += 1;
       const g = dv.getUint8(off) / 255.0; off += 1;
       const b = dv.getUint8(off) / 255.0; off += 1;
@@ -270,9 +407,23 @@ export class WorldClientState {
 
       const ent = this.entities.get(id);
       if (ent) {
+        if (!ent.hasPrev) {
+          ent.px = x; ent.py = y; ent.pz = z;
+          ent.pyaw = yaw; ent.ppitch = pitch; ent.proll = roll;
+          ent.pGaitPhase = gaitPhase;
+          ent.hasPrev = true;
+        }
         ent.x = x;
         ent.y = y;
-        ent.angle = angle;
+        ent.z = z;
+        ent.gaitPhase = gaitPhase;
+        ent.yaw = yaw;
+        ent.pitch = pitch;
+        ent.roll = roll;
+        ent.gaitDrive = gaitDrive;
+        ent.turn = turn;
+        ent.pitchJump = pitchJump;
+        ent.limbAction = limbAction;
         ent.r = r;
         ent.g = g;
         ent.b = b;
@@ -282,17 +433,21 @@ export class WorldClientState {
       }
     }
 
-    // Section D: Active Latch Tethers
+    // Section D: Active 3D Latch Tethers (33 bytes each)
+    if (off + 4 > dv.byteLength) return null;
     const latchCount = dv.getUint32(off, true); off += 4;
+    if (off + latchCount * 33 > dv.byteLength) return null;
     this.latches = new Array(latchCount);
     for (let i = 0; i < latchCount; ++i) {
       const id = Number(dv.getBigUint64(off, true)); off += 8;
       const ax = dv.getFloat32(off, true); off += 4;
       const ay = dv.getFloat32(off, true); off += 4;
+      const az = dv.getFloat32(off, true); off += 4;
       const bx = dv.getFloat32(off, true); off += 4;
       const by = dv.getFloat32(off, true); off += 4;
+      const bz = dv.getFloat32(off, true); off += 4;
       const type = dv.getUint8(off); off += 1;
-      this.latches[i] = { id, ax, ay, bx, by, type };
+      this.latches[i] = { id, ax, ay, az, bx, by, bz, type };
     }
 
     return { type: 'frame_delta', meta: this.frameMeta };
@@ -324,10 +479,12 @@ export class WorldClientState {
     copyLayer(FIELD_LAYER.PHERO1, 'phero1');
     copyLayer(FIELD_LAYER.PHERO2, 'phero2');
 
-    if ((mask & FIELD_LAYER.TERRAIN) !== 0 && off + 4 + 4 * n <= bytes.byteLength) {
+    if ((mask & FIELD_LAYER.TERRAIN) !== 0 && off + 4 + 7 * n <= bytes.byteLength) {
       f.maxFlow = dv.getFloat32(off, true); off += 4;
-      f.rock = new Uint8Array(bytes.subarray(off, off + n)); off += n;
-      f.elevation = new Uint8Array(bytes.subarray(off, off + n)); off += n;
+      f.heightU16 = decodeUint16LE(dv, off, n); off += n * 2;
+      f.biome = new Uint8Array(bytes.subarray(off, off + n)); off += n;
+      f.moisture = new Uint8Array(bytes.subarray(off, off + n)); off += n;
+      f.riverFlux = new Uint8Array(bytes.subarray(off, off + n)); off += n;
       f.flowVx = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + n)); off += n;
       f.flowVy = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + n)); off += n;
       f.terrainDirty = true;

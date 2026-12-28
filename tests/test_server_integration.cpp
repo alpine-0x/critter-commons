@@ -159,6 +159,11 @@ void test_http_static_and_persistence_endpoints() {
     CC_CHECK_EQ(r_js.status, 200);
     CC_CHECK(r_js.headers.find("application/javascript") != std::string::npos);
 
+    const auto r_m3d = http_request(port, "GET", "/js/math3d.js");
+    CC_CHECK_EQ(r_m3d.status, 200);
+    const auto r_mesh = http_request(port, "GET", "/js/meshes3d.js");
+    CC_CHECK_EQ(r_mesh.status, 200);
+
     const auto r_404 = http_request(port, "GET", "/nonexistent");
     CC_CHECK_EQ(r_404.status, 404);
 
@@ -193,12 +198,14 @@ void test_http_static_and_persistence_endpoints() {
         CC_CHECK(s.find("\"tick\":5") != std::string::npos);
     }
 
-    // 2. Status API
+    // 2. Status API (includes 3D preset, origin, sea_level)
     const auto r_status = http_request(port, "GET", "/api/status");
     CC_CHECK_EQ(r_status.status, 200);
     const std::string status_body(r_status.body.begin(), r_status.body.end());
     CC_CHECK(status_body.find("\"tick\":5") != std::string::npos);
     CC_CHECK(status_body.find("\"paused\":true") != std::string::npos);
+    CC_CHECK(status_body.find("\"preset\":\"archipelago\"") != std::string::npos);
+    CC_CHECK(status_body.find("\"origin\":\"multi\"") != std::string::npos);
 
     // 3. Download .ccworld -> verify valid binary -> upload back
     const auto r_dl = http_request(port, "GET", "/api/world/download");
@@ -386,33 +393,40 @@ void test_websocket_binary_stream_and_commands() {
     }
     CC_CHECK(server.current_tick() >= 25ULL);
 
-    // Pause and exercise God-mode sandbox WS commands (brush, spawn, climate, cull, locate, reset)
+    // Pause and exercise God-mode sandbox WS commands (sculpt_terrain, brush, spawn, climate, cull, 3D ray pick, preset reset)
     const auto pause_cmd = cc::ws_encode_text("{\"cmd\":\"set_pause\",\"paused\":true}", true);
-    const auto brush_cmd = cc::ws_encode_text(
-        "{\"cmd\":\"brush\",\"tool\":\"rock_add\",\"x\":100,\"y\":100,\"radius\":32,\"strength\":1}", true
+    const size_t frames_before_sculpt = frames.size();
+    const auto sculpt_raise_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"sculpt_terrain\",\"mode\":\"raise\",\"x\":100,\"y\":100,\"radius\":64,\"strength\":2.5}", true
+    );
+    const auto sculpt_lower_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"sculpt_terrain\",\"mode\":\"lower\",\"x\":256,\"y\":256,\"radius\":48,\"strength\":1.5}", true
     );
     const auto nutr_cmd = cc::ws_encode_text(
         "{\"cmd\":\"brush\",\"tool\":\"nutrient\",\"x\":256,\"y\":256,\"radius\":48,\"strength\":2}", true
     );
     const auto spawn_cmd = cc::ws_encode_text(
-        "{\"cmd\":\"spawn\",\"archetype\":1,\"x\":256,\"y\":256}", true
+        "{\"cmd\":\"spawn\",\"archetype\":5,\"x\":256,\"y\":256}", true
     );
     const auto climate_cmd = cc::ws_encode_text(
         "{\"cmd\":\"set_climate\",\"base_temperature\":24.5,\"current_strength\":12.0,\"abiogenesis_floor\":10}", true
     );
     const auto cull_cmd = cc::ws_encode_text("{\"cmd\":\"cull_fraction\",\"fraction\":0.25}", true);
     CC_CHECK(send_all(fd, pause_cmd.data(), pause_cmd.size()));
-    CC_CHECK(send_all(fd, brush_cmd.data(), brush_cmd.size()));
+    CC_CHECK(send_all(fd, sculpt_raise_cmd.data(), sculpt_raise_cmd.size()));
+    CC_CHECK(send_all(fd, sculpt_lower_cmd.data(), sculpt_lower_cmd.size()));
     CC_CHECK(send_all(fd, nutr_cmd.data(), nutr_cmd.size()));
     CC_CHECK(send_all(fd, spawn_cmd.data(), spawn_cmd.size()));
     CC_CHECK(send_all(fd, climate_cmd.data(), climate_cmd.size()));
     CC_CHECK(send_all(fd, cull_cmd.data(), cull_cmd.size()));
 
-    // Verify spawn emits picked JSON as well as inspector JSON
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [](const std::vector<cc::WsFrame>& fs) {
+    // Verify sculpt_terrain triggers v2 FIELD_SNAPSHOT with kFieldLayerTerrain, and spawn emits picked (with z) + toast
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
         bool saw_toast = false;
         bool saw_picked = false;
-        for (const auto& f : fs) {
+        bool saw_terrain_snap = false;
+        for (size_t i = frames_before_sculpt; i < fs.size(); ++i) {
+            const auto& f = fs[i];
             if (f.opcode == cc::WsOpcode::Text) {
                 const std::string s(f.payload.begin(), f.payload.end());
                 if (s.find("\"type\":\"toast\"") != std::string::npos &&
@@ -420,33 +434,70 @@ void test_websocket_binary_stream_and_commands() {
                     saw_toast = true;
                 }
                 if (s.find("\"type\":\"picked\"") != std::string::npos &&
-                    s.find("\"found\":true") != std::string::npos) {
+                    s.find("\"found\":true") != std::string::npos &&
+                    s.find("\"z\":") != std::string::npos) {
                     saw_picked = true;
                 }
+            } else if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 20 &&
+                       f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
+                       f.payload[1] == cc::kWireProtocolVersion &&
+                       (f.payload[2] & cc::kFieldLayerTerrain) != 0U) {
+                saw_terrain_snap = true;
             }
         }
-        return saw_toast && saw_picked;
+        return saw_toast && saw_picked && saw_terrain_snap;
     }));
 
-    // Reset world -> expect fresh WORLD_INIT binary frame with world_epoch >= 2
+    // 3D ray picking via WS pick_entity command
+    {
+        const size_t frames_before_ray = frames.size();
+        const auto ray_pick_cmd = cc::ws_encode_text(
+            "{\"cmd\":\"pick_entity\",\"ox\":256,\"oy\":256,\"oz\":300,\"dx\":0,\"dy\":0,\"dz\":-1,\"max_dist\":256}",
+            true
+        );
+        CC_CHECK(send_all(fd, ray_pick_cmd.data(), ray_pick_cmd.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = frames_before_ray; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"picked\"") != std::string::npos &&
+                        s.find("\"found\":true") != std::string::npos &&
+                        s.find("\"z\":") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+    }
+
+    // Reset world with preset + origin -> expect fresh v2 WORLD_INIT with VolcanicAtoll + AquaticOrigin
     const size_t frames_before_reset = frames.size();
     const auto reset_cmd = cc::ws_encode_text(
-        "{\"cmd\":\"reset_world\",\"seed\":101,\"initial_entities\":30,\"world_size\":512,\"grid_size\":32,\"topology\":\"bounded\"}",
+        "{\"cmd\":\"reset_world\",\"seed\":101,\"initial_entities\":30,\"world_size\":512,\"grid_size\":32,\"topology\":\"bounded\",\"preset\":\"volcanic_atoll\",\"origin\":\"aquatic\"}",
         true
     );
     CC_CHECK(send_all(fd, reset_cmd.data(), reset_cmd.size()));
     CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = frames_before_reset; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary &&
-                fs[i].payload.size() >= 8 &&
+                fs[i].payload.size() >= 104 &&
                 fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
-                fs[i].payload[2] == static_cast<uint8_t>(cc::Topology::Bounded)) {
+                fs[i].payload[1] == cc::kWireProtocolVersion &&
+                fs[i].payload[2] == static_cast<uint8_t>(cc::Topology::Bounded) &&
+                fs[i].payload[40] == static_cast<uint8_t>(cc::MapPreset::VolcanicAtoll) &&
+                fs[i].payload[41] == static_cast<uint8_t>(cc::StartOrigin::AquaticOrigin)) {
                 return true;
             }
         }
         return false;
     }));
     CC_CHECK_EQ(server.current_tick(), 0ULL);
+    const auto r_st2 = http_request(port, "GET", "/api/status");
+    CC_CHECK_EQ(r_st2.status, 200);
+    const std::string st2_body(r_st2.body.begin(), r_st2.body.end());
+    CC_CHECK(st2_body.find("\"preset\":\"volcanic_atoll\"") != std::string::npos);
+    CC_CHECK(st2_body.find("\"origin\":\"aquatic\"") != std::string::npos);
 
     // Clean WebSocket Close
     const auto close_fr = cc::ws_encode_frame(cc::WsOpcode::Close, nullptr, 0, true);

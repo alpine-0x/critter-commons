@@ -1,7 +1,17 @@
-// Deep Creature Inspector & Linear GP Bytecode Debugger UI.
-import { CELL_COLORS, CELL_NAMES } from './protocol.js';
+// Deep 3D Creature Inspector, Interactive 3D Limb-Tree Preview & GP Bytecode Debugger.
+import { BIOME_NAMES, CELL_COLORS, CELL_NAMES } from './protocol.js';
 
 const VISION_CLASS_NAMES = ['None', 'Creature', 'Spore', 'Rock', 'Food'];
+const GP_CHANNEL_NAMES = ['CPG', 'Pitch/Hop', 'Action'];
+
+function distPointToSeg2D(px, py, ax, ay, bx, by) {
+  const vx = bx - ax, vy = by - ay;
+  const wx = px - ax, wy = py - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / lenSq));
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
 
 export class CreatureInspector {
   constructor() {
@@ -23,6 +33,10 @@ export class CreatureInspector {
     this.txtEnergy = document.getElementById('txt-energy');
     this.barHp = document.getElementById('bar-hp');
     this.txtHp = document.getElementById('txt-hp');
+    this.barO2 = document.getElementById('bar-oxygen');
+    this.txtO2 = document.getElementById('txt-oxygen');
+    this.barHyd = document.getElementById('bar-hydration');
+    this.txtHyd = document.getElementById('txt-hydration');
     this.barToxin = document.getElementById('bar-toxin');
     this.txtToxin = document.getElementById('txt-toxin');
     this.barBio = document.getElementById('bar-bio');
@@ -31,6 +45,13 @@ export class CreatureInspector {
     this.anatomyCanvas = document.getElementById('anatomy-canvas');
     this.anatomyCtx = this.anatomyCanvas.getContext('2d');
     this.anatomyHitTargets = [];
+    this.hoveredSegK = -1;
+
+    // 3D interactive preview camera state
+    this.previewYaw = -0.65;
+    this.previewPitch = 0.42;
+    this._dragging = false;
+    this._lastDrag = { x: 0, y: 0 };
 
     this.activeBank = 'sensors';
     this.lastData = null;
@@ -47,15 +68,44 @@ export class CreatureInspector {
       });
     });
 
-    this.anatomyCanvas.addEventListener('mousemove', (ev) => this._onAnatomyHover(ev));
+    this.anatomyCanvas.addEventListener('pointerdown', (ev) => {
+      this._dragging = true;
+      this._lastDrag = { x: ev.clientX, y: ev.clientY };
+      this.anatomyCanvas.setPointerCapture(ev.pointerId);
+    });
+    this.anatomyCanvas.addEventListener('pointermove', (ev) => {
+      if (this._dragging) {
+        const dx = ev.clientX - this._lastDrag.x;
+        const dy = ev.clientY - this._lastDrag.y;
+        this._lastDrag = { x: ev.clientX, y: ev.clientY };
+        this.previewYaw += dx * 0.014;
+        this.previewPitch = Math.max(-1.35, Math.min(1.35, this.previewPitch + dy * 0.012));
+        if (this.lastData && this.lastData.found) {
+          this._renderAnatomy3D(this.lastData.cells || []);
+        }
+      } else {
+        this._onAnatomyHover(ev);
+      }
+    });
+    const endDrag = () => { this._dragging = false; };
+    this.anatomyCanvas.addEventListener('pointerup', endDrag);
+    this.anatomyCanvas.addEventListener('pointercancel', endDrag);
     this.anatomyCanvas.addEventListener('mouseleave', () => {
-      this.elCellHover.textContent = 'Hover a cell';
+      this._dragging = false;
+      if (this.hoveredSegK !== -1) {
+        this.hoveredSegK = -1;
+        if (this.lastData && this.lastData.found) {
+          this._renderAnatomy3D(this.lastData.cells || []);
+        }
+      }
+      this.elCellHover.textContent = 'Drag to rotate • Hover limb';
     });
   }
 
   clear(msg = null) {
     this.lastData = null;
     this.lastCodeSig = '';
+    this.hoveredSegK = -1;
     this.elBody.classList.add('hidden');
     this.elEmpty.classList.remove('hidden');
     if (msg) this.elEmpty.textContent = msg;
@@ -76,11 +126,18 @@ export class CreatureInspector {
     this.elId.textContent = String(data.id);
     this.elSpecies.textContent = `Sp ${data.species_id}`;
     this.elGen.textContent = `Gen ${data.generation}`;
-    const spd = Math.hypot(data.vx || 0, data.vy || 0);
-    this.elSub.textContent = `Age ${data.age_ticks}t • Parent #${data.parent_id} • v=${spd.toFixed(1)} • m=${data.mass.toFixed(1)}`;
+    const spd = Math.hypot(data.vx || 0, data.vy || 0, data.vz || 0);
+    const wd = data.water_depth || 0;
+    const medStr = wd > 0.5 ? `depth ${wd.toFixed(1)}` : `alt ${(-wd).toFixed(1)}`;
+    const bName = BIOME_NAMES[data.biome] || 'Unknown';
+    this.elSub.textContent = `Age ${data.age_ticks}t • v=${spd.toFixed(1)} • m=${data.mass.toFixed(1)} • ${bName} (${medStr})`;
 
     const ePct = Math.max(0, Math.min(100, (data.energy / Math.max(data.max_energy, 1e-4)) * 100));
     const hPct = Math.max(0, Math.min(100, (data.hp / Math.max(data.max_hp, 1e-4)) * 100));
+    const o2 = data.oxygen !== undefined ? data.oxygen : 1.0;
+    const hyd = data.hydration !== undefined ? data.hydration : 1.0;
+    const o2Pct = Math.max(0, Math.min(100, o2 * 100));
+    const hydPct = Math.max(0, Math.min(100, hyd * 100));
     const tPct = Math.max(0, Math.min(100, (data.toxin / 20.0) * 100));
     const bPct = Math.max(0, Math.min(100, (data.biomass / 12.0) * 100));
 
@@ -88,6 +145,14 @@ export class CreatureInspector {
     this.txtEnergy.textContent = `${data.energy.toFixed(1)}/${data.max_energy.toFixed(1)}`;
     this.barHp.style.width = `${hPct.toFixed(1)}%`;
     this.txtHp.textContent = `${data.hp.toFixed(1)}/${data.max_hp.toFixed(1)}`;
+    if (this.barO2) {
+      this.barO2.style.width = `${o2Pct.toFixed(1)}%`;
+      this.txtO2.textContent = `${o2Pct.toFixed(0)}%`;
+    }
+    if (this.barHyd) {
+      this.barHyd.style.width = `${hydPct.toFixed(1)}%`;
+      this.txtHyd.textContent = `${hydPct.toFixed(0)}%`;
+    }
     this.barToxin.style.width = `${tPct.toFixed(1)}%`;
     this.txtToxin.textContent = data.toxin.toFixed(2);
     this.barBio.style.width = `${bPct.toFixed(1)}%`;
@@ -95,9 +160,15 @@ export class CreatureInspector {
 
     // Status badges
     const badges = [];
+    const tr = data.traits || {};
+    const aq = tr.aquatic_terrestrial !== undefined ? tr.aquatic_terrestrial : 0.5;
+    if (aq < 0.33) badges.push('Aquatic (Gills)');
+    else if (aq > 0.67) badges.push('Terrestrial (Lungs)');
+    else badges.push('Amphibious');
+    if (data.limb_contact > 0.05) badges.push(`Grounded ${(data.limb_contact * 100).toFixed(0)}%`);
     if ((data.flags & 2) !== 0) badges.push('Dormant');
     if ((data.flags & 8) !== 0) badges.push('Spore');
-    if (data.latch_type === 1) badges.push('Rock Anchored');
+    if (data.latch_type === 1) badges.push('Substrate Grip');
     if (data.latch_type === 2) badges.push('Host Parasite');
     if (data.vision && data.vision.target_class > 0) {
       const cls = VISION_CLASS_NAMES[data.vision.target_class] || 'Unknown';
@@ -105,10 +176,12 @@ export class CreatureInspector {
     }
     this.elBadges.innerHTML = badges.map((b) => `<span class="tag">${b}</span>`).join('');
 
-    // Traits
-    const tr = data.traits || {};
+    // Physiology & Habitat Traits
     const dietLabel = tr.diet < 0.3 ? 'Herb' : (tr.diet < 0.65 ? 'Omni' : 'Carn');
+    const habLabel = aq < 0.33 ? 'Gills' : (aq > 0.67 ? 'Lungs' : 'Amphib');
     const items = [
+      ['Habitat', `${aq.toFixed(2)} (${habLabel})`],
+      ['Buoyancy', `${(tr.buoyancy_bias || 0).toFixed(2)}`],
       ['Diet', `${tr.diet.toFixed(2)} (${dietLabel})`],
       ['Toxin Res', `${(tr.toxin_resistance * 100).toFixed(0)}%`],
       ['Temp Pref', `${tr.temp_preference.toFixed(1)}°C`],
@@ -122,8 +195,8 @@ export class CreatureInspector {
       .map(([k, v]) => `<div class="trait-item"><span>${k}</span><span>${v}</span></div>`)
       .join('');
 
-    // Anatomy diagram
-    this._renderAnatomy(data.cells || []);
+    // 3D Rotatable Limb-Tree Anatomy Preview
+    this._renderAnatomy3D(data.cells || []);
 
     // Linear GP disassembly (only rewrite DOM if program changed)
     const gp = data.gp || { length: 0, steps: 0, end_pc: 0, code: [], regs: [] };
@@ -137,12 +210,37 @@ export class CreatureInspector {
     this._renderRegs(gp.regs || []);
   }
 
-  _renderAnatomy(cells) {
+  _project3D(x, y, z, cx, cy, scale, maxExt = 18.0) {
+    // Rotate by previewYaw around Z, then view from elevation previewPitch above horizon
+    const cyaw = Math.cos(this.previewYaw), syaw = Math.sin(this.previewYaw);
+    const cp = Math.cos(this.previewPitch), sp = Math.sin(this.previewPitch);
+
+    const rx = x * cyaw - y * syaw;
+    const ry = x * syaw + y * cyaw;
+    const rz = z;
+
+    // At pitch=0: +Z is screen UP, -Y is toward viewer. At pitch=+PI/2: top-down (+Y up, +Z toward viewer).
+    const sx3 = rx;
+    const sy3 = rz * cp + ry * sp;
+    const depth = -ry * cp + rz * sp;
+
+    // Gentle scale-invariant perspective foreshortening
+    const camDist = Math.max(48.0, maxExt * 4.5);
+    const persp = camDist / Math.max(camDist * 0.25, camDist - depth);
+    return {
+      x: cx + sx3 * scale * persp,
+      y: cy - sy3 * scale * persp,
+      depth,
+      persp,
+    };
+  }
+
+  _renderAnatomy3D(segs) {
     const canvas = this.anatomyCanvas;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(200, Math.floor(rect.width || 320));
-    const h = Math.max(140, Math.floor(rect.height || 185));
+    const h = Math.max(150, Math.floor(rect.height || 195));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -153,108 +251,174 @@ export class CreatureInspector {
     ctx.clearRect(0, 0, w, h);
     this.anatomyHitTargets = [];
 
-    if (cells.length === 0) return;
+    if (!segs || segs.length === 0) return;
 
-    // Project axial (q, r) to 2D unit hex coordinates
-    const pts = cells.map((c) => ({
-      ...c,
-      ux: c.q + 0.5 * c.r,
-      uy: 0.8660254 * c.r,
-    }));
-
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const p of pts) {
-      minX = Math.min(minX, p.ux);
-      maxX = Math.max(maxX, p.ux);
-      minY = Math.min(minY, p.uy);
-      maxY = Math.max(maxY, p.uy);
+    // Determine bounding extent across all grown segments
+    let maxExt = 5.5;
+    for (const s of segs) {
+      if (!s.grown) continue;
+      const r = Math.max(s.rx || 1, s.ry || 1);
+      const dj = Math.hypot(s.jx || 0, s.jy || 0, s.jz || 0) + r;
+      const dt = Math.hypot(s.tx || 0, s.ty || 0, s.tz || 0) + r;
+      maxExt = Math.max(maxExt, dj, dt);
     }
-    const spanX = Math.max(1.8, (maxX - minX) + 1.6);
-    const spanY = Math.max(1.8, (maxY - minY) + 1.6);
-    const scale = Math.min((w - 28) / spanX, (h - 24) / spanY, 38);
-    const cx = w * 0.5 - ((minX + maxX) * 0.5) * scale;
-    const cy = h * 0.5 - ((minY + maxY) * 0.5) * scale;
-    const rHex = scale * 0.48;
+    const cx = w * 0.5;
+    const cy = h * 0.52;
+    const scale = Math.min(w * 0.42, h * 0.42) / maxExt;
 
-    // Forward (+X) heading arrow
-    ctx.strokeStyle = 'rgba(125, 211, 252, 0.25)';
+    // Subtle 3D reference ground ring at z = -maxExt * 0.45
+    const gz = -maxExt * 0.42;
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.14)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(12, h - 12);
-    ctx.lineTo(38, h - 12);
-    ctx.lineTo(33, h - 15);
-    ctx.moveTo(38, h - 12);
-    ctx.lineTo(33, h - 9);
+    for (let i = 0; i <= 24; ++i) {
+      const a = (i / 24) * Math.PI * 2;
+      const gp = this._project3D(Math.cos(a) * maxExt * 0.9, Math.sin(a) * maxExt * 0.9, gz, cx, cy, scale, maxExt);
+      if (i === 0) ctx.moveTo(gp.x, gp.y);
+      else ctx.lineTo(gp.x, gp.y);
+    }
     ctx.stroke();
-    ctx.fillStyle = 'rgba(125, 211, 252, 0.55)';
-    ctx.font = '9px ui-monospace, monospace';
-    ctx.fillText('FWD', 42, h - 9);
 
-    for (const p of pts) {
-      const sx = cx + p.ux * scale;
-      const sy = cy + p.uy * scale;
-      this.anatomyHitTargets.push({ x: sx, y: sy, r: rHex, cell: p });
+    // Build depth-sorted draw list of 3D segments
+    const items = [];
+    for (const s of segs) {
+      if (!s.grown) continue;
+      const pJ = this._project3D(s.jx || 0, s.jy || 0, s.jz || 0, cx, cy, scale, maxExt);
+      const pT = this._project3D(s.tx || 0, s.ty || 0, s.tz || 0, cx, cy, scale, maxExt);
+      const avgDepth = 0.5 * (pJ.depth + pT.depth);
+      const avgRad = 0.5 * ((s.rx || 1.2) + (s.ry || 1.2)) * scale * 0.5 * (pJ.persp + pT.persp);
+      items.push({ seg: s, pJ, pT, avgDepth, avgRad });
+    }
+    items.sort((a, b) => a.avgDepth - b.avgDepth);
 
-      const col = CELL_COLORS[p.type] || '#94a3b8';
+    for (const it of items) {
+      const s = it.seg;
+      const col = CELL_COLORS[s.type] || '#94a3b8';
+      const hpFrac = Math.max(0, Math.min(1, (s.hp || 0) / Math.max(s.max_hp || 1, 1e-4)));
+      const isHovered = s.k === this.hoveredSegK;
+      const wPx = Math.max(3.5, it.avgRad * 1.65);
+
+      this.anatomyHitTargets.push({
+        ax: it.pJ.x, ay: it.pJ.y,
+        bx: it.pT.x, by: it.pT.y,
+        hitR: Math.max(7, wPx * 0.65),
+        seg: s,
+      });
+
+      // Outer outline / highlight
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = isHovered
+        ? '#ffffff'
+        : (hpFrac < 0.5 ? '#fb7185' : 'rgba(10, 18, 28, 0.85)');
+      ctx.lineWidth = wPx + (isHovered ? 3.5 : 2.2);
       ctx.beginPath();
-      for (let v = 0; v < 6; ++v) {
-        const ang = (Math.PI / 6) + v * (Math.PI / 3);
-        const vx = sx + Math.cos(ang) * rHex;
-        const vy = sy + Math.sin(ang) * rHex;
-        if (v === 0) ctx.moveTo(vx, vy);
-        else ctx.lineTo(vx, vy);
-      }
-      ctx.closePath();
+      ctx.moveTo(it.pJ.x, it.pJ.y);
+      ctx.lineTo(it.pT.x, it.pT.y);
+      ctx.stroke();
 
-      if (p.grown) {
-        const hpFrac = Math.max(0, Math.min(1, p.hp / Math.max(p.max_hp, 1e-4)));
-        ctx.fillStyle = col;
-        ctx.globalAlpha = 0.28 + 0.68 * hpFrac;
-        ctx.fill();
-        ctx.globalAlpha = 1.0;
-        ctx.strokeStyle = hpFrac < 0.5 ? '#fb7185' : 'rgba(240, 249, 255, 0.65)';
-        ctx.lineWidth = p.k === 0 ? 2.2 : 1.2;
-        ctx.stroke();
+      // Main colored segment body
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.35 + 0.65 * hpFrac;
+      ctx.lineWidth = wPx;
+      ctx.beginPath();
+      ctx.moveTo(it.pJ.x, it.pJ.y);
+      ctx.lineTo(it.pT.x, it.pT.y);
+      ctx.stroke();
 
-        // Orientation tick
-        const oriAng = p.ori * (Math.PI / 3);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
-        ctx.lineWidth = 1.4;
+      // Specular highlight stripe along segment spine
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx.lineWidth = Math.max(1.2, wPx * 0.25);
+      ctx.beginPath();
+      ctx.moveTo(it.pJ.x, it.pJ.y);
+      ctx.lineTo(it.pT.x, it.pT.y);
+      ctx.stroke();
+      ctx.globalAlpha = 1.0;
+
+      // Joint ball
+      ctx.fillStyle = s.k === 0 ? '#fef3c7' : '#e2e8f0';
+      ctx.beginPath();
+      ctx.arc(it.pJ.x, it.pJ.y, Math.max(2.0, wPx * 0.26), 0, Math.PI * 2);
+      ctx.fill();
+
+      // Eye pupil marker on Eye segments
+      if (s.type === 5) {
+        ctx.fillStyle = '#090d16';
         ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(sx + Math.cos(oriAng) * rHex * 0.72, sy + Math.sin(oriAng) * rHex * 0.72);
-        ctx.stroke();
-
-        // Short cell letter
-        ctx.fillStyle = '#070d14';
-        ctx.font = `bold ${Math.max(8, Math.floor(rHex * 0.62))}px ui-monospace, monospace`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        const abbrev = (CELL_NAMES[p.type] || '?').slice(0, 2).toUpperCase();
-        ctx.fillText(abbrev, sx, sy);
-      } else {
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.setLineDash([]);
+        ctx.arc(it.pT.x, it.pT.y, Math.max(2.4, wPx * 0.36), 0, Math.PI * 2);
+        ctx.fill();
       }
     }
+
+    // 3D Axis Orientation Gizmo (bottom-left: FWD +X cyan, UP +Z green)
+    const gx = 28, gy = h - 22;
+    const gLen = 16;
+    const o = this._project3D(0, 0, 0, gx, gy, 1, 20);
+    const fx = this._project3D(gLen, 0, 0, gx, gy, 1, 20);
+    const fy = this._project3D(0, gLen, 0, gx, gy, 1, 20);
+    const fz = this._project3D(0, 0, gLen, gx, gy, 1, 20);
+
+    const drawAxis = (p, color, lbl) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = '9px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lbl, p.x + (p.x - o.x) * 0.35, p.y + (p.y - o.y) * 0.35);
+    };
+    drawAxis(fx, '#38bdf8', 'FWD');
+    drawAxis(fy, '#f472b6', 'L');
+    drawAxis(fz, '#34d399', 'UP');
+
+    // Segment count summary top-right
+    const grownCnt = items.length;
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${grownCnt}/${segs.length} segs`, w - 8, 6);
   }
 
   _onAnatomyHover(ev) {
     const rect = this.anatomyCanvas.getBoundingClientRect();
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
-    for (const t of this.anatomyHitTargets) {
-      if (Math.hypot(mx - t.x, my - t.y) <= t.r) {
-        const c = t.cell;
-        const st = c.grown ? `HP ${c.hp.toFixed(1)}/${c.max_hp.toFixed(1)}` : 'Ungrown';
-        this.elCellHover.textContent = `${c.name} (${c.q},${c.r}) ${st}`;
-        return;
+
+    // Check front-most hit first (reverse of depth-sorted draw order)
+    let hit = null;
+    for (let i = this.anatomyHitTargets.length - 1; i >= 0; --i) {
+      const t = this.anatomyHitTargets[i];
+      if (distPointToSeg2D(mx, my, t.ax, t.ay, t.bx, t.by) <= t.hitR) {
+        hit = t.seg;
+        break;
       }
     }
-    this.elCellHover.textContent = 'Hover a cell';
+
+    const nextK = hit ? hit.k : -1;
+    if (nextK !== this.hoveredSegK) {
+      this.hoveredSegK = nextK;
+      if (this.lastData && this.lastData.found) {
+        this._renderAnatomy3D(this.lastData.cells || []);
+      }
+    }
+
+    if (hit) {
+      const rx = hit.rx || 0, ry = hit.ry || 0, len = hit.length || 0;
+      const flat = Math.max(rx, ry) / Math.max(Math.min(rx, ry), 0.1);
+      const shapeTag = flat > 1.6 ? 'Fin' : (len / Math.max(rx, ry, 0.1) > 2.6 ? 'Leg' : 'Body');
+      const ch = GP_CHANNEL_NAMES[hit.gp_ch || 0] || 'CPG';
+      const cpgStr = (Math.abs(hit.cpg_amp_pitch || 0) > 0.01 || Math.abs(hit.cpg_amp_yaw || 0) > 0.01)
+        ? ` CPG(${(hit.cpg_amp_pitch || 0).toFixed(2)}/${(hit.cpg_amp_yaw || 0).toFixed(2)} @${(hit.cpg_freq || 1).toFixed(1)}x ${ch})`
+        : '';
+      this.elCellHover.textContent =
+        `${hit.name}#${hit.k} HP ${hit.hp.toFixed(1)}/${hit.max_hp.toFixed(1)} ${shapeTag} ${len.toFixed(1)}×${rx.toFixed(1)}×${ry.toFixed(1)}${cpgStr}`;
+    } else {
+      this.elCellHover.textContent = 'Drag to rotate • Hover limb';
+    }
   }
 
   _renderRegs(regs) {

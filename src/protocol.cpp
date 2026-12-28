@@ -2,6 +2,7 @@
 #include "cc/net_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -11,6 +12,12 @@
 namespace cc {
 
 namespace {
+
+constexpr float kWireSegLenMax = 14.0f;
+constexpr float kWireSegRadMax = 5.5f;
+constexpr float kWireCpgFreqMax = 4.0f;
+constexpr float kWireCpgWaterScaleMax = 2.5f;
+constexpr float kWireCpgAmpMax = 1.25f;
 
 struct ByteWriter {
     std::vector<uint8_t> buf;
@@ -56,20 +63,20 @@ struct ByteWriter {
     return static_cast<uint8_t>(std::lround(t * 255.0f));
 }
 
+[[nodiscard]] inline uint16_t quant_u16(float v, float lo, float hi) noexcept {
+    if (!std::isfinite(v) || hi <= lo) {
+        return 0U;
+    }
+    const float t = std::clamp((v - lo) / (hi - lo), 0.0f, 1.0f);
+    return static_cast<uint16_t>(std::lround(t * 65535.0f));
+}
+
 [[nodiscard]] inline int8_t quant_i8(float v, float max_abs) noexcept {
     if (!std::isfinite(v) || max_abs <= 1e-6f) {
         return 0;
     }
     const float t = std::clamp(v / max_abs, -1.0f, 1.0f);
     return static_cast<int8_t>(std::lround(t * 127.0f));
-}
-
-[[nodiscard]] inline int16_t quant_coord_q32(float v) noexcept {
-    if (!std::isfinite(v)) {
-        return 0;
-    }
-    const float s = std::clamp(v * 32.0f, -32767.0f, 32767.0f);
-    return static_cast<int16_t>(std::lround(s));
 }
 
 [[nodiscard]] inline int16_t quant_angle(float a) noexcept {
@@ -90,6 +97,44 @@ struct ByteWriter {
 
 [[nodiscard]] inline double safe_num(double v) noexcept {
     return std::isfinite(v) ? v : 0.0;
+}
+
+void write_terrain_layers(ByteWriter& w, const FieldGrid& fg, float elev_max, float max_flow) noexcept {
+    const size_t n = static_cast<size_t>(fg.width()) * static_cast<size_t>(fg.height());
+    const auto& elev = fg.elevation();
+    const auto& biomes = fg.biome();
+    const auto& moist = fg.moisture();
+    const auto& rflux = fg.river_flux();
+    const auto& fvx = fg.flow_vx();
+    const auto& fvy = fg.flow_vy();
+
+    for (size_t i = 0; i < n; ++i) {
+        w.u16(quant_u16(elev[i], 0.0f, elev_max));
+    }
+    w.bytes(biomes.data(), n);
+    for (size_t i = 0; i < n; ++i) {
+        w.u8(quant_u8(moist[i], 0.0f, 1.0f));
+    }
+    for (size_t i = 0; i < n; ++i) {
+        w.u8(quant_u8(rflux[i], 0.0f, 1.0f));
+    }
+    for (size_t i = 0; i < n; ++i) {
+        w.i8(quant_i8(fvx[i], max_flow));
+    }
+    for (size_t i = 0; i < n; ++i) {
+        w.i8(quant_i8(fvy[i], max_flow));
+    }
+}
+
+[[nodiscard]] float compute_max_flow(const FieldGrid& fg) noexcept {
+    const size_t n = static_cast<size_t>(fg.width()) * static_cast<size_t>(fg.height());
+    const auto& fvx = fg.flow_vx();
+    const auto& fvy = fg.flow_vy();
+    float max_flow = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        max_flow = std::max(max_flow, std::max(std::abs(fvx[i]), std::abs(fvy[i])));
+    }
+    return (max_flow < 1e-4f) ? 1.0f : max_flow;
 }
 
 } // namespace
@@ -121,109 +166,168 @@ FrameSnapshot capture_frame_snapshot(
     const EntityPool& pool = sim.entities();
     const uint32_t n = pool.count();
     snap.entities.reserve(n);
-    snap.cells.reserve(static_cast<size_t>(n) * 4U);
+    snap.segments.reserve(static_cast<size_t>(n) * 6U);
 
     for (uint32_t i = 0; i < n; ++i) {
         const BodyBlueprint& bp = pool.blueprint[i];
         const BodyState& body = pool.body[i];
+        const ActuatorState& act = pool.actuators[i];
+        const uint8_t raw_flags = pool.flags[i];
+        const bool suppress_motion =
+            ((raw_flags & kEntityFlagDormant) != 0U) || ((raw_flags & kEntityFlagSpore) != 0U);
 
         SnapshotEntity se{};
         se.id = pool.id[i];
         se.species_id = pool.species_id[i];
         se.grown_mask = body.grown_mask;
+        se.com_x = body.com.x;
+        se.com_y = body.com.y;
+        se.com_z = body.com.z;
         se.x = pool.x[i];
         se.y = pool.y[i];
-        se.angle_q = quant_angle(pool.yaw[i]);
+        se.z = pool.z[i];
+        se.gait_phase = pool.gait_phase[i];
+        se.yaw_q = quant_angle(pool.yaw[i]);
+        se.pitch_q = quant_angle(pool.pitch[i]);
+        se.roll_q = quant_angle(pool.roll[i]);
+        se.gait_drive_i8 = suppress_motion ? int8_t{0} : quant_i8(act.gait_drive, 1.0f);
+        se.turn_i8 = suppress_motion ? int8_t{0} : quant_i8(act.turn, 1.0f);
+        se.pitch_jump_i8 = suppress_motion ? int8_t{0} : quant_i8(act.pitch_jump, 1.0f);
+        se.limb_action_i8 = suppress_motion ? int8_t{0} : quant_i8(act.limb_action, 1.0f);
         se.r = quant_u8(pool.color_r[i], 0.0f, 1.0f);
         se.g = quant_u8(pool.color_g[i], 0.0f, 1.0f);
         se.b = quant_u8(pool.color_b[i], 0.0f, 1.0f);
-        se.glow = quant_u8(pool.actuators[i].color_glow, 0.0f, 1.0f);
+        se.glow = quant_u8(act.color_glow, 0.0f, 1.0f);
 
         const uint8_t lt = static_cast<uint8_t>(pool.latch_type[i]) & 0x03U;
-        se.flags = static_cast<uint8_t>((pool.flags[i] & 0x0FU) | (lt << 4));
+        se.flags = static_cast<uint8_t>((raw_flags & 0x0FU) | (lt << 4));
         se.hp_u8 = quant_u8(pool.hp[i] / std::max(pool.max_hp[i], 1e-4f), 0.0f, 1.0f);
         se.bp_count = bp.count;
-        se.grown_count = body.grown_count;
-        const float core_rad = segment_bounding_radius(bp.segments[0]);
-        se.cell_radius_x10 = static_cast<uint8_t>(
-            std::clamp<int>(static_cast<int>(std::lround(core_rad * 10.0f)), 5, 255)
+        se.bounding_radius_x10 = static_cast<uint8_t>(
+            std::clamp<int>(static_cast<int>(std::lround(body.bounding_radius * 10.0f)), 5, 255)
         );
-        se.cell_offset = static_cast<uint32_t>(snap.cells.size());
+        se.segment_offset = static_cast<uint32_t>(snap.segments.size());
 
         uint32_t h = 2166136261U;
         h = fnv1a_32_mix(h, se.species_id);
         h = fnv1a_32_mix(h, body.grown_mask);
-        h = fnv1a_32_mix(h, static_cast<uint32_t>(bp.count) | (static_cast<uint32_t>(se.cell_radius_x10) << 8));
+        h = fnv1a_32_mix(h, static_cast<uint32_t>(bp.count) | (static_cast<uint32_t>(se.bounding_radius_x10) << 8));
+        h = fnv1a_32_mix(h, static_cast<uint32_t>(std::lround(se.com_x * 64.0f)));
+        h = fnv1a_32_mix(h, static_cast<uint32_t>(std::lround(se.com_y * 64.0f)));
+        h = fnv1a_32_mix(h, static_cast<uint32_t>(std::lround(se.com_z * 64.0f)));
 
+        std::array<int8_t, kMaxBodySegments> orig_to_emit{};
+        orig_to_emit.fill(-1);
         uint8_t emitted = 0U;
-        for (uint32_t k = 0; k < bp.count; ++k) {
+
+        const uint32_t bp_count = std::min<uint32_t>(bp.count, kMaxBodySegments);
+        for (uint32_t k = 0; k < bp_count; ++k) {
             if (!body.is_segment_grown(k)) {
                 continue;
             }
             const SegmentGene& sg = bp.segments[k];
-            const Vec3 lm = body.poses[k].local_mid();
-            const Vec3 lf = body.poses[k].local_orient.forward();
-            const float local_ang = std::atan2(lf.y, lf.x);
-            const uint8_t ori6 = static_cast<uint8_t>(
-                (static_cast<int>(std::lround(local_ang / (kTwoPi / 6.0f))) % 6 + 6) % 6
-            );
-            SnapshotCell sc{};
-            sc.lx_q = quant_coord_q32(lm.x);
-            sc.ly_q = quant_coord_q32(lm.y);
-            sc.cell_type = static_cast<uint8_t>(sg.type);
-            sc.orientation = ori6;
-            // Quantize segment HP to 16 levels in struct hash to avoid spamming struct updates on tiny regen ticks.
+            int8_t compact_parent = -1;
+            if (k > 0U) {
+                if (sg.parent_idx < 0 || static_cast<uint32_t>(sg.parent_idx) >= k) {
+                    continue;
+                }
+                compact_parent = orig_to_emit[static_cast<uint32_t>(sg.parent_idx)];
+                if (compact_parent < 0) {
+                    continue;
+                }
+            }
+
             const uint8_t hp_u8 = quant_u8(body.segment_hp[k] / std::max(segment_max_hp(sg), 1e-4f), 0.0f, 1.0f);
-            sc.hp_u8 = hp_u8;
-            sc.param = sg.param;
-            snap.cells.push_back(sc);
+
+            SnapshotSegment ss{};
+            ss.parent_idx = compact_parent;
+            ss.organ_type = static_cast<uint8_t>(sg.type);
+            ss.side = body.segment_side[k];
+            ss.gp_channel = sg.gp_channel;
+            ss.hp_u8 = hp_u8;
+            ss.param = sg.param;
+            ss.attach_u_u8 = quant_u8(sg.attach_u, 0.0f, 1.0f);
+            ss.length_u8 = quant_u8(sg.length, 0.0f, kWireSegLenMax);
+            ss.rx_u8 = quant_u8(sg.radius_x, 0.0f, kWireSegRadMax);
+            ss.ry_u8 = quant_u8(sg.radius_y, 0.0f, kWireSegRadMax);
+            ss.cpg_freq_u8 = quant_u8(sg.cpg_freq_mult, 0.0f, kWireCpgFreqMax);
+            ss.cpg_water_scale_u8 = quant_u8(sg.cpg_water_scale, 0.0f, kWireCpgWaterScaleMax);
+            ss.attach_yaw_q = quant_angle(sg.attach_yaw);
+            ss.attach_pitch_q = quant_angle(sg.attach_pitch);
+            ss.rest_yaw_q = quant_angle(sg.rest_yaw);
+            ss.rest_pitch_q = quant_angle(sg.rest_pitch);
+            ss.cpg_amp_pitch_i8 = quant_i8(sg.cpg_amp_pitch, kWireCpgAmpMax);
+            ss.cpg_amp_yaw_i8 = quant_i8(sg.cpg_amp_yaw, kWireCpgAmpMax);
+            ss.cpg_phase_q = quant_angle(sg.cpg_phase);
+
+            orig_to_emit[k] = static_cast<int8_t>(emitted);
+            snap.segments.push_back(ss);
             ++emitted;
 
-            const uint32_t packed_xy = (static_cast<uint32_t>(static_cast<uint16_t>(sc.lx_q)) << 16) |
-                                       static_cast<uint32_t>(static_cast<uint16_t>(sc.ly_q));
-            const uint32_t packed_meta = static_cast<uint32_t>(sc.cell_type) |
-                                         (static_cast<uint32_t>(sc.orientation) << 8) |
-                                         (static_cast<uint32_t>(hp_u8 >> 4) << 16) |
-                                         (static_cast<uint32_t>(sc.param) << 24);
-            h = fnv1a_32_mix(h, packed_xy);
-            h = fnv1a_32_mix(h, packed_meta);
+            // Hash segment topology, geometry, CPG, and coarse HP (16 levels to avoid regen spam).
+            const uint32_t w0 = static_cast<uint32_t>(static_cast<uint8_t>(ss.parent_idx)) |
+                                (static_cast<uint32_t>(ss.organ_type) << 8) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(ss.side)) << 16) |
+                                (static_cast<uint32_t>(ss.gp_channel) << 24);
+            const uint32_t w1 = static_cast<uint32_t>(hp_u8 >> 4) |
+                                (static_cast<uint32_t>(ss.param) << 8) |
+                                (static_cast<uint32_t>(ss.attach_u_u8) << 16) |
+                                (static_cast<uint32_t>(ss.length_u8) << 24);
+            const uint32_t w2 = static_cast<uint32_t>(ss.rx_u8) |
+                                (static_cast<uint32_t>(ss.ry_u8) << 8) |
+                                (static_cast<uint32_t>(ss.cpg_freq_u8) << 16) |
+                                (static_cast<uint32_t>(ss.cpg_water_scale_u8) << 24);
+            const uint32_t w3 = static_cast<uint32_t>(static_cast<uint16_t>(ss.attach_yaw_q)) |
+                                (static_cast<uint32_t>(static_cast<uint16_t>(ss.attach_pitch_q)) << 16);
+            const uint32_t w4 = static_cast<uint32_t>(static_cast<uint16_t>(ss.rest_yaw_q)) |
+                                (static_cast<uint32_t>(static_cast<uint16_t>(ss.rest_pitch_q)) << 16);
+            const uint32_t w5 = static_cast<uint32_t>(static_cast<uint8_t>(ss.cpg_amp_pitch_i8)) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(ss.cpg_amp_yaw_i8)) << 8) |
+                                (static_cast<uint32_t>(static_cast<uint16_t>(ss.cpg_phase_q)) << 16);
+            h = fnv1a_32_mix(h, w0);
+            h = fnv1a_32_mix(h, w1);
+            h = fnv1a_32_mix(h, w2);
+            h = fnv1a_32_mix(h, w3);
+            h = fnv1a_32_mix(h, w4);
+            h = fnv1a_32_mix(h, w5);
         }
+
         se.grown_count = emitted;
         se.struct_hash = h;
         snap.entities.push_back(se);
 
         if (pool.latch_type[i] != LatchType::None) {
-            const float cos_a = std::cos(pool.yaw[i]);
-            const float sin_a = std::sin(pool.yaw[i]);
             const uint8_t lcell = pool.latch_local_cell[i];
-            float ax = pool.x[i];
-            float ay = pool.y[i];
+            Vec3 a_pos{pool.x[i], pool.y[i], pool.z[i]};
             if (lcell < bp.count && body.is_segment_grown(lcell)) {
-                const Vec3 lm = body.poses[lcell].local_mid();
-                const Vec2 off = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
-                ax += off.x;
-                ay += off.y;
+                if (body.poses_valid) {
+                    a_pos = body.poses[lcell].mid_pos();
+                } else {
+                    const Quat q = Quat::from_euler_yxz(pool.yaw[i], pool.pitch[i], pool.roll[i]);
+                    a_pos += q.rotate_vec(body.poses[lcell].local_mid());
+                }
             }
-            float bx = pool.latch_anchor_x[i];
-            float by = pool.latch_anchor_y[i];
+            Vec3 b_pos{pool.latch_anchor_x[i], pool.latch_anchor_y[i], pool.latch_anchor_z[i]};
             if (pool.latch_type[i] == LatchType::Host) {
                 const uint32_t host_idx = pool.resolve_dense(pool.latch_target[i]);
                 if (host_idx != EntityHandle::kInvalidSlot) {
                     const uint8_t hcell = pool.latch_host_cell[i];
-                    bx = pool.x[host_idx];
-                    by = pool.y[host_idx];
+                    b_pos = {pool.x[host_idx], pool.y[host_idx], pool.z[host_idx]};
                     if (hcell < pool.blueprint[host_idx].count && pool.body[host_idx].is_segment_grown(hcell)) {
-                        const float hcos = std::cos(pool.yaw[host_idx]);
-                        const float hsin = std::sin(pool.yaw[host_idx]);
-                        const Vec3 hlm = pool.body[host_idx].poses[hcell].local_mid();
-                        const Vec2 hoff = local_to_world_offset(hlm.x, hlm.y, hcos, hsin);
-                        bx += hoff.x;
-                        by += hoff.y;
+                        if (pool.body[host_idx].poses_valid) {
+                            b_pos = pool.body[host_idx].poses[hcell].mid_pos();
+                        } else {
+                            const Quat hq = Quat::from_euler_yxz(
+                                pool.yaw[host_idx], pool.pitch[host_idx], pool.roll[host_idx]
+                            );
+                            b_pos += hq.rotate_vec(pool.body[host_idx].poses[hcell].local_mid());
+                        }
                     }
                 }
             }
             snap.latches.push_back(SnapshotLatch{
-                pool.id[i], ax, ay, bx, by, static_cast<uint8_t>(pool.latch_type[i])
+                pool.id[i], a_pos.x, a_pos.y, a_pos.z, b_pos.x, b_pos.y, b_pos.z,
+                static_cast<uint8_t>(pool.latch_type[i])
             });
         }
     }
@@ -254,13 +358,19 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
                               (static_cast<uint32_t>(se.g) << 8) |
                               (static_cast<uint32_t>(se.b) << 16) |
                               (static_cast<uint32_t>(se.glow) << 24);
+        const uint32_t act = static_cast<uint32_t>(static_cast<uint8_t>(se.gait_drive_i8)) |
+                             (static_cast<uint32_t>(static_cast<uint8_t>(se.turn_i8)) << 8) |
+                             (static_cast<uint32_t>(static_cast<uint8_t>(se.pitch_jump_i8)) << 16) |
+                             (static_cast<uint32_t>(static_cast<uint8_t>(se.limb_action_i8)) << 24);
 
         auto it = known_.find(se.id);
         if (it == known_.end()) {
             struct_indices.push_back(idx);
             kin_indices.push_back(idx);
             known_.emplace(se.id, ClientTrackedEntity{
-                se.struct_hash, se.x, se.y, se.angle_q, rgba, se.flags, se.hp_u8, seq
+                se.struct_hash, se.x, se.y, se.z, se.gait_phase,
+                se.yaw_q, se.pitch_q, se.roll_q,
+                act, rgba, se.flags, se.hp_u8, seq
             });
         } else {
             ClientTrackedEntity& tr = it->second;
@@ -273,7 +383,12 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
                 is_keyframe ||
                 std::abs(tr.x - se.x) > 0.02f ||
                 std::abs(tr.y - se.y) > 0.02f ||
-                std::abs(static_cast<int>(tr.angle_q) - static_cast<int>(se.angle_q)) > 12 ||
+                std::abs(tr.z - se.z) > 0.02f ||
+                std::abs(tr.gait_phase - se.gait_phase) > 0.015f ||
+                std::abs(static_cast<int>(tr.yaw_q) - static_cast<int>(se.yaw_q)) > 12 ||
+                std::abs(static_cast<int>(tr.pitch_q) - static_cast<int>(se.pitch_q)) > 12 ||
+                std::abs(static_cast<int>(tr.roll_q) - static_cast<int>(se.roll_q)) > 12 ||
+                tr.act_packed != act ||
                 tr.rgba_packed != rgba ||
                 tr.flags != se.flags ||
                 tr.hp_u8 != se.hp_u8;
@@ -281,7 +396,12 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
                 kin_indices.push_back(idx);
                 tr.x = se.x;
                 tr.y = se.y;
-                tr.angle_q = se.angle_q;
+                tr.z = se.z;
+                tr.gait_phase = se.gait_phase;
+                tr.yaw_q = se.yaw_q;
+                tr.pitch_q = se.pitch_q;
+                tr.roll_q = se.roll_q;
+                tr.act_packed = act;
                 tr.rgba_packed = rgba;
                 tr.flags = se.flags;
                 tr.hp_u8 = se.hp_u8;
@@ -302,14 +422,14 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
 
     size_t struct_bytes = 0;
     for (uint32_t idx : struct_indices) {
-        struct_bytes += 16U + static_cast<size_t>(snap.entities[idx].grown_count) * 8U;
+        struct_bytes += 28U + static_cast<size_t>(snap.entities[idx].grown_count) * 24U;
     }
     const size_t total_size =
         4U + 40U +
         4U + removed_ids.size() * 8U +
         4U + struct_bytes +
-        4U + kin_indices.size() * 24U +
-        4U + snap.latches.size() * 25U;
+        4U + kin_indices.size() * 40U +
+        4U + snap.latches.size() * 33U;
 
     ByteWriter w(total_size);
 
@@ -335,40 +455,64 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
     w.f32(snap.season_phase);
     w.u32(static_cast<uint32_t>(snap.entities.size()));
 
-    // Section A: Removed IDs
+    // Section A: Removed IDs (8 bytes each)
     w.u32(static_cast<uint32_t>(removed_ids.size()));
     for (uint64_t rid : removed_ids) {
         w.u64(rid);
     }
 
-    // Section B: Added / Structurally Changed Entities
+    // Section B: Added / Structurally Changed Entities (28 bytes + 24 bytes/segment)
     w.u32(static_cast<uint32_t>(struct_indices.size()));
     for (uint32_t idx : struct_indices) {
         const SnapshotEntity& se = snap.entities[idx];
         w.u64(se.id);
         w.u32(se.species_id);
+        w.f32(se.com_x);
+        w.f32(se.com_y);
+        w.f32(se.com_z);
         w.u8(se.grown_count);
-        w.u8(se.cell_radius_x10);
-        w.u16(0U); // padding / alignment
-        for (uint32_t c = 0; c < se.grown_count; ++c) {
-            const SnapshotCell& sc = snap.cells[se.cell_offset + c];
-            w.i16(sc.lx_q);
-            w.i16(sc.ly_q);
-            w.u8(sc.cell_type);
-            w.u8(sc.orientation);
-            w.u8(sc.hp_u8);
-            w.u8(sc.param);
+        w.u8(se.bounding_radius_x10);
+        w.u16(0U); // reserved / alignment
+        for (uint32_t s = 0; s < se.grown_count; ++s) {
+            const SnapshotSegment& ss = snap.segments[se.segment_offset + s];
+            w.i8(ss.parent_idx);
+            w.u8(ss.organ_type);
+            w.i8(ss.side);
+            w.u8(ss.gp_channel);
+            w.u8(ss.hp_u8);
+            w.u8(ss.param);
+            w.u8(ss.attach_u_u8);
+            w.u8(ss.length_u8);
+            w.u8(ss.rx_u8);
+            w.u8(ss.ry_u8);
+            w.u8(ss.cpg_freq_u8);
+            w.u8(ss.cpg_water_scale_u8);
+            w.i16(ss.attach_yaw_q);
+            w.i16(ss.attach_pitch_q);
+            w.i16(ss.rest_yaw_q);
+            w.i16(ss.rest_pitch_q);
+            w.i8(ss.cpg_amp_pitch_i8);
+            w.i8(ss.cpg_amp_yaw_i8);
+            w.i16(ss.cpg_phase_q);
         }
     }
 
-    // Section C: Kinematic / Visual State Updates (24 bytes each)
+    // Section C: 3D Kinematic & Visual Updates (40 bytes each)
     w.u32(static_cast<uint32_t>(kin_indices.size()));
     for (uint32_t idx : kin_indices) {
         const SnapshotEntity& se = snap.entities[idx];
         w.u64(se.id);
         w.f32(se.x);
         w.f32(se.y);
-        w.i16(se.angle_q);
+        w.f32(se.z);
+        w.f32(se.gait_phase);
+        w.i16(se.yaw_q);
+        w.i16(se.pitch_q);
+        w.i16(se.roll_q);
+        w.i8(se.gait_drive_i8);
+        w.i8(se.turn_i8);
+        w.i8(se.pitch_jump_i8);
+        w.i8(se.limb_action_i8);
         w.u8(se.r);
         w.u8(se.g);
         w.u8(se.b);
@@ -377,14 +521,16 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         w.u8(se.hp_u8);
     }
 
-    // Section D: Active Latch Tethers (25 bytes each)
+    // Section D: Active 3D Latch Tethers (33 bytes each)
     w.u32(static_cast<uint32_t>(snap.latches.size()));
     for (const SnapshotLatch& l : snap.latches) {
         w.u64(l.id);
         w.f32(l.ax);
         w.f32(l.ay);
+        w.f32(l.az);
         w.f32(l.bx);
         w.f32(l.by);
+        w.f32(l.bz);
         w.u8(l.latch_type);
     }
 
@@ -397,18 +543,11 @@ std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epo
     const uint32_t gw = fg.width();
     const uint32_t gh = fg.height();
     const size_t n = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+    const float max_flow = compute_max_flow(fg);
+    const float elev_max = std::max(cfg.terrain_height_scale, 1e-4f);
 
-    float max_flow = 0.0f;
-    const auto& fvx = fg.flow_vx();
-    const auto& fvy = fg.flow_vy();
-    for (size_t i = 0; i < n; ++i) {
-        max_flow = std::max(max_flow, std::max(std::abs(fvx[i]), std::abs(fvy[i])));
-    }
-    if (max_flow < 1e-4f) {
-        max_flow = 1.0f;
-    }
-
-    ByteWriter w(92U + n * 4U);
+    // 104-byte header + 7 * n bytes terrain payload (u16 height + u8 biome + u8 moisture + u8 river_flux + i8 flow_vx + i8 flow_vy).
+    ByteWriter w(104U + n * 7U);
 
     // 4-byte common header
     w.u8(static_cast<uint8_t>(WireMsgType::WorldInit));
@@ -419,43 +558,34 @@ std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epo
         (cfg.enable_reproduction ? 2U : 0U);
     w.u8(cfg_flags);
 
-    w.u32(world_epoch);
-    w.u64(cfg.seed);
-    w.f32(cfg.world_width);
-    w.f32(cfg.world_height);
-    w.u32(gw);
-    w.u32(gh);
-    w.f32(cfg.hex_cell_radius);
-    w.f32(cfg.eye_vision_range);
-    w.f32(cfg.eye_half_fov);
-    w.f32(cfg.base_temperature);
-    w.f32(cfg.temp_season_amp);
-    w.f32(cfg.temp_day_amp);
-    w.f32(cfg.plant_growth_rate);
-    w.f32(cfg.plant_carrying_capacity);
-    w.f32(cfg.current_strength);
-    w.f32(cfg.mutation_rate_scale);
-    w.u32(cfg.abiogenesis_floor);
-    w.u32(cfg.max_entities);
-    w.u32(static_cast<uint32_t>(cfg.day_length_ticks));
-    w.u32(static_cast<uint32_t>(cfg.season_length_ticks));
-    w.f32(max_flow);
+    w.u32(world_epoch);                              // [4..7]
+    w.u64(cfg.seed);                                 // [8..15]
+    w.f32(cfg.world_width);                          // [16..19]
+    w.f32(cfg.world_height);                         // [20..23]
+    w.u32(gw);                                       // [24..27]
+    w.u32(gh);                                       // [28..31]
+    w.f32(cfg.sea_level);                            // [32..35]
+    w.f32(cfg.terrain_height_scale);                 // [36..39]
+    w.u8(static_cast<uint8_t>(cfg.map_preset));      // [40]
+    w.u8(static_cast<uint8_t>(cfg.start_origin));    // [41]
+    w.u16(0U);                                       // [42..43]
+    w.f32(cfg.eye_vision_range);                     // [44..47]
+    w.f32(cfg.eye_half_fov);                         // [48..51]
+    w.f32(cfg.base_temperature);                     // [52..55]
+    w.f32(cfg.temp_season_amp);                      // [56..59]
+    w.f32(cfg.temp_day_amp);                         // [60..63]
+    w.f32(cfg.plant_growth_rate);                    // [64..67]
+    w.f32(cfg.plant_carrying_capacity);              // [68..71]
+    w.f32(cfg.current_strength);                     // [72..75]
+    w.f32(cfg.mutation_rate_scale);                  // [76..79]
+    w.u32(cfg.abiogenesis_floor);                    // [80..83]
+    w.u32(cfg.max_entities);                         // [84..87]
+    w.u32(static_cast<uint32_t>(cfg.day_length_ticks));    // [88..91]
+    w.u32(static_cast<uint32_t>(cfg.season_length_ticks)); // [92..95]
+    w.f32(max_flow);                                 // [96..99]
+    w.u32(0U);                                       // [100..103]
 
-    // Static / terrain grid arrays: rock_mask[n], elevation_u8[n], flow_vx_i8[n], flow_vy_i8[n]
-    const auto& rocks = fg.rock_mask();
-    const auto& elev = fg.elevation();
-    w.bytes(rocks.data(), n);
-    const float elev_max = std::max(cfg.terrain_height_scale, 1e-4f);
-    for (size_t i = 0; i < n; ++i) {
-        w.u8(quant_u8(elev[i], 0.0f, elev_max));
-    }
-    for (size_t i = 0; i < n; ++i) {
-        w.i8(quant_i8(fvx[i], max_flow));
-    }
-    for (size_t i = 0; i < n; ++i) {
-        w.i8(quant_i8(fvy[i], max_flow));
-    }
-
+    write_terrain_layers(w, fg, elev_max, max_flow);
     return std::move(w.buf);
 }
 
@@ -473,7 +603,7 @@ std::vector<uint8_t> encode_field_snapshot(const Simulation& sim, uint8_t layer_
         }
     }
     if ((layer_mask & kFieldLayerTerrain) != 0U) {
-        total += 4U + 4U * n;
+        total += 4U + 7U * n;
     }
 
     ByteWriter w(total);
@@ -519,29 +649,10 @@ std::vector<uint8_t> encode_field_snapshot(const Simulation& sim, uint8_t layer_
         }
     }
     if ((layer_mask & kFieldLayerTerrain) != 0U) {
-        float max_flow = 0.0f;
-        const auto& fvx = fg.flow_vx();
-        const auto& fvy = fg.flow_vy();
-        for (size_t i = 0; i < n; ++i) {
-            max_flow = std::max(max_flow, std::max(std::abs(fvx[i]), std::abs(fvy[i])));
-        }
-        if (max_flow < 1e-4f) {
-            max_flow = 1.0f;
-        }
-        w.f32(max_flow);
-        const auto& rocks = fg.rock_mask();
-        const auto& elev = fg.elevation();
-        w.bytes(rocks.data(), n);
+        const float max_flow = compute_max_flow(fg);
         const float elev_max = std::max(cfg.terrain_height_scale, 1e-4f);
-        for (size_t i = 0; i < n; ++i) {
-            w.u8(quant_u8(elev[i], 0.0f, elev_max));
-        }
-        for (size_t i = 0; i < n; ++i) {
-            w.i8(quant_i8(fvx[i], max_flow));
-        }
-        for (size_t i = 0; i < n; ++i) {
-            w.i8(quant_i8(fvy[i], max_flow));
-        }
+        w.f32(max_flow);
+        write_terrain_layers(w, fg, elev_max, max_flow);
     }
 
     return std::move(w.buf);
@@ -564,6 +675,9 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     GpVmDebugState dbg{};
     (void)sim.evaluate_entity_gp_debug(idx, dbg);
 
+    const float water_depth = sim.fields().sample_water_depth(pool.x[idx], pool.y[idx]);
+    const BiomeType biome = sim.fields().sample_biome(pool.x[idx], pool.y[idx]);
+
     std::ostringstream os;
     os << std::fixed << std::setprecision(4);
     os << "{\"type\":\"inspector\",\"found\":true,\"tick\":" << sim.tick()
@@ -582,8 +696,13 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"vy\":" << safe_num(pool.vy[idx])
        << ",\"vz\":" << safe_num(pool.vz[idx])
        << ",\"omega\":" << safe_num(pool.omega_yaw[idx])
+       << ",\"gait_phase\":" << safe_num(pool.gait_phase[idx])
+       << ",\"limb_contact\":" << safe_num(pool.limb_contact_frac[idx])
+       << ",\"water_depth\":" << safe_num(water_depth)
+       << ",\"biome\":" << static_cast<uint32_t>(biome)
        << ",\"mass\":" << safe_num(pool.mass[idx])
        << ",\"radius\":" << safe_num(pool.radius[idx])
+       << ",\"com\":[" << safe_num(body.com.x) << "," << safe_num(body.com.y) << "," << safe_num(body.com.z) << "]"
        << ",\"energy\":" << safe_num(pool.energy[idx])
        << ",\"max_energy\":" << safe_num(pool.max_energy[idx])
        << ",\"hp\":" << safe_num(pool.hp[idx])
@@ -614,16 +733,37 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     for (uint32_t k = 0; k < bp.count; ++k) {
         if (k > 0) os << ",";
         const SegmentGene& sg = bp.segments[k];
-        const Vec3 lm = body.poses[k].local_mid();
+        const SegmentPose& pose = body.poses[k];
+        const Vec3 lj = pose.local_joint;
+        const Vec3 lt = pose.local_tip;
+        const Vec3 lm = pose.local_mid();
         const bool grown = body.is_segment_grown(k);
         os << "{\"k\":" << k
            << ",\"parent\":" << static_cast<int>(sg.parent_idx)
+           << ",\"side\":" << static_cast<int>(body.segment_side[k])
+           << ",\"jx\":" << safe_num(lj.x)
+           << ",\"jy\":" << safe_num(lj.y)
+           << ",\"jz\":" << safe_num(lj.z)
+           << ",\"tx\":" << safe_num(lt.x)
+           << ",\"ty\":" << safe_num(lt.y)
+           << ",\"tz\":" << safe_num(lt.z)
            << ",\"lx\":" << safe_num(lm.x)
            << ",\"ly\":" << safe_num(lm.y)
            << ",\"lz\":" << safe_num(lm.z)
+           << ",\"attach_u\":" << safe_num(sg.attach_u)
+           << ",\"attach_yaw\":" << safe_num(sg.attach_yaw)
+           << ",\"attach_pitch\":" << safe_num(sg.attach_pitch)
            << ",\"length\":" << safe_num(sg.length)
            << ",\"rx\":" << safe_num(sg.radius_x)
            << ",\"ry\":" << safe_num(sg.radius_y)
+           << ",\"rest_pitch\":" << safe_num(sg.rest_pitch)
+           << ",\"rest_yaw\":" << safe_num(sg.rest_yaw)
+           << ",\"cpg_amp_pitch\":" << safe_num(sg.cpg_amp_pitch)
+           << ",\"cpg_amp_yaw\":" << safe_num(sg.cpg_amp_yaw)
+           << ",\"cpg_freq\":" << safe_num(sg.cpg_freq_mult)
+           << ",\"cpg_phase\":" << safe_num(sg.cpg_phase)
+           << ",\"cpg_water_scale\":" << safe_num(sg.cpg_water_scale)
+           << ",\"gp_ch\":" << static_cast<uint32_t>(sg.gp_channel)
            << ",\"type\":" << static_cast<uint32_t>(sg.type)
            << ",\"name\":\"" << organ_type_name(sg.type) << "\""
            << ",\"param\":" << static_cast<uint32_t>(sg.param)
@@ -633,9 +773,9 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     }
     os << "]";
 
-    // Vision geometry & reading
-    const float cos_a = std::cos(pool.yaw[idx]);
-    const float sin_a = std::sin(pool.yaw[idx]);
+    // 3D Vision geometry & reading
+    const Quat q_root = Quat::from_euler_yxz(pool.yaw[idx], pool.pitch[idx], pool.roll[idx]);
+    const Vec3 root_pos{pool.x[idx], pool.y[idx], pool.z[idx]};
     const bool is_dormant = (pool.flags[idx] & kEntityFlagDormant) != 0U;
     const float max_range = sim.config().eye_vision_range * (is_dormant ? 0.25f : 1.0f);
     uint64_t target_id = 0ULL;
@@ -663,12 +803,18 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
         }
         if (!first_eye) os << ",";
         first_eye = false;
-        const Vec3 lm = body.poses[k].local_mid();
-        const Vec3 lf = body.poses[k].local_orient.forward();
-        const Vec2 woff = local_to_world_offset(lm.x, lm.y, cos_a, sin_a);
-        const Vec2 wdir = local_to_world_offset(lf.x, lf.y, cos_a, sin_a);
-        os << "{\"x\":" << safe_num(pool.x[idx] + woff.x)
-           << ",\"y\":" << safe_num(pool.y[idx] + woff.y)
+        const Vec3 wpos = body.poses_valid
+            ? body.poses[k].mid_pos()
+            : (root_pos + q_root.rotate_vec(body.poses[k].local_mid()));
+        const Vec3 wdir = body.poses_valid
+            ? body.poses[k].world_orient.forward()
+            : (q_root * body.poses[k].local_orient).forward();
+        os << "{\"x\":" << safe_num(wpos.x)
+           << ",\"y\":" << safe_num(wpos.y)
+           << ",\"z\":" << safe_num(wpos.z)
+           << ",\"dx\":" << safe_num(wdir.x)
+           << ",\"dy\":" << safe_num(wdir.y)
+           << ",\"dz\":" << safe_num(wdir.z)
            << ",\"angle\":" << safe_num(std::atan2(wdir.y, wdir.x)) << "}";
     }
     os << "]}";
@@ -738,10 +884,17 @@ std::string encode_analytics_json(
        << ",\"mean_temp_pref\":" << safe_num(st.mean_temp_preference)
        << ",\"mean_mating\":" << safe_num(st.mean_mating_preference)
        << ",\"mean_cells\":" << safe_num(st.mean_cells_per_entity)
+       << ",\"mean_o2\":" << safe_num(st.mean_oxygen)
+       << ",\"mean_hyd\":" << safe_num(st.mean_hydration)
+       << ",\"mean_aq_terr\":" << safe_num(st.mean_aquatic_terrestrial)
        << ",\"sun\":" << safe_num(st.global_sunlight)
        << ",\"temp_off\":" << safe_num(st.global_temp_offset)
        << ",\"day_phase\":" << safe_num(st.day_phase)
        << ",\"season_phase\":" << safe_num(st.season_phase)
+       << ",\"habitat\":["
+       << st.habitat_aquatic << ","
+       << st.habitat_amphibious << ","
+       << st.habitat_terrestrial << "]"
        << ",\"trophic\":["
        << st.trophic_autotrophs << ","
        << st.trophic_herbivores << ","
@@ -802,6 +955,7 @@ std::string encode_phylogeny_json(const Simulation& sim, uint32_t max_clades) {
            << ",\"cells\":" << static_cast<uint32_t>(r.representative.blueprint.count)
            << ",\"gp\":" << static_cast<uint32_t>(r.representative.program.length)
            << ",\"diet\":" << safe_num(tr.diet)
+           << ",\"aq_terr\":" << safe_num(tr.aquatic_terrestrial)
            << ",\"rgb\":[" << safe_num(tr.base_r) << "," << safe_num(tr.base_g) << "," << safe_num(tr.base_b) << "]}";
     }
     os << "]}";

@@ -142,6 +142,48 @@ bool parse_u64_str(const std::string& s, uint64_t& out) {
     return true;
 }
 
+const char* preset_to_str(MapPreset p) noexcept {
+    switch (p) {
+        case MapPreset::Archipelago: return "archipelago";
+        case MapPreset::RiverDelta: return "river_delta";
+        case MapPreset::VolcanicAtoll: return "volcanic_atoll";
+        case MapPreset::AlpineLakes: return "alpine_lakes";
+        case MapPreset::CanyonOasis: return "canyon_oasis";
+    }
+    return "archipelago";
+}
+
+const char* origin_to_str(StartOrigin o) noexcept {
+    switch (o) {
+        case StartOrigin::MultiHabitat: return "multi";
+        case StartOrigin::AquaticOrigin: return "aquatic";
+    }
+    return "multi";
+}
+
+bool parse_map_preset_str(const std::string& raw, MapPreset& out) noexcept {
+    const std::string s = ascii_lower(raw);
+    if (s == "archipelago" || s == "0") { out = MapPreset::Archipelago; return true; }
+    if (s == "river_delta" || s == "riverdelta" || s == "1") { out = MapPreset::RiverDelta; return true; }
+    if (s == "volcanic_atoll" || s == "volcanicatoll" || s == "2") { out = MapPreset::VolcanicAtoll; return true; }
+    if (s == "alpine_lakes" || s == "alpinelakes" || s == "3") { out = MapPreset::AlpineLakes; return true; }
+    if (s == "canyon_oasis" || s == "canyonoasis" || s == "4") { out = MapPreset::CanyonOasis; return true; }
+    return false;
+}
+
+bool parse_start_origin_str(const std::string& raw, StartOrigin& out) noexcept {
+    const std::string s = ascii_lower(raw);
+    if (s == "multi" || s == "multi_habitat" || s == "multihabitat" || s == "0") {
+        out = StartOrigin::MultiHabitat;
+        return true;
+    }
+    if (s == "aquatic" || s == "aquatic_origin" || s == "aquaticorigin" || s == "1") {
+        out = StartOrigin::AquaticOrigin;
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 SimServer::SimServer(std::unique_ptr<Simulation> sim, const ServerConfig& server_cfg)
@@ -298,6 +340,10 @@ std::string SimServer::build_status_json() {
        << ",\"grid_width\":" << cfg.grid_width
        << ",\"grid_height\":" << cfg.grid_height
        << ",\"topology\":\"" << (cfg.topology == Topology::Toroidal ? "toroidal" : "bounded") << "\""
+       << ",\"preset\":\"" << preset_to_str(cfg.map_preset) << "\""
+       << ",\"origin\":\"" << origin_to_str(cfg.start_origin) << "\""
+       << ",\"sea_level\":" << cfg.sea_level
+       << ",\"terrain_height_scale\":" << cfg.terrain_height_scale
        << "}";
     return os.str();
 }
@@ -385,19 +431,44 @@ void SimServer::process_command_locked(
             }
         }
     } else if (action == "pick_entity") {
-        double wx = 0.0, wy = 0.0, max_d = 32.0;
-        if (get_json_num(obj, "x", wx) && get_json_num(obj, "y", wy)) {
-            (void)get_json_num(obj, "max_dist", max_d);
-            const uint32_t idx = sim_->pick_entity_at(
-                static_cast<float>(wx), static_cast<float>(wy), static_cast<float>(std::clamp(max_d, 4.0, 256.0))
+        double max_d = 32.0;
+        (void)get_json_num(obj, "max_dist", max_d);
+        const float clamped_d = static_cast<float>(std::clamp(max_d, 4.0, 256.0));
+        uint32_t idx = EntityHandle::kInvalidSlot;
+        bool valid_query = false;
+
+        double ox = 0.0, oy = 0.0, oz = 0.0, dx = 0.0, dy = 0.0, dz = 0.0;
+        double wx = 0.0, wy = 0.0, wz = 0.0;
+        if (get_json_num(obj, "ox", ox) && get_json_num(obj, "oy", oy) && get_json_num(obj, "oz", oz) &&
+            get_json_num(obj, "dx", dx) && get_json_num(obj, "dy", dy) && get_json_num(obj, "dz", dz)) {
+            valid_query = true;
+            idx = sim_->pick_entity_ray(
+                Vec3{static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(oz)},
+                Vec3{static_cast<float>(dx), static_cast<float>(dy), static_cast<float>(dz)},
+                clamped_d
             );
+        } else if (get_json_num(obj, "x", wx) && get_json_num(obj, "y", wy)) {
+            valid_query = true;
+            if (get_json_num(obj, "z", wz)) {
+                idx = sim_->pick_entity_at_3d(
+                    static_cast<float>(wx), static_cast<float>(wy), static_cast<float>(wz), clamped_d
+                );
+            } else {
+                idx = sim_->pick_entity_at(
+                    static_cast<float>(wx), static_cast<float>(wy), clamped_d
+                );
+            }
+        }
+
+        if (valid_query) {
             if (idx != EntityHandle::kInvalidSlot) {
                 const uint64_t id = sim_->entities().id[idx];
                 client_selected_entity_[cmd.client_id] = id;
                 std::ostringstream os;
                 os << "{\"type\":\"picked\",\"found\":true,\"id\":" << id
                    << ",\"x\":" << sim_->entities().x[idx]
-                   << ",\"y\":" << sim_->entities().y[idx] << "}";
+                   << ",\"y\":" << sim_->entities().y[idx]
+                   << ",\"z\":" << sim_->entities().z[idx] << "}";
                 send_direct_json(cmd.client_id, os.str());
                 send_direct_json(cmd.client_id, encode_inspector_json(*sim_, id));
             } else {
@@ -416,11 +487,38 @@ void SimServer::process_command_locked(
                 os << "{\"type\":\"located\",\"found\":true,\"id\":" << id
                    << ",\"species_id\":" << sim_->entities().species_id[idx]
                    << ",\"x\":" << sim_->entities().x[idx]
-                   << ",\"y\":" << sim_->entities().y[idx] << "}";
+                   << ",\"y\":" << sim_->entities().y[idx]
+                   << ",\"z\":" << sim_->entities().z[idx] << "}";
                 send_direct_json(cmd.client_id, os.str());
                 send_direct_json(cmd.client_id, encode_inspector_json(*sim_, id));
             } else {
                 send_direct_json(cmd.client_id, "{\"type\":\"located\",\"found\":false}");
+            }
+        }
+    } else if (action == "sculpt_terrain") {
+        double wx = 0.0, wy = 0.0, radius = 64.0, strength = 1.0, delta_opt = 0.0;
+        if (get_json_num(obj, "x", wx) && get_json_num(obj, "y", wy)) {
+            (void)get_json_num(obj, "radius", radius);
+            (void)get_json_num(obj, "strength", strength);
+            const float fx = static_cast<float>(wx);
+            const float fy = static_cast<float>(wy);
+            const float fr = static_cast<float>(std::clamp(radius, 4.0, 512.0));
+            const float fs = static_cast<float>(std::clamp(strength, 0.05, 20.0));
+            float delta_h = 0.0f;
+            if (get_json_num(obj, "delta", delta_opt)) {
+                const float cap = std::max(10.0f, sim_->config().terrain_height_scale * 0.5f);
+                delta_h = std::clamp(static_cast<float>(delta_opt), -cap, cap);
+            } else {
+                std::string mode = "raise";
+                (void)get_json_str(obj, "mode", mode);
+                const float sign = (ascii_lower(mode) == "lower") ? -1.0f : 1.0f;
+                delta_h = sign * (sim_->config().terrain_height_scale * 0.05f) * fs;
+            }
+            ++brush_salt_;
+            if (sim_->apply_terrain_sculpt_brush(fx, fy, fr, delta_h) > 0U) {
+                terrain_changed = true;
+                force_field = true;
+                state_mutated = true;
             }
         }
     } else if (action == "brush") {
@@ -435,7 +533,21 @@ void SimServer::process_command_locked(
             const float fs = static_cast<float>(std::clamp(strength, 0.05, 20.0));
             ++brush_salt_;
 
-            if (tool == "rock_add") {
+            if (tool == "sculpt_raise" || tool == "raise") {
+                const float delta_h = (sim_->config().terrain_height_scale * 0.05f) * fs;
+                if (sim_->apply_terrain_sculpt_brush(fx, fy, fr, delta_h) > 0U) {
+                    terrain_changed = true;
+                    force_field = true;
+                    state_mutated = true;
+                }
+            } else if (tool == "sculpt_lower" || tool == "lower") {
+                const float delta_h = -(sim_->config().terrain_height_scale * 0.05f) * fs;
+                if (sim_->apply_terrain_sculpt_brush(fx, fy, fr, delta_h) > 0U) {
+                    terrain_changed = true;
+                    force_field = true;
+                    state_mutated = true;
+                }
+            } else if (tool == "rock_add") {
                 if (sim_->apply_rock_brush(fx, fy, fr, true) > 0U) {
                     terrain_changed = true;
                     force_field = true;
@@ -516,7 +628,8 @@ void SimServer::process_command_locked(
                     std::ostringstream os;
                     os << "{\"type\":\"picked\",\"found\":true,\"id\":" << id
                        << ",\"x\":" << sim_->entities().x[idx]
-                       << ",\"y\":" << sim_->entities().y[idx] << "}";
+                       << ",\"y\":" << sim_->entities().y[idx]
+                       << ",\"z\":" << sim_->entities().z[idx] << "}";
                     send_direct_json(cmd.client_id, os.str());
                     send_direct_json(cmd.client_id, encode_inspector_json(*sim_, id));
                 }
@@ -588,6 +701,8 @@ void SimServer::process_command_locked(
         WorldConfig cfg = sim_->config();
         double v = 0.0;
         std::string topo;
+        std::string preset_str;
+        std::string origin_str;
         if (get_json_num(obj, "seed", v)) {
             cfg.seed = static_cast<uint64_t>(std::max(0LL, std::llround(v)));
         }
@@ -606,7 +721,28 @@ void SimServer::process_command_locked(
             cfg.grid_height = gs;
         }
         if (get_json_str(obj, "topology", topo)) {
-            cfg.topology = (topo == "bounded") ? Topology::Bounded : Topology::Toroidal;
+            cfg.topology = (ascii_lower(topo) == "toroidal") ? Topology::Toroidal : Topology::Bounded;
+        }
+        if (get_json_str(obj, "preset", preset_str)) {
+            MapPreset p{};
+            if (parse_map_preset_str(preset_str, p)) {
+                cfg.map_preset = p;
+            }
+        } else if (get_json_num(obj, "preset", v)) {
+            const long idx = std::clamp(std::lround(v), 0L, 4L);
+            cfg.map_preset = static_cast<MapPreset>(idx);
+        }
+        if (get_json_str(obj, "origin", origin_str)) {
+            StartOrigin o{};
+            if (parse_start_origin_str(origin_str, o)) {
+                cfg.start_origin = o;
+            }
+        } else if (get_json_num(obj, "origin", v)) {
+            const long idx = std::clamp(std::lround(v), 0L, 1L);
+            cfg.start_origin = static_cast<StartOrigin>(idx);
+        }
+        if (get_json_num(obj, "sea_level", v)) {
+            cfg.sea_level = static_cast<float>(std::clamp(v, 0.05, 0.90));
         }
         if (!cfg.validate().has_value()) {
             sim_ = std::make_unique<Simulation>(cfg);

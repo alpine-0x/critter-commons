@@ -67,6 +67,8 @@ endif()
 set(CC_WEB_ASSETS
     ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html
     ${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/js/math3d.js
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/js/meshes3d.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/protocol.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/renderer.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/inspector.js
