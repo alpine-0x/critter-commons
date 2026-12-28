@@ -1,0 +1,1325 @@
+#include "cc/persistence.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
+
+namespace cc {
+
+namespace {
+
+constexpr size_t kHeaderSize = 32;
+constexpr uint32_t kMaxSerializedNameBytes = 1024;
+constexpr uint32_t kMaxSerializedSpecies = 2000000;
+constexpr uint32_t kMaxSerializedEntities = 4000000;
+
+[[nodiscard]] uint64_t fnv1a_64(const uint8_t* data, size_t len) noexcept {
+    uint64_t h = StateHasher::kOffsetBasis;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= StateHasher::kPrime;
+    }
+    return h;
+}
+
+class BinaryWriter {
+public:
+    explicit BinaryWriter(size_t reserve_bytes = 256) {
+        buf_.reserve(reserve_bytes);
+    }
+
+    void write_u8(uint8_t v) { buf_.push_back(v); }
+    void write_i8(int8_t v) { write_u8(static_cast<uint8_t>(v)); }
+    void write_bool(bool v) { write_u8(v ? 1U : 0U); }
+
+    void write_u16(uint16_t v) {
+        const uint8_t tmp[2] = {
+            static_cast<uint8_t>(v & 0xFFU),
+            static_cast<uint8_t>((v >> 8) & 0xFFU),
+        };
+        write_bytes(tmp, 2);
+    }
+    void write_i16(int16_t v) { write_u16(static_cast<uint16_t>(v)); }
+
+    void write_u32(uint32_t v) {
+        const uint8_t tmp[4] = {
+            static_cast<uint8_t>(v & 0xFFU),
+            static_cast<uint8_t>((v >> 8) & 0xFFU),
+            static_cast<uint8_t>((v >> 16) & 0xFFU),
+            static_cast<uint8_t>((v >> 24) & 0xFFU),
+        };
+        write_bytes(tmp, 4);
+    }
+
+    void write_u64(uint64_t v) {
+        const uint8_t tmp[8] = {
+            static_cast<uint8_t>(v & 0xFFULL),
+            static_cast<uint8_t>((v >> 8) & 0xFFULL),
+            static_cast<uint8_t>((v >> 16) & 0xFFULL),
+            static_cast<uint8_t>((v >> 24) & 0xFFULL),
+            static_cast<uint8_t>((v >> 32) & 0xFFULL),
+            static_cast<uint8_t>((v >> 40) & 0xFFULL),
+            static_cast<uint8_t>((v >> 48) & 0xFFULL),
+            static_cast<uint8_t>((v >> 56) & 0xFFULL),
+        };
+        write_bytes(tmp, 8);
+    }
+
+    void write_f32(float v) {
+        write_u32(std::bit_cast<uint32_t>(v));
+    }
+
+    void write_f64(double v) {
+        write_u64(std::bit_cast<uint64_t>(v));
+    }
+
+    void write_bytes(const uint8_t* data, size_t n) {
+        if (n > 0) {
+            buf_.insert(buf_.end(), data, data + n);
+        }
+    }
+
+    void write_f32_vec(const std::vector<float>& vec) {
+        for (float v : vec) {
+            write_f32(v);
+        }
+    }
+
+    [[nodiscard]] const std::vector<uint8_t>& buffer() const noexcept { return buf_; }
+    [[nodiscard]] std::vector<uint8_t> take() noexcept { return std::move(buf_); }
+
+private:
+    std::vector<uint8_t> buf_;
+};
+
+class BinaryReader {
+public:
+    BinaryReader(const uint8_t* data, size_t size) : data_(data), size_(size) {}
+
+    [[nodiscard]] size_t remaining() const noexcept { return size_ - pos_; }
+
+    bool read_u8(uint8_t& out) noexcept {
+        if (remaining() < 1) return false;
+        out = data_[pos_++];
+        return true;
+    }
+
+    bool read_i8(int8_t& out) noexcept {
+        uint8_t raw = 0;
+        if (!read_u8(raw)) return false;
+        out = static_cast<int8_t>(raw);
+        return true;
+    }
+
+    bool read_bool(bool& out) noexcept {
+        uint8_t raw = 0;
+        if (!read_u8(raw) || raw > 1U) return false;
+        out = (raw != 0U);
+        return true;
+    }
+
+    bool read_u16(uint16_t& out) noexcept {
+        if (remaining() < 2) return false;
+        out = static_cast<uint16_t>(data_[pos_]) |
+              static_cast<uint16_t>(static_cast<uint16_t>(data_[pos_ + 1]) << 8);
+        pos_ += 2;
+        return true;
+    }
+
+    bool read_i16(int16_t& out) noexcept {
+        uint16_t raw = 0;
+        if (!read_u16(raw)) return false;
+        out = static_cast<int16_t>(raw);
+        return true;
+    }
+
+    bool read_u32(uint32_t& out) noexcept {
+        if (remaining() < 4) return false;
+        out = static_cast<uint32_t>(data_[pos_]) |
+              (static_cast<uint32_t>(data_[pos_ + 1]) << 8) |
+              (static_cast<uint32_t>(data_[pos_ + 2]) << 16) |
+              (static_cast<uint32_t>(data_[pos_ + 3]) << 24);
+        pos_ += 4;
+        return true;
+    }
+
+    bool read_u64(uint64_t& out) noexcept {
+        if (remaining() < 8) return false;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<uint64_t>(data_[pos_ + static_cast<size_t>(i)]) << (i * 8);
+        }
+        pos_ += 8;
+        out = v;
+        return true;
+    }
+
+    bool read_f32(float& out) noexcept {
+        uint32_t bits = 0;
+        if (!read_u32(bits)) return false;
+        out = std::bit_cast<float>(bits);
+        return true;
+    }
+
+    bool read_finite_f32(float& out) noexcept {
+        float v = 0.0f;
+        if (!read_f32(v) || !std::isfinite(v)) return false;
+        out = v;
+        return true;
+    }
+
+    bool read_bytes(uint8_t* dst, size_t n) noexcept {
+        if (remaining() < n) return false;
+        if (n > 0) {
+            std::memcpy(dst, data_ + pos_, n);
+            pos_ += n;
+        }
+        return true;
+    }
+
+    bool read_finite_f32_vec(std::vector<float>& vec, size_t count, bool require_nonneg = false) {
+        if (remaining() < count * 4) return false;
+        vec.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!read_finite_f32(vec[i])) return false;
+            if (require_nonneg && vec[i] < 0.0f) return false;
+        }
+        return true;
+    }
+
+private:
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    size_t pos_ = 0;
+};
+
+std::vector<uint8_t> wrap_with_header(uint32_t magic, uint32_t version, const std::vector<uint8_t>& payload) {
+    BinaryWriter out(kHeaderSize + payload.size());
+    out.write_u32(magic);
+    out.write_u32(version);
+    out.write_u32(0U); // flags
+    out.write_u32(0U); // reserved
+    out.write_u64(static_cast<uint64_t>(payload.size()));
+    out.write_u64(fnv1a_64(payload.data(), payload.size()));
+    out.write_bytes(payload.data(), payload.size());
+    return out.take();
+}
+
+bool unwrap_header(
+    const uint8_t* bytes,
+    size_t size,
+    uint32_t expected_magic,
+    uint32_t max_version,
+    const uint8_t*& out_payload,
+    size_t& out_payload_size,
+    uint32_t& out_version,
+    std::string* err
+) {
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (bytes == nullptr || size < kHeaderSize) {
+        return fail("Binary buffer too small for header");
+    }
+    BinaryReader hdr(bytes, kHeaderSize);
+    uint32_t magic = 0, version = 0, flags = 0, reserved = 0;
+    uint64_t payload_size = 0, checksum = 0;
+    if (!hdr.read_u32(magic) || !hdr.read_u32(version) || !hdr.read_u32(flags) ||
+        !hdr.read_u32(reserved) || !hdr.read_u64(payload_size) || !hdr.read_u64(checksum)) {
+        return fail("Failed to read binary header");
+    }
+    if (magic != expected_magic) {
+        return fail("Invalid binary file magic");
+    }
+    if (version == 0U || version > max_version) {
+        return fail("Unsupported binary format version");
+    }
+    if (payload_size != static_cast<uint64_t>(size - kHeaderSize)) {
+        return fail("Payload size mismatch (truncated or trailing data)");
+    }
+    const uint8_t* payload = bytes + kHeaderSize;
+    const size_t psize = static_cast<size_t>(payload_size);
+    const uint64_t actual_csum = fnv1a_64(payload, psize);
+    if (actual_csum != checksum) {
+        return fail("Payload checksum mismatch (corrupt data)");
+    }
+    out_payload = payload;
+    out_payload_size = psize;
+    out_version = version;
+    return true;
+}
+
+void write_blueprint(BinaryWriter& w, const BodyBlueprint& bp) {
+    const uint8_t n = std::min<uint8_t>(bp.count, static_cast<uint8_t>(kMaxBodyCells));
+    w.write_u8(n);
+    w.write_bool(bp.bilateral_symmetry);
+    for (uint32_t i = 0; i < n; ++i) {
+        w.write_i8(bp.cells[i].q);
+        w.write_i8(bp.cells[i].r);
+        w.write_u8(static_cast<uint8_t>(bp.cells[i].type));
+        w.write_u8(bp.cells[i].orientation);
+        w.write_u8(bp.cells[i].param);
+    }
+}
+
+bool read_blueprint(BinaryReader& r, BodyBlueprint& bp) {
+    bp = BodyBlueprint{};
+    uint8_t n = 0;
+    if (!r.read_u8(n) || n == 0U || n > kMaxBodyCells) {
+        return false;
+    }
+    if (!r.read_bool(bp.bilateral_symmetry)) {
+        return false;
+    }
+    bp.count = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint8_t type_raw = 0;
+        if (!r.read_i8(bp.cells[i].q) || !r.read_i8(bp.cells[i].r) ||
+            !r.read_u8(type_raw) || !r.read_u8(bp.cells[i].orientation) ||
+            !r.read_u8(bp.cells[i].param)) {
+            return false;
+        }
+        if (type_raw >= kCellTypeCount) {
+            return false;
+        }
+        bp.cells[i].type = static_cast<CellType>(type_raw);
+    }
+    return true;
+}
+
+void write_traits(BinaryWriter& w, const PhysiologyTraits& t) {
+    w.write_f32(t.diet);
+    w.write_f32(t.toxin_resistance);
+    w.write_f32(t.temp_preference);
+    w.write_f32(t.base_r);
+    w.write_f32(t.base_g);
+    w.write_f32(t.base_b);
+    w.write_f32(t.growth_energy_ratio);
+    w.write_f32(t.spore_energy_ratio);
+    w.write_f32(t.repro_energy_ratio);
+    w.write_f32(t.offspring_energy_share);
+    w.write_f32(t.mating_preference);
+    w.write_f32(t.mutation_rate);
+}
+
+bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
+    return r.read_finite_f32(t.diet) &&
+           r.read_finite_f32(t.toxin_resistance) &&
+           r.read_finite_f32(t.temp_preference) &&
+           r.read_finite_f32(t.base_r) &&
+           r.read_finite_f32(t.base_g) &&
+           r.read_finite_f32(t.base_b) &&
+           r.read_finite_f32(t.growth_energy_ratio) &&
+           r.read_finite_f32(t.spore_energy_ratio) &&
+           r.read_finite_f32(t.repro_energy_ratio) &&
+           r.read_finite_f32(t.offspring_energy_share) &&
+           r.read_finite_f32(t.mating_preference) &&
+           r.read_finite_f32(t.mutation_rate);
+}
+
+void write_program(BinaryWriter& w, const GpProgram& p) {
+    const uint8_t n = std::min<uint8_t>(p.length, static_cast<uint8_t>(kMaxGpInstructions));
+    w.write_u8(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const GpInstruction& inst = p.code[i];
+        w.write_u8(inst.opcode);
+        w.write_u8(inst.dst);
+        w.write_u8(inst.src0);
+        w.write_u8(inst.src1);
+        w.write_u8(inst.src2);
+        w.write_u8(inst.flags);
+        w.write_i16(inst.imm);
+    }
+}
+
+bool read_program(BinaryReader& r, GpProgram& p) {
+    p = GpProgram{};
+    uint8_t n = 0;
+    if (!r.read_u8(n) || n > kMaxGpInstructions) {
+        return false;
+    }
+    p.length = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        GpInstruction& inst = p.code[i];
+        if (!r.read_u8(inst.opcode) || !r.read_u8(inst.dst) || !r.read_u8(inst.src0) ||
+            !r.read_u8(inst.src1) || !r.read_u8(inst.src2) || !r.read_u8(inst.flags) ||
+            !r.read_i16(inst.imm)) {
+            return false;
+        }
+    }
+    sanitize_program(p);
+    return true;
+}
+
+void write_genome(BinaryWriter& w, const Genome& g) {
+    write_blueprint(w, g.blueprint);
+    write_traits(w, g.traits);
+    write_program(w, g.program);
+}
+
+bool read_genome(BinaryReader& r, Genome& g) {
+    if (!read_blueprint(r, g.blueprint) || !read_traits(r, g.traits) || !read_program(r, g.program)) {
+        return false;
+    }
+    sanitize_genome(g);
+    return true;
+}
+
+void write_config(BinaryWriter& w, const WorldConfig& c) {
+    w.write_f32(c.world_width);
+    w.write_f32(c.world_height);
+    w.write_u32(c.grid_width);
+    w.write_u32(c.grid_height);
+    w.write_f32(c.spatial_cell_size);
+    w.write_u8(static_cast<uint8_t>(c.topology));
+
+    w.write_u64(c.seed);
+    w.write_f32(c.dt);
+    w.write_u32(c.num_threads);
+    w.write_u32(c.max_entities);
+    w.write_u32(c.initial_entities);
+
+    w.write_f32(c.rock_threshold);
+    w.write_f32(c.base_temperature);
+    w.write_f32(c.temp_lat_gradient);
+    w.write_f32(c.temp_season_amp);
+    w.write_f32(c.temp_day_amp);
+    w.write_u64(c.day_length_ticks);
+    w.write_u64(c.season_length_ticks);
+
+    w.write_f32(c.initial_dissolved_nutrient);
+    w.write_f32(c.initial_plant_biomass);
+    w.write_f32(c.plant_carrying_capacity);
+    w.write_f32(c.plant_growth_rate);
+    w.write_f32(c.detritus_decay_rate);
+    w.write_f32(c.nutrient_diffusion);
+    w.write_f32(c.nutrient_advection);
+    w.write_f32(c.detritus_advection);
+
+    w.write_f32(c.current_strength);
+    w.write_f32(c.flow_drag);
+
+    for (int ch = 0; ch < 3; ++ch) {
+        w.write_f32(c.pheromone_diffusion[ch]);
+        w.write_f32(c.pheromone_decay[ch]);
+    }
+
+    w.write_f32(c.entity_radius);
+    w.write_f32(c.hex_cell_radius);
+    w.write_f32(c.sensor_radius);
+    w.write_f32(c.eye_vision_range);
+    w.write_f32(c.eye_half_fov);
+    w.write_f32(c.max_speed);
+    w.write_f32(c.max_omega);
+    w.write_f32(c.linear_drag);
+    w.write_f32(c.angular_drag);
+    w.write_f32(c.restitution);
+    w.write_f32(c.basal_energy_burn);
+    w.write_f32(c.dormancy_upkeep_scale);
+    w.write_f32(c.temp_penalty_rate);
+    w.write_f32(c.graze_rate);
+    w.write_f32(c.energy_per_plant);
+    w.write_f32(c.energy_per_detritus);
+    w.write_f32(c.photosynthesis_rate);
+    w.write_f32(c.muscle_thrust_force);
+    w.write_f32(c.muscle_steer_torque);
+    w.write_f32(c.muscle_energy_cost);
+    w.write_f32(c.spike_base_damage);
+    w.write_f32(c.spike_velocity_damage);
+    w.write_f32(c.mouth_bite_rate);
+    w.write_f32(c.mouth_bite_energy_gain);
+    w.write_f32(c.venom_base_dose);
+    w.write_f32(c.toxin_hp_damage_rate);
+    w.write_f32(c.toxin_energy_drain_rate);
+    w.write_f32(c.toxin_decay_rate);
+    w.write_f32(c.pheromone_emit_cost);
+    w.write_f32(c.color_mod_energy_cost);
+    w.write_f32(c.parasite_siphon_rate);
+    w.write_f32(c.rock_anchor_drag);
+    w.write_f32(c.cell_regen_rate);
+    w.write_f32(c.cell_regen_energy_cost);
+    w.write_f32(c.cell_growth_energy_cost);
+    w.write_f32(c.spore_launch_energy);
+    w.write_f32(c.spore_launch_speed);
+    w.write_u32(c.spore_cooldown_ticks);
+    w.write_u32(c.spore_min_drift_ticks);
+    w.write_u32(c.spore_max_drift_ticks);
+    w.write_bool(c.enable_ecology);
+
+    w.write_f32(c.mutation_rate_scale);
+    w.write_f32(c.sexual_energy_cost_scale);
+    w.write_f32(c.repro_min_energy);
+    w.write_f32(c.mating_distance_threshold);
+    w.write_f32(c.speciation_threshold);
+    w.write_u32(c.repro_cooldown_ticks);
+    w.write_u32(c.repro_min_age_ticks);
+    w.write_u32(c.abiogenesis_floor);
+    w.write_u32(c.abiogenesis_interval_ticks);
+    w.write_u32(c.abiogenesis_batch);
+    w.write_bool(c.enable_reproduction);
+}
+
+bool read_config(BinaryReader& r, WorldConfig& c) {
+    uint8_t topo_raw = 0;
+    bool ok =
+        r.read_finite_f32(c.world_width) &&
+        r.read_finite_f32(c.world_height) &&
+        r.read_u32(c.grid_width) &&
+        r.read_u32(c.grid_height) &&
+        r.read_finite_f32(c.spatial_cell_size) &&
+        r.read_u8(topo_raw) && topo_raw <= 1U &&
+        r.read_u64(c.seed) &&
+        r.read_finite_f32(c.dt) &&
+        r.read_u32(c.num_threads) &&
+        r.read_u32(c.max_entities) &&
+        r.read_u32(c.initial_entities) &&
+        r.read_finite_f32(c.rock_threshold) &&
+        r.read_finite_f32(c.base_temperature) &&
+        r.read_finite_f32(c.temp_lat_gradient) &&
+        r.read_finite_f32(c.temp_season_amp) &&
+        r.read_finite_f32(c.temp_day_amp) &&
+        r.read_u64(c.day_length_ticks) &&
+        r.read_u64(c.season_length_ticks) &&
+        r.read_finite_f32(c.initial_dissolved_nutrient) &&
+        r.read_finite_f32(c.initial_plant_biomass) &&
+        r.read_finite_f32(c.plant_carrying_capacity) &&
+        r.read_finite_f32(c.plant_growth_rate) &&
+        r.read_finite_f32(c.detritus_decay_rate) &&
+        r.read_finite_f32(c.nutrient_diffusion) &&
+        r.read_finite_f32(c.nutrient_advection) &&
+        r.read_finite_f32(c.detritus_advection) &&
+        r.read_finite_f32(c.current_strength) &&
+        r.read_finite_f32(c.flow_drag);
+    if (!ok) return false;
+    c.topology = static_cast<Topology>(topo_raw);
+
+    for (int ch = 0; ch < 3; ++ch) {
+        if (!r.read_finite_f32(c.pheromone_diffusion[ch]) ||
+            !r.read_finite_f32(c.pheromone_decay[ch])) {
+            return false;
+        }
+    }
+
+    ok =
+        r.read_finite_f32(c.entity_radius) &&
+        r.read_finite_f32(c.hex_cell_radius) &&
+        r.read_finite_f32(c.sensor_radius) &&
+        r.read_finite_f32(c.eye_vision_range) &&
+        r.read_finite_f32(c.eye_half_fov) &&
+        r.read_finite_f32(c.max_speed) &&
+        r.read_finite_f32(c.max_omega) &&
+        r.read_finite_f32(c.linear_drag) &&
+        r.read_finite_f32(c.angular_drag) &&
+        r.read_finite_f32(c.restitution) &&
+        r.read_finite_f32(c.basal_energy_burn) &&
+        r.read_finite_f32(c.dormancy_upkeep_scale) &&
+        r.read_finite_f32(c.temp_penalty_rate) &&
+        r.read_finite_f32(c.graze_rate) &&
+        r.read_finite_f32(c.energy_per_plant) &&
+        r.read_finite_f32(c.energy_per_detritus) &&
+        r.read_finite_f32(c.photosynthesis_rate) &&
+        r.read_finite_f32(c.muscle_thrust_force) &&
+        r.read_finite_f32(c.muscle_steer_torque) &&
+        r.read_finite_f32(c.muscle_energy_cost) &&
+        r.read_finite_f32(c.spike_base_damage) &&
+        r.read_finite_f32(c.spike_velocity_damage) &&
+        r.read_finite_f32(c.mouth_bite_rate) &&
+        r.read_finite_f32(c.mouth_bite_energy_gain) &&
+        r.read_finite_f32(c.venom_base_dose) &&
+        r.read_finite_f32(c.toxin_hp_damage_rate) &&
+        r.read_finite_f32(c.toxin_energy_drain_rate) &&
+        r.read_finite_f32(c.toxin_decay_rate) &&
+        r.read_finite_f32(c.pheromone_emit_cost) &&
+        r.read_finite_f32(c.color_mod_energy_cost) &&
+        r.read_finite_f32(c.parasite_siphon_rate) &&
+        r.read_finite_f32(c.rock_anchor_drag) &&
+        r.read_finite_f32(c.cell_regen_rate) &&
+        r.read_finite_f32(c.cell_regen_energy_cost) &&
+        r.read_finite_f32(c.cell_growth_energy_cost) &&
+        r.read_finite_f32(c.spore_launch_energy) &&
+        r.read_finite_f32(c.spore_launch_speed) &&
+        r.read_u32(c.spore_cooldown_ticks) &&
+        r.read_u32(c.spore_min_drift_ticks) &&
+        r.read_u32(c.spore_max_drift_ticks) &&
+        r.read_bool(c.enable_ecology) &&
+        r.read_finite_f32(c.mutation_rate_scale) &&
+        r.read_finite_f32(c.sexual_energy_cost_scale) &&
+        r.read_finite_f32(c.repro_min_energy) &&
+        r.read_finite_f32(c.mating_distance_threshold) &&
+        r.read_finite_f32(c.speciation_threshold) &&
+        r.read_u32(c.repro_cooldown_ticks) &&
+        r.read_u32(c.repro_min_age_ticks) &&
+        r.read_u32(c.abiogenesis_floor) &&
+        r.read_u32(c.abiogenesis_interval_ticks) &&
+        r.read_u32(c.abiogenesis_batch) &&
+        r.read_bool(c.enable_reproduction);
+    if (!ok) return false;
+    if (c.max_entities > kMaxSerializedEntities) return false;
+    return !c.validate().has_value();
+}
+
+void write_actuators(BinaryWriter& w, const ActuatorState& a) {
+    w.write_f32(a.thrust);
+    w.write_f32(a.turn);
+    w.write_f32(a.ingest);
+    w.write_f32(a.latch);
+    w.write_f32(a.venom);
+    w.write_f32(a.pheromone_emit[0]);
+    w.write_f32(a.pheromone_emit[1]);
+    w.write_f32(a.pheromone_emit[2]);
+    w.write_f32(a.color_shift_r);
+    w.write_f32(a.color_shift_g);
+    w.write_f32(a.color_shift_b);
+    w.write_f32(a.color_glow);
+    w.write_bool(a.want_dormant);
+    w.write_bool(a.want_spore);
+    w.write_bool(a.want_reproduce_asexual);
+    w.write_bool(a.want_reproduce_sexual);
+}
+
+bool read_actuators(BinaryReader& r, ActuatorState& a) {
+    return r.read_finite_f32(a.thrust) &&
+           r.read_finite_f32(a.turn) &&
+           r.read_finite_f32(a.ingest) &&
+           r.read_finite_f32(a.latch) &&
+           r.read_finite_f32(a.venom) &&
+           r.read_finite_f32(a.pheromone_emit[0]) &&
+           r.read_finite_f32(a.pheromone_emit[1]) &&
+           r.read_finite_f32(a.pheromone_emit[2]) &&
+           r.read_finite_f32(a.color_shift_r) &&
+           r.read_finite_f32(a.color_shift_g) &&
+           r.read_finite_f32(a.color_shift_b) &&
+           r.read_finite_f32(a.color_glow) &&
+           r.read_bool(a.want_dormant) &&
+           r.read_bool(a.want_spore) &&
+           r.read_bool(a.want_reproduce_asexual) &&
+           r.read_bool(a.want_reproduce_sexual);
+}
+
+void write_body_state(BinaryWriter& w, const BodyState& b, uint8_t bp_count) {
+    const uint32_t n = std::min<uint32_t>(bp_count, kMaxBodyCells);
+    w.write_u32(b.grown_mask);
+    w.write_u8(b.grown_count);
+    w.write_f32(b.cell_radius);
+    w.write_f32(b.com_x);
+    w.write_f32(b.com_y);
+    w.write_f32(b.bounding_radius);
+    w.write_f32(b.total_mass);
+    w.write_f32(b.total_inertia);
+    w.write_f32(b.total_drag);
+    w.write_f32(b.total_max_energy);
+    w.write_f32(b.total_max_hp);
+    w.write_f32(b.total_hp);
+    w.write_f32(b.total_upkeep);
+    w.write_f32(b.living_biomass);
+    w.write_f32(b.max_biomass);
+    for (uint32_t t = 0; t < kCellTypeCount; ++t) {
+        w.write_u8(b.type_counts[t]);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        w.write_f32(b.cell_hp[k]);
+        w.write_f32(b.cell_lx[k]);
+        w.write_f32(b.cell_ly[k]);
+    }
+}
+
+bool validate_entity_blueprint(const BodyBlueprint& bp) noexcept {
+    if (bp.count == 0U || bp.count > kMaxBodyCells) {
+        return false;
+    }
+    if (bp.cells[0].q != 0 || bp.cells[0].r != 0 ||
+        bp.cells[0].type != CellType::Core || bp.cells[0].orientation >= 6U) {
+        return false;
+    }
+    constexpr int kMaxHexDist = static_cast<int>(kMaxBodyCells) - 1;
+    for (uint32_t i = 1; i < bp.count; ++i) {
+        const CellGene& g = bp.cells[i];
+        if (g.type == CellType::Core || static_cast<uint8_t>(g.type) >= kCellTypeCount ||
+            g.orientation >= 6U || (g.q == 0 && g.r == 0) ||
+            hex_distance(0, 0, g.q, g.r) > kMaxHexDist) {
+            return false;
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            if (bp.cells[j].q == g.q && bp.cells[j].r == g.r) {
+                return false;
+            }
+        }
+    }
+    // Verify BFS connectivity from Core (0, 0).
+    std::array<uint8_t, kMaxBodyCells> visited{};
+    std::array<uint32_t, kMaxBodyCells> queue{};
+    uint32_t head = 0, tail = 0;
+    visited[0] = 1U;
+    queue[tail++] = 0U;
+    while (head < tail) {
+        const uint32_t cur = queue[head++];
+        for (uint32_t j = 1; j < bp.count; ++j) {
+            if (visited[j] == 0U &&
+                hex_are_adjacent(bp.cells[cur].q, bp.cells[cur].r, bp.cells[j].q, bp.cells[j].r)) {
+                visited[j] = 1U;
+                queue[tail++] = j;
+            }
+        }
+    }
+    return tail == bp.count;
+}
+
+bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
+    auto in_range = [](float v, float lo, float hi) noexcept {
+        return std::isfinite(v) && v >= lo && v <= hi;
+    };
+    return in_range(t.diet, 0.0f, 1.0f) &&
+           in_range(t.toxin_resistance, 0.0f, 1.0f) &&
+           in_range(t.temp_preference, -30.0f, 70.0f) &&
+           in_range(t.base_r, 0.0f, 1.0f) &&
+           in_range(t.base_g, 0.0f, 1.0f) &&
+           in_range(t.base_b, 0.0f, 1.0f) &&
+           in_range(t.growth_energy_ratio, 0.15f, 0.98f) &&
+           in_range(t.spore_energy_ratio, 0.25f, 0.98f) &&
+           in_range(t.repro_energy_ratio, 0.35f, 0.98f) &&
+           in_range(t.offspring_energy_share, 0.20f, 0.65f) &&
+           in_range(t.mating_preference, 0.0f, 1.0f) &&
+           in_range(t.mutation_rate, 0.005f, 0.45f);
+}
+
+bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
+    b = BodyState{};
+    const uint32_t n = std::min<uint32_t>(bp_count, kMaxBodyCells);
+    bool ok =
+        r.read_u32(b.grown_mask) &&
+        r.read_u8(b.grown_count) && b.grown_count <= kMaxBodyCells &&
+        r.read_finite_f32(b.cell_radius) && b.cell_radius > 0.0f &&
+        r.read_finite_f32(b.com_x) &&
+        r.read_finite_f32(b.com_y) &&
+        r.read_finite_f32(b.bounding_radius) && b.bounding_radius > 0.0f &&
+        r.read_finite_f32(b.total_mass) && b.total_mass > 0.0f &&
+        r.read_finite_f32(b.total_inertia) && b.total_inertia > 0.0f &&
+        r.read_finite_f32(b.total_drag) && b.total_drag >= 0.0f &&
+        r.read_finite_f32(b.total_max_energy) && b.total_max_energy > 0.0f &&
+        r.read_finite_f32(b.total_max_hp) && b.total_max_hp > 0.0f &&
+        r.read_finite_f32(b.total_hp) && b.total_hp >= 0.0f &&
+        r.read_finite_f32(b.total_upkeep) && b.total_upkeep >= 0.0f &&
+        r.read_finite_f32(b.living_biomass) && b.living_biomass >= 0.0f &&
+        r.read_finite_f32(b.max_biomass) && b.max_biomass >= 0.0f;
+    if (!ok) return false;
+    for (uint32_t t = 0; t < kCellTypeCount; ++t) {
+        if (!r.read_u8(b.type_counts[t])) return false;
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        if (!r.read_finite_f32(b.cell_hp[k]) || b.cell_hp[k] < 0.0f ||
+            !r.read_finite_f32(b.cell_lx[k]) ||
+            !r.read_finite_f32(b.cell_ly[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool write_all_file(const std::string& path, const std::vector<uint8_t>& bytes, std::string* err) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "Failed to open file for writing: " + path;
+        return false;
+    }
+    if (!bytes.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    if (!ofs.good()) {
+        if (err) *err = "I/O error while writing file: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool read_all_file(const std::string& path, std::vector<uint8_t>& out, std::string* err) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (err) *err = "Failed to open file for reading: " + path;
+        return false;
+    }
+    const std::streampos sz = ifs.tellg();
+    if (sz < 0) {
+        if (err) *err = "Failed to determine file size: " + path;
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    if (!out.empty()) {
+        ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    }
+    if (!ifs.good() && !ifs.eof()) {
+        if (err) *err = "I/O error while reading file: " + path;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// Internal friend bridge granting clean access to EntityPool, FieldGrid, and Simulation internals.
+struct WorldPersistenceAccess {
+    static std::vector<uint8_t> serialize(const Simulation& sim) {
+        BinaryWriter w(65536);
+
+        // 1. WorldConfig
+        write_config(w, sim.config_);
+
+        // 2. Simulation counters
+        w.write_u64(sim.tick_);
+        w.write_u64(sim.total_spawns_);
+        w.write_u64(sim.total_deaths_);
+        w.write_u64(sim.total_spores_launched_);
+        w.write_u64(sim.total_asexual_births_);
+        w.write_u64(sim.total_sexual_births_);
+        w.write_u64(sim.total_abiogenesis_spawns_);
+        w.write_u64(sim.total_mutations_);
+        w.write_u64(sim.total_cells_grown_);
+        w.write_u64(sim.total_cells_severed_);
+
+        // 3. EntityPool state (preserving exact generational handle tables & dense layout)
+        const EntityPool& p = sim.pool_;
+        w.write_u32(p.capacity_);
+        w.write_u32(p.count_);
+        w.write_u64(p.next_id_);
+        w.write_u32(p.free_top_);
+        for (uint32_t i = 0; i < p.count_; ++i) {
+            w.write_u32(p.dense_to_slot_[i]);
+        }
+        for (uint32_t s = 0; s < p.capacity_; ++s) {
+            w.write_u32(p.slot_generation_[s]);
+        }
+        for (uint32_t f = 0; f < p.free_top_; ++f) {
+            w.write_u32(p.free_slots_[f]);
+        }
+
+        for (uint32_t i = 0; i < p.count_; ++i) {
+            w.write_u64(p.id[i]);
+            w.write_u64(p.parent_id[i]);
+            w.write_u32(p.species_id[i]);
+            w.write_u32(p.generation[i]);
+            w.write_u32(p.age_ticks[i]);
+            w.write_u32(p.spore_cooldown[i]);
+            w.write_u32(p.repro_cooldown[i]);
+            w.write_u8(p.flags[i]);
+            w.write_u8(p.touched_rock[i]);
+            w.write_u8(p.touched_entity[i]);
+
+            w.write_f32(p.x[i]);
+            w.write_f32(p.y[i]);
+            w.write_f32(p.angle[i]);
+            w.write_f32(p.vx[i]);
+            w.write_f32(p.vy[i]);
+            w.write_f32(p.omega[i]);
+            w.write_f32(p.radius[i]);
+            w.write_f32(p.mass[i]);
+            w.write_f32(p.inertia[i]);
+            w.write_f32(p.drag[i]);
+
+            w.write_f32(p.energy[i]);
+            w.write_f32(p.max_energy[i]);
+            w.write_f32(p.hp[i]);
+            w.write_f32(p.max_hp[i]);
+            w.write_f32(p.biomass[i]);
+            w.write_f32(p.toxin_load[i]);
+            w.write_f32(p.color_r[i]);
+            w.write_f32(p.color_g[i]);
+            w.write_f32(p.color_b[i]);
+
+            write_blueprint(w, p.blueprint[i]);
+            write_body_state(w, p.body[i], p.blueprint[i].count);
+            write_traits(w, p.traits[i]);
+            write_program(w, p.brain[i]);
+            for (float m : p.brain_mem[i]) {
+                w.write_f32(m);
+            }
+            write_actuators(w, p.actuators[i]);
+
+            w.write_u8(static_cast<uint8_t>(p.latch_type[i]));
+            w.write_u32(p.latch_target[i].slot);
+            w.write_u32(p.latch_target[i].generation);
+            w.write_u8(p.latch_local_cell[i]);
+            w.write_u8(p.latch_host_cell[i]);
+            w.write_f32(p.latch_anchor_x[i]);
+            w.write_f32(p.latch_anchor_y[i]);
+        }
+
+        // 4. FieldGrid state
+        const FieldGrid& fg = sim.fields_;
+        w.write_u32(fg.width_);
+        w.write_u32(fg.height_);
+        w.write_u32(fg.passable_cells_);
+        w.write_f32(fg.cycle_.day_phase);
+        w.write_f32(fg.cycle_.season_phase);
+        w.write_f32(fg.cycle_.global_sunlight);
+        w.write_f32(fg.cycle_.global_temp_offset);
+
+        w.write_bytes(fg.rock_.data(), fg.rock_.size());
+        w.write_f32_vec(fg.elevation_);
+        w.write_f32_vec(fg.base_light_);
+        w.write_f32_vec(fg.base_temperature_);
+        w.write_f32_vec(fg.flow_vx_);
+        w.write_f32_vec(fg.flow_vy_);
+        w.write_f32_vec(fg.sunlight_);
+        w.write_f32_vec(fg.temperature_);
+        w.write_f32_vec(fg.dissolved_nutrient_);
+        w.write_f32_vec(fg.plant_biomass_);
+        w.write_f32_vec(fg.detritus_);
+        for (uint32_t ch = 0; ch < FieldGrid::kPheromoneChannels; ++ch) {
+            w.write_f32_vec(fg.pheromone_[ch]);
+        }
+
+        // 5. PhylogenyTracker state
+        const PhylogenyTracker& phy = sim.phylogeny_;
+        w.write_u32(phy.next_species_id());
+        const auto& recs = phy.all_species();
+        w.write_u32(static_cast<uint32_t>(recs.size()));
+        for (const SpeciesRecord& rec : recs) {
+            w.write_u32(rec.species_id);
+            w.write_u32(rec.parent_species_id);
+            w.write_u64(rec.founder_entity_id);
+            w.write_u64(rec.founded_tick);
+            w.write_u64(rec.extinct_tick);
+            w.write_u32(rec.alive_count);
+            w.write_u32(rec.peak_population);
+            w.write_u64(rec.total_births);
+            w.write_u64(rec.total_deaths);
+            w.write_u32(rec.max_generation);
+            write_genome(w, rec.representative);
+        }
+
+        return wrap_with_header(kWorldMagic, kWorldFormatVersion, w.buffer());
+    }
+
+    static std::unique_ptr<Simulation> deserialize(const uint8_t* bytes, size_t size, std::string* err) {
+        auto fail = [&](const std::string& msg) -> std::unique_ptr<Simulation> {
+            if (err) *err = msg;
+            return nullptr;
+        };
+
+        const uint8_t* payload = nullptr;
+        size_t payload_size = 0;
+        uint32_t version = 0;
+        if (!unwrap_header(bytes, size, kWorldMagic, kWorldFormatVersion, payload, payload_size, version, err)) {
+            return nullptr;
+        }
+        (void)version;
+
+        BinaryReader r(payload, payload_size);
+
+        // 1. WorldConfig
+        WorldConfig cfg{};
+        if (!read_config(r, cfg)) {
+            return fail("Invalid or truncated WorldConfig in .ccworld");
+        }
+
+        // Pre-allocation payload size guard: reject crafted small payloads claiming huge capacity/grid
+        // before allocating EntityPool, scratch buffers, or FieldGrid arrays.
+        const uint64_t expected_grid_cells = static_cast<uint64_t>(cfg.grid_width) * static_cast<uint64_t>(cfg.grid_height);
+        const uint64_t min_slot_bytes = static_cast<uint64_t>(cfg.max_entities) * 8ULL; // slot_generation + (dense|free)
+        const uint64_t min_grid_bytes = expected_grid_cells * 53ULL; // 1B rock + 13 * 4B float layers
+        if (static_cast<uint64_t>(r.remaining()) < min_slot_bytes + min_grid_bytes) {
+            return fail("Payload too small for declared WorldConfig capacity/grid dimensions");
+        }
+
+        auto sim = std::unique_ptr<Simulation>(new Simulation(cfg, Simulation::UninitializedTag{}));
+
+        // 2. Simulation counters
+        if (!r.read_u64(sim->tick_) ||
+            !r.read_u64(sim->total_spawns_) ||
+            !r.read_u64(sim->total_deaths_) ||
+            !r.read_u64(sim->total_spores_launched_) ||
+            !r.read_u64(sim->total_asexual_births_) ||
+            !r.read_u64(sim->total_sexual_births_) ||
+            !r.read_u64(sim->total_abiogenesis_spawns_) ||
+            !r.read_u64(sim->total_mutations_) ||
+            !r.read_u64(sim->total_cells_grown_) ||
+            !r.read_u64(sim->total_cells_severed_)) {
+            return fail("Truncated simulation counters in .ccworld");
+        }
+
+        // 3. EntityPool state
+        EntityPool& p = sim->pool_;
+        uint32_t cap = 0, cnt = 0, free_top = 0;
+        uint64_t next_id = 0;
+        if (!r.read_u32(cap) || !r.read_u32(cnt) || !r.read_u64(next_id) || !r.read_u32(free_top)) {
+            return fail("Truncated EntityPool header in .ccworld");
+        }
+        if (cap != cfg.max_entities || cnt > cap || free_top > cap || (cnt + free_top) != cap) {
+            return fail("Corrupt EntityPool capacity/count/free_top invariants in .ccworld");
+        }
+
+        p.init(cap);
+        p.count_ = cnt;
+        p.next_id_ = next_id;
+        p.free_top_ = free_top;
+
+        std::vector<uint8_t> slot_seen(cap, 0U);
+        std::fill(p.slot_to_dense_.begin(), p.slot_to_dense_.end(), EntityHandle::kInvalidSlot);
+        std::fill(p.dense_to_slot_.begin(), p.dense_to_slot_.end(), EntityHandle::kInvalidSlot);
+
+        for (uint32_t i = 0; i < cnt; ++i) {
+            uint32_t slot = 0;
+            if (!r.read_u32(slot) || slot >= cap || slot_seen[slot] != 0U) {
+                return fail("Corrupt dense_to_slot table in .ccworld");
+            }
+            slot_seen[slot] = 1U;
+            p.dense_to_slot_[i] = slot;
+            p.slot_to_dense_[slot] = i;
+        }
+        for (uint32_t s = 0; s < cap; ++s) {
+            if (!r.read_u32(p.slot_generation_[s])) {
+                return fail("Truncated slot_generation table in .ccworld");
+            }
+        }
+        for (uint32_t f = 0; f < free_top; ++f) {
+            uint32_t slot = 0;
+            if (!r.read_u32(slot) || slot >= cap || slot_seen[slot] != 0U) {
+                return fail("Corrupt free_slots table in .ccworld");
+            }
+            slot_seen[slot] = 1U;
+            p.free_slots_[f] = slot;
+        }
+
+        std::vector<uint64_t> seen_entity_ids;
+        seen_entity_ids.reserve(cnt);
+
+        for (uint32_t i = 0; i < cnt; ++i) {
+            bool ok =
+                r.read_u64(p.id[i]) && p.id[i] != 0ULL && p.id[i] < p.next_id_ &&
+                r.read_u64(p.parent_id[i]) &&
+                r.read_u32(p.species_id[i]) && p.species_id[i] != 0U &&
+                r.read_u32(p.generation[i]) &&
+                r.read_u32(p.age_ticks[i]) &&
+                r.read_u32(p.spore_cooldown[i]) &&
+                r.read_u32(p.repro_cooldown[i]) &&
+                r.read_u8(p.flags[i]) &&
+                (p.flags[i] & kEntityFlagAlive) != 0U &&
+                (p.flags[i] & kEntityFlagPendingDeath) == 0U &&
+                (p.flags[i] & ~0x1FU) == 0U &&
+                r.read_u8(p.touched_rock[i]) && p.touched_rock[i] <= 1U &&
+                r.read_u8(p.touched_entity[i]) && p.touched_entity[i] <= 1U &&
+                r.read_finite_f32(p.x[i]) && p.x[i] >= 0.0f && p.x[i] <= cfg.world_width &&
+                r.read_finite_f32(p.y[i]) && p.y[i] >= 0.0f && p.y[i] <= cfg.world_height &&
+                r.read_finite_f32(p.angle[i]) &&
+                r.read_finite_f32(p.vx[i]) &&
+                r.read_finite_f32(p.vy[i]) &&
+                r.read_finite_f32(p.omega[i]) &&
+                r.read_finite_f32(p.radius[i]) && p.radius[i] > 0.0f &&
+                r.read_finite_f32(p.mass[i]) && p.mass[i] > 0.0f &&
+                r.read_finite_f32(p.inertia[i]) && p.inertia[i] > 0.0f &&
+                r.read_finite_f32(p.drag[i]) && p.drag[i] >= 0.0f &&
+                r.read_finite_f32(p.energy[i]) && p.energy[i] >= 0.0f &&
+                r.read_finite_f32(p.max_energy[i]) && p.max_energy[i] > 0.0f &&
+                r.read_finite_f32(p.hp[i]) && p.hp[i] >= 0.0f &&
+                r.read_finite_f32(p.max_hp[i]) && p.max_hp[i] > 0.0f &&
+                r.read_finite_f32(p.biomass[i]) && p.biomass[i] >= 0.0f &&
+                r.read_finite_f32(p.toxin_load[i]) && p.toxin_load[i] >= 0.0f &&
+                r.read_finite_f32(p.color_r[i]) &&
+                r.read_finite_f32(p.color_g[i]) &&
+                r.read_finite_f32(p.color_b[i]);
+            if (!ok) {
+                return fail("Truncated or invalid entity scalar state in .ccworld");
+            }
+            seen_entity_ids.push_back(p.id[i]);
+            p.inv_mass[i] = 1.0f / p.mass[i];
+            p.inv_inertia[i] = 1.0f / p.inertia[i];
+
+            if (!read_blueprint(r, p.blueprint[i]) ||
+                !read_body_state(r, p.body[i], p.blueprint[i].count) ||
+                !read_traits(r, p.traits[i]) ||
+                !read_program(r, p.brain[i])) {
+                return fail("Truncated or invalid entity morphology/genome in .ccworld");
+            }
+            if (!validate_entity_blueprint(p.blueprint[i])) {
+                return fail("Corrupt entity blueprint (Core, duplicates, or connectivity) in .ccworld");
+            }
+            if (!validate_entity_traits(p.traits[i])) {
+                return fail("Out-of-range entity physiology traits in .ccworld");
+            }
+            if ((p.body[i].grown_mask & 1U) == 0U ||
+                (p.blueprint[i].count < 32U && (p.body[i].grown_mask >> p.blueprint[i].count) != 0U) ||
+                static_cast<uint32_t>(std::popcount(p.body[i].grown_mask)) != static_cast<uint32_t>(p.body[i].grown_count)) {
+                return fail("Corrupt entity grown_mask/grown_count invariants in .ccworld");
+            }
+            std::array<uint8_t, kCellTypeCount> expected_counts{};
+            for (uint32_t k = 0; k < p.blueprint[i].count; ++k) {
+                if (p.body[i].is_cell_grown(k)) {
+                    ++expected_counts[static_cast<uint8_t>(p.blueprint[i].cells[k].type)];
+                }
+            }
+            if (p.body[i].type_counts != expected_counts) {
+                return fail("Corrupt entity body type_counts mismatch in .ccworld");
+            }
+            for (float& m : p.brain_mem[i]) {
+                if (!r.read_finite_f32(m)) {
+                    return fail("Invalid brain memory register in .ccworld");
+                }
+            }
+            if (!read_actuators(r, p.actuators[i])) {
+                return fail("Invalid actuator state in .ccworld");
+            }
+
+            uint8_t lt_raw = 0;
+            if (!r.read_u8(lt_raw) || lt_raw > 2U ||
+                !r.read_u32(p.latch_target[i].slot) ||
+                !r.read_u32(p.latch_target[i].generation) ||
+                !r.read_u8(p.latch_local_cell[i]) || p.latch_local_cell[i] >= kMaxBodyCells ||
+                !r.read_u8(p.latch_host_cell[i]) || p.latch_host_cell[i] >= kMaxBodyCells ||
+                !r.read_finite_f32(p.latch_anchor_x[i]) ||
+                !r.read_finite_f32(p.latch_anchor_y[i])) {
+                return fail("Invalid latch state in .ccworld");
+            }
+            p.latch_type[i] = static_cast<LatchType>(lt_raw);
+            if (p.latch_type[i] != LatchType::None) {
+                if (p.latch_local_cell[i] >= p.blueprint[i].count ||
+                    !p.body[i].is_cell_grown(p.latch_local_cell[i]) ||
+                    p.blueprint[i].cells[p.latch_local_cell[i]].type != CellType::Grip) {
+                    return fail("Invalid active latch_local_cell in .ccworld");
+                }
+            }
+        }
+
+        // Reject duplicate entity IDs and validate active Host latch target cell indices.
+        std::sort(seen_entity_ids.begin(), seen_entity_ids.end());
+        for (size_t i = 1; i < seen_entity_ids.size(); ++i) {
+            if (seen_entity_ids[i] == seen_entity_ids[i - 1]) {
+                return fail("Duplicate entity ID in .ccworld");
+            }
+        }
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (p.latch_type[i] == LatchType::Host) {
+                const uint32_t h = p.resolve_dense(p.latch_target[i]);
+                if (h != EntityHandle::kInvalidSlot && p.latch_host_cell[i] >= p.blueprint[h].count) {
+                    return fail("Out-of-bounds latch_host_cell for living host in .ccworld");
+                }
+            }
+        }
+
+        // 4. FieldGrid state
+        FieldGrid& fg = sim->fields_;
+        uint32_t gw = 0, gh = 0, passable = 0;
+        if (!r.read_u32(gw) || !r.read_u32(gh) || !r.read_u32(passable)) {
+            return fail("Truncated FieldGrid header in .ccworld");
+        }
+        if (gw != cfg.grid_width || gh != cfg.grid_height) {
+            return fail("FieldGrid dimensions mismatch WorldConfig in .ccworld");
+        }
+        const size_t ncells = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+        if (passable > ncells) {
+            return fail("Invalid FieldGrid passable_cells count in .ccworld");
+        }
+
+        fg.config_ = cfg;
+        fg.width_ = gw;
+        fg.height_ = gh;
+        fg.cell_w_ = cfg.world_width / static_cast<float>(gw);
+        fg.cell_h_ = cfg.world_height / static_cast<float>(gh);
+        // Must match FieldGrid::init() bit-for-bit (including non-power-of-two grid dimensions).
+        fg.inv_cell_w_ = static_cast<float>(gw) / cfg.world_width;
+        fg.inv_cell_h_ = static_cast<float>(gh) / cfg.world_height;
+        fg.passable_cells_ = passable;
+
+        if (!r.read_finite_f32(fg.cycle_.day_phase) ||
+            !r.read_finite_f32(fg.cycle_.season_phase) ||
+            !r.read_finite_f32(fg.cycle_.global_sunlight) ||
+            !r.read_finite_f32(fg.cycle_.global_temp_offset)) {
+            return fail("Invalid FieldGrid cycle state in .ccworld");
+        }
+
+        fg.rock_.resize(ncells);
+        if (!r.read_bytes(fg.rock_.data(), ncells)) {
+            return fail("Truncated FieldGrid rock mask in .ccworld");
+        }
+        uint32_t actual_passable = 0U;
+        for (uint8_t& rk : fg.rock_) {
+            if (rk > 1U) {
+                return fail("Invalid FieldGrid rock mask byte in .ccworld");
+            }
+            if (rk == 0U) {
+                ++actual_passable;
+            }
+        }
+        if (actual_passable != passable) {
+            return fail("FieldGrid passable_cells count mismatch with rock mask in .ccworld");
+        }
+
+        if (!r.read_finite_f32_vec(fg.elevation_, ncells) ||
+            !r.read_finite_f32_vec(fg.base_light_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.base_temperature_, ncells) ||
+            !r.read_finite_f32_vec(fg.flow_vx_, ncells) ||
+            !r.read_finite_f32_vec(fg.flow_vy_, ncells) ||
+            !r.read_finite_f32_vec(fg.sunlight_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.temperature_, ncells) ||
+            !r.read_finite_f32_vec(fg.dissolved_nutrient_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.plant_biomass_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.detritus_, ncells, true)) {
+            return fail("Truncated or invalid FieldGrid layer in .ccworld");
+        }
+        fg.nutrient_back_.assign(ncells, 0.0f);
+        fg.detritus_back_.assign(ncells, 0.0f);
+
+        for (uint32_t ch = 0; ch < FieldGrid::kPheromoneChannels; ++ch) {
+            if (!r.read_finite_f32_vec(fg.pheromone_[ch], ncells, true)) {
+                return fail("Truncated or invalid pheromone layer in .ccworld");
+            }
+            fg.pheromone_back_[ch].assign(ncells, 0.0f);
+        }
+
+        // 5. PhylogenyTracker state
+        uint32_t next_sid = 1U;
+        uint32_t num_species = 0U;
+        if (!r.read_u32(next_sid) || next_sid == 0U ||
+            !r.read_u32(num_species) || num_species > kMaxSerializedSpecies) {
+            return fail("Invalid PhylogenyTracker header in .ccworld");
+        }
+        // Minimum serialized size per SpeciesRecord is >= 100 bytes (guard against OOM reserve).
+        if (static_cast<uint64_t>(num_species) > static_cast<uint64_t>(r.remaining()) / 100ULL) {
+            return fail("Payload too small for declared PhylogenyTracker species count");
+        }
+        std::vector<SpeciesRecord> recs;
+        recs.reserve(num_species);
+        std::vector<uint32_t> seen_species_ids;
+        seen_species_ids.reserve(num_species);
+        for (uint32_t s = 0; s < num_species; ++s) {
+            SpeciesRecord rec{};
+            if (!r.read_u32(rec.species_id) || rec.species_id == 0U || rec.species_id >= next_sid ||
+                !r.read_u32(rec.parent_species_id) ||
+                !r.read_u64(rec.founder_entity_id) ||
+                !r.read_u64(rec.founded_tick) ||
+                !r.read_u64(rec.extinct_tick) ||
+                !r.read_u32(rec.alive_count) ||
+                !r.read_u32(rec.peak_population) || rec.alive_count > rec.peak_population ||
+                !r.read_u64(rec.total_births) ||
+                !r.read_u64(rec.total_deaths) ||
+                !r.read_u32(rec.max_generation) ||
+                !read_genome(r, rec.representative)) {
+                return fail("Truncated or invalid SpeciesRecord in .ccworld");
+            }
+            seen_species_ids.push_back(rec.species_id);
+            recs.push_back(std::move(rec));
+        }
+        std::sort(seen_species_ids.begin(), seen_species_ids.end());
+        for (size_t s = 1; s < seen_species_ids.size(); ++s) {
+            if (seen_species_ids[s] == seen_species_ids[s - 1]) {
+                return fail("Duplicate species_id in PhylogenyTracker in .ccworld");
+            }
+        }
+        sim->phylogeny_.restore(next_sid, std::move(recs));
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (sim->phylogeny_.find_species(p.species_id[i]) == nullptr) {
+                return fail("Entity references unregistered species_id in .ccworld");
+            }
+        }
+
+        if (r.remaining() != 0U) {
+            return fail("Unexpected trailing bytes in .ccworld payload");
+        }
+
+        // Rebuild spatial hash index for immediate inspection or stepping.
+        sim->spatial_hash_.rebuild(p.x.data(), p.y.data(), p.radius.data(), p.count());
+        return sim;
+    }
+};
+
+// ============================================================================
+// Public .ccgenome & .ccworld API
+// ============================================================================
+
+std::vector<uint8_t> serialize_genome(const GenomeFileData& data) {
+    Genome clean = data.genome;
+    sanitize_genome(clean);
+
+    BinaryWriter w(512);
+    w.write_u32(data.species_id);
+    w.write_u32(data.generation);
+    const uint32_t name_len = static_cast<uint32_t>(
+        std::min<size_t>(data.name.size(), kMaxSerializedNameBytes)
+    );
+    w.write_u32(name_len);
+    if (name_len > 0U) {
+        w.write_bytes(reinterpret_cast<const uint8_t*>(data.name.data()), name_len);
+    }
+    write_genome(w, clean);
+    return wrap_with_header(kGenomeMagic, kGenomeFormatVersion, w.buffer());
+}
+
+bool deserialize_genome(
+    const uint8_t* bytes,
+    size_t size,
+    GenomeFileData& out,
+    std::string* err
+) {
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    uint32_t version = 0;
+    if (!unwrap_header(bytes, size, kGenomeMagic, kGenomeFormatVersion, payload, payload_size, version, err)) {
+        return false;
+    }
+    (void)version;
+
+    BinaryReader r(payload, payload_size);
+    GenomeFileData tmp{};
+    uint32_t name_len = 0;
+    if (!r.read_u32(tmp.species_id) || !r.read_u32(tmp.generation) || !r.read_u32(name_len)) {
+        if (err) *err = "Truncated .ccgenome metadata";
+        return false;
+    }
+    if (name_len > kMaxSerializedNameBytes || r.remaining() < name_len) {
+        if (err) *err = "Invalid .ccgenome name length";
+        return false;
+    }
+    tmp.name.resize(name_len);
+    if (name_len > 0U && !r.read_bytes(reinterpret_cast<uint8_t*>(tmp.name.data()), name_len)) {
+        if (err) *err = "Truncated .ccgenome name";
+        return false;
+    }
+    if (!read_genome(r, tmp.genome)) {
+        if (err) *err = "Invalid or truncated genome payload in .ccgenome";
+        return false;
+    }
+    if (r.remaining() != 0U) {
+        if (err) *err = "Unexpected trailing bytes in .ccgenome payload";
+        return false;
+    }
+    out = std::move(tmp);
+    return true;
+}
+
+bool save_genome_file(const std::string& path, const GenomeFileData& data, std::string* err) {
+    return write_all_file(path, serialize_genome(data), err);
+}
+
+bool load_genome_file(const std::string& path, GenomeFileData& out, std::string* err) {
+    std::vector<uint8_t> bytes;
+    if (!read_all_file(path, bytes, err)) {
+        return false;
+    }
+    return deserialize_genome(bytes.data(), bytes.size(), out, err);
+}
+
+std::vector<uint8_t> serialize_world(const Simulation& sim) {
+    return WorldPersistenceAccess::serialize(sim);
+}
+
+std::unique_ptr<Simulation> deserialize_world(const uint8_t* bytes, size_t size, std::string* err) {
+    return WorldPersistenceAccess::deserialize(bytes, size, err);
+}
+
+bool save_world_file(const std::string& path, const Simulation& sim, std::string* err) {
+    return write_all_file(path, serialize_world(sim), err);
+}
+
+std::unique_ptr<Simulation> load_world_file(const std::string& path, std::string* err) {
+    std::vector<uint8_t> bytes;
+    if (!read_all_file(path, bytes, err)) {
+        return nullptr;
+    }
+    return deserialize_world(bytes.data(), bytes.size(), err);
+}
+
+} // namespace cc

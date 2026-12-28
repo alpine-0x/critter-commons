@@ -1,0 +1,23 @@
+# Build artifacts (builds should live in $HOME/.cache/projects/...)
+build/
+cmake-build-*/
+out/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Compiled objects & binaries
+*.o
+*.a
+*.so
+*.out
+critter_commons
+
+# Snapshots & temporary benchmark logs
+*.ccworld
+*.ccgenome
+*.csv

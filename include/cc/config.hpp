@@ -1,0 +1,202 @@
+#pragma once
+
+#include "cc/types.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace cc {
+
+struct WorldConfig {
+    // Spatial dimensions
+    float world_width = 2048.0f;
+    float world_height = 2048.0f;
+    uint32_t grid_width = 128;
+    uint32_t grid_height = 128;
+    float spatial_cell_size = 32.0f;
+    Topology topology = Topology::Toroidal;
+
+    // Simulation execution
+    uint64_t seed = 42;
+    float dt = 1.0f / 60.0f;
+    uint32_t num_threads = 0; // 0 = auto (hardware_concurrency)
+    uint32_t max_entities = 16384;
+    uint32_t initial_entities = 2000;
+
+    // Terrain & biome generation
+    float rock_threshold = 0.72f;        // Higher = fewer rock barriers
+    float base_temperature = 20.0f;      // Celsius
+    float temp_lat_gradient = 10.0f;     // Equator-to-pole gradient
+    float temp_season_amp = 8.0f;        // Seasonal swing amplitude
+    float temp_day_amp = 3.0f;           // Diurnal temperature swing
+    uint64_t day_length_ticks = 1800;    // 30s at 60Hz
+    uint64_t season_length_ticks = 14400; // 8 days per year
+
+    // Nutrient, plant & detritus cycle
+    float initial_dissolved_nutrient = 1.0f; // Per passable cell
+    float initial_plant_biomass = 0.35f;     // Per passable sunlit cell
+    float plant_carrying_capacity = 2.5f;
+    float plant_growth_rate = 0.08f;         // Units/sec scaled by sunlight & nutrient
+    float detritus_decay_rate = 0.05f;       // Fraction/sec decaying into dissolved nutrient
+    float nutrient_diffusion = 0.12f;        // Conservative diffusion rate (clamped <= 0.2 per step)
+    float nutrient_advection = 0.35f;        // Conservative flow advection coupling for dissolved nutrients
+    float detritus_advection = 0.25f;        // Conservative flow advection coupling for drifting detritus
+
+    // Current / flow field
+    float current_strength = 18.0f;          // Max ambient current speed (world units/sec)
+    float flow_drag = 0.8f;                  // Coupling of creatures to water current
+
+    // 3-channel pheromone grid
+    float pheromone_diffusion[3] = {0.10f, 0.14f, 0.08f};
+    float pheromone_decay[3] = {0.06f, 0.12f, 0.04f}; // Fraction/sec
+
+    // Entity baseline & Milestone 2 multi-cell physics / ecology parameters
+    float entity_radius = 6.0f;
+    float hex_cell_radius = 3.5f;            // Radius of each hex cell in multi-cell bodies
+    float sensor_radius = 48.0f;
+    float eye_vision_range = 96.0f;          // Max Eye ray/cone range at full contrast
+    float eye_half_fov = 0.85f;              // Eye cone half-angle in radians (~49 deg)
+    float max_speed = 90.0f;
+    float max_omega = 7.0f;
+    float linear_drag = 1.4f;
+    float angular_drag = 3.0f;
+    float restitution = 0.25f;               // Rigid-body collision bounciness [0, 1]
+    float basal_energy_burn = 0.15f;         // Baseline metabolic rate scale (Energy/sec per Core equiv)
+    float dormancy_upkeep_scale = 0.15f;     // Fraction of basal upkeep burned while dormant
+    float temp_penalty_rate = 0.015f;        // Extra metabolic burn per degC beyond comfort band
+    float graze_rate = 0.25f;                // Plant / detritus biomass ingested per second per Mouth
+    float energy_per_plant = 12.0f;          // ATP energy extracted per unit plant biomass
+    float energy_per_detritus = 11.0f;       // ATP energy extracted per unit meat/detritus biomass
+    float photosynthesis_rate = 1.8f;        // ATP/sec per Photosynthesizer cell at full sunlight
+    float muscle_thrust_force = 42.0f;       // Thrust force per Muscle cell at full drive
+    float muscle_steer_torque = 200.0f;      // Steering torque per Muscle cell at full turn
+    float muscle_energy_cost = 0.25f;        // Energy/sec per fully driven Muscle cell
+    float spike_base_damage = 1.8f;          // Base Spike puncture damage per impact
+    float spike_velocity_damage = 0.09f;     // Extra Spike damage per unit closing speed
+    float mouth_bite_rate = 3.5f;            // HP damage/sec per biting Mouth cell
+    float mouth_bite_energy_gain = 1.6f;     // ATP energy gained per HP bitten from prey
+    float venom_base_dose = 4.5f;            // Toxin dose injected on Venom contact
+    float toxin_hp_damage_rate = 0.35f;      // HP/sec lost per unit toxin load
+    float toxin_energy_drain_rate = 0.20f;   // Energy/sec drained per unit toxin load
+    float toxin_decay_rate = 0.35f;          // Natural toxin clearance rate (1/sec)
+    float pheromone_emit_cost = 0.18f;       // Energy cost per unit pheromone emitted
+    float color_mod_energy_cost = 0.08f;     // Energy/sec for active coloration / glow
+    float parasite_siphon_rate = 2.8f;       // Energy/sec siphoned by Grip host latch
+    float rock_anchor_drag = 18.0f;          // Extra holding drag when Grip is anchored to rock
+    float cell_regen_rate = 1.2f;            // HP/sec regenerated per damaged cell
+    float cell_regen_energy_cost = 0.45f;    // Energy spent per HP regenerated
+    float cell_growth_energy_cost = 5.5f;    // Energy spent to bud one new cell along blueprint
+    float spore_launch_energy = 7.5f;        // Parent energy cost to launch a spore
+    float spore_launch_speed = 18.0f;        // Initial drift impulse of launched spore
+    uint32_t spore_cooldown_ticks = 180;     // Cooldown between spore launches
+    uint32_t spore_min_drift_ticks = 60;     // Min drift ticks before spore can germinate
+    uint32_t spore_max_drift_ticks = 480;    // Max drift ticks before forced germination
+    bool enable_ecology = true;              // Grazing, photosynthesis, combat, growth, spores, death
+
+    // Milestone 3 genetics, reproduction, speciation & abiogenesis parameters
+    float mutation_rate_scale = 1.0f;        // Global multiplier on creature evolvable mutation_rate
+    float sexual_energy_cost_scale = 0.65f;  // Per-parent energy multiplier for sexual mating (< 1.0 favors sex)
+    float repro_min_energy = 6.0f;           // Minimum absolute energy required to reproduce
+    float mating_distance_threshold = 0.35f; // Max genetic distance for two creatures to mate sexually
+    float speciation_threshold = 0.28f;      // Genetic distance from species representative to branch a new clade
+    uint32_t repro_cooldown_ticks = 180;     // Cooldown ticks between reproduction events
+    uint32_t repro_min_age_ticks = 120;      // Minimum age ticks before reproduction
+    uint32_t abiogenesis_floor = 0;          // 0 = disabled; >0 = spawn primordial seeds when alive < floor
+    uint32_t abiogenesis_interval_ticks = 60;// Ticks between abiogenesis floor checks
+    uint32_t abiogenesis_batch = 2;          // Max primordial seeds spawned per abiogenesis check
+    bool enable_reproduction = true;         // Asexual budding & sexual crossover reproduction
+
+    [[nodiscard]] std::optional<std::string> validate() const {
+        auto is_pos = [](float v) noexcept { return std::isfinite(v) && v > 0.0f; };
+        auto is_nonneg = [](float v) noexcept { return std::isfinite(v) && v >= 0.0f; };
+
+        if (!is_pos(world_width)) {
+            return "world_width must be finite and > 0";
+        }
+        if (!is_pos(world_height)) {
+            return "world_height must be finite and > 0";
+        }
+        if (grid_width < 4 || grid_height < 4) {
+            return "grid_width and grid_height must be >= 4";
+        }
+        if (static_cast<uint64_t>(grid_width) * static_cast<uint64_t>(grid_height) > 16777216ULL) {
+            return "grid_width * grid_height must be <= 16777216";
+        }
+        if (!is_pos(spatial_cell_size)) {
+            return "spatial_cell_size must be finite and > 0";
+        }
+        const double est_cols = std::ceil(static_cast<double>(world_width) / static_cast<double>(spatial_cell_size));
+        const double est_rows = std::ceil(static_cast<double>(world_height) / static_cast<double>(spatial_cell_size));
+        if (!(est_cols >= 1.0 && est_rows >= 1.0) || est_cols > 65536.0 || est_rows > 65536.0 ||
+            (est_cols * est_rows) > 16777216.0) {
+            return "spatial hash grid dimensions exceed safe limit (max 16777216 cells)";
+        }
+        if (!is_pos(dt)) {
+            return "dt must be finite and > 0";
+        }
+        if (max_entities == 0) {
+            return "max_entities must be > 0";
+        }
+        if (initial_entities > max_entities) {
+            return "initial_entities cannot exceed max_entities";
+        }
+        if (!std::isfinite(rock_threshold) || !std::isfinite(base_temperature) ||
+            !std::isfinite(temp_lat_gradient) || !std::isfinite(temp_season_amp) ||
+            !std::isfinite(temp_day_amp)) {
+            return "terrain and temperature parameters must be finite";
+        }
+        if (day_length_ticks == 0 || season_length_ticks == 0) {
+            return "day_length_ticks and season_length_ticks must be > 0";
+        }
+        if (!is_nonneg(initial_dissolved_nutrient) || !is_nonneg(initial_plant_biomass) ||
+            !is_nonneg(plant_carrying_capacity) || !is_nonneg(plant_growth_rate) ||
+            !is_nonneg(detritus_decay_rate) || !is_nonneg(nutrient_diffusion) ||
+            !is_nonneg(nutrient_advection) || !is_nonneg(detritus_advection)) {
+            return "nutrient, plant, and detritus parameters must be finite and >= 0";
+        }
+        if (!is_nonneg(current_strength) || !is_nonneg(flow_drag)) {
+            return "current_strength and flow_drag must be finite and >= 0";
+        }
+        for (int ch = 0; ch < 3; ++ch) {
+            if (!is_nonneg(pheromone_diffusion[ch]) || !is_nonneg(pheromone_decay[ch])) {
+                return "pheromone diffusion and decay parameters must be finite and >= 0";
+            }
+        }
+        if (!is_pos(entity_radius) || !is_pos(hex_cell_radius) ||
+            !is_nonneg(sensor_radius) || !is_nonneg(eye_vision_range) ||
+            !is_pos(eye_half_fov) || eye_half_fov > kPi ||
+            !is_nonneg(max_speed) || !is_nonneg(max_omega) ||
+            !is_nonneg(linear_drag) || !is_nonneg(angular_drag) ||
+            !is_nonneg(restitution) || restitution > 1.0f ||
+            !is_nonneg(basal_energy_burn) || !is_nonneg(dormancy_upkeep_scale) ||
+            !is_nonneg(temp_penalty_rate) || !is_nonneg(graze_rate) ||
+            !is_nonneg(energy_per_plant) || !is_nonneg(energy_per_detritus) ||
+            !is_nonneg(photosynthesis_rate) || !is_nonneg(muscle_thrust_force) ||
+            !is_nonneg(muscle_steer_torque) || !is_nonneg(muscle_energy_cost) ||
+            !is_nonneg(spike_base_damage) || !is_nonneg(spike_velocity_damage) ||
+            !is_nonneg(mouth_bite_rate) || !is_nonneg(mouth_bite_energy_gain) ||
+            !is_nonneg(venom_base_dose) || !is_nonneg(toxin_hp_damage_rate) ||
+            !is_nonneg(toxin_energy_drain_rate) || !is_nonneg(toxin_decay_rate) ||
+            !is_nonneg(pheromone_emit_cost) || !is_nonneg(color_mod_energy_cost) ||
+            !is_nonneg(parasite_siphon_rate) || !is_nonneg(rock_anchor_drag) ||
+            !is_nonneg(cell_regen_rate) || !is_nonneg(cell_regen_energy_cost) ||
+            !is_nonneg(cell_growth_energy_cost) || !is_nonneg(spore_launch_energy) ||
+            !is_nonneg(spore_launch_speed)) {
+            return "entity physics and ecology parameters must be finite and valid";
+        }
+        if (!is_nonneg(mutation_rate_scale) ||
+            !is_pos(sexual_energy_cost_scale) || sexual_energy_cost_scale > 2.0f ||
+            !is_nonneg(repro_min_energy) ||
+            !is_nonneg(mating_distance_threshold) ||
+            !is_nonneg(speciation_threshold) ||
+            abiogenesis_interval_ticks == 0 ||
+            abiogenesis_batch == 0) {
+            return "genetics, reproduction, and abiogenesis parameters must be finite and valid";
+        }
+        return std::nullopt;
+    }
+};
+
+} // namespace cc

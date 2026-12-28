@@ -1,0 +1,241 @@
+#pragma once
+
+#include "cc/config.hpp"
+#include "cc/entity_pool.hpp"
+#include "cc/field_grid.hpp"
+#include "cc/genetics.hpp"
+#include "cc/gp_vm.hpp"
+#include "cc/morphology.hpp"
+#include "cc/spatial_hash.hpp"
+#include "cc/thread_pool.hpp"
+#include "cc/types.hpp"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace cc {
+
+struct WorldPersistenceAccess;
+
+struct SimStats {
+    uint64_t tick = 0;
+    uint32_t alive_entities = 0;
+    uint32_t total_cells = 0;
+    uint32_t dormant_entities = 0;
+    uint32_t spore_entities = 0;
+    uint32_t latched_entities = 0;
+    uint32_t extant_species = 0;
+    uint32_t total_species = 0;
+    uint32_t extinct_species = 0;
+    uint32_t max_generation = 0;
+    uint64_t total_spawns = 0;
+    uint64_t total_deaths = 0;
+    uint64_t total_spores_launched = 0;
+    uint64_t total_asexual_births = 0;
+    uint64_t total_sexual_births = 0;
+    uint64_t total_abiogenesis_spawns = 0;
+    uint64_t total_mutations = 0;
+    uint64_t total_cells_grown = 0;
+    uint64_t total_cells_severed = 0;
+    double dissolved_nutrient = 0.0;
+    double plant_biomass = 0.0;
+    double detritus = 0.0;
+    double entity_biomass = 0.0;
+    double total_matter = 0.0;
+    double mean_energy = 0.0;
+    double mean_genome_length = 0.0;
+    double mean_mutation_rate = 0.0;
+    double mean_diet = 0.0;
+    double mean_toxin_resistance = 0.0;
+    double mean_temp_preference = 0.0;
+    double mean_mating_preference = 0.0;
+    double mean_cells_per_entity = 0.0;
+    uint32_t trophic_autotrophs = 0;
+    uint32_t trophic_herbivores = 0;
+    uint32_t trophic_omnivores = 0;
+    uint32_t trophic_carnivores = 0;
+    uint32_t trophic_parasites = 0;
+    uint32_t trophic_scavengers = 0;
+    float global_sunlight = 0.0f;
+    float global_temp_offset = 0.0f;
+    float day_phase = 0.0f;
+    float season_phase = 0.0f;
+    std::array<uint32_t, kCellTypeCount> cell_type_counts{};
+};
+
+struct LiveClimateUpdate {
+    bool has_base_temperature = false;
+    float base_temperature = 20.0f;
+    bool has_temp_season_amp = false;
+    float temp_season_amp = 8.0f;
+    bool has_temp_day_amp = false;
+    float temp_day_amp = 3.0f;
+    bool has_plant_growth_rate = false;
+    float plant_growth_rate = 0.08f;
+    bool has_current_strength = false;
+    float current_strength = 18.0f;
+    bool has_mutation_rate_scale = false;
+    float mutation_rate_scale = 1.0f;
+    bool has_abiogenesis_floor = false;
+    uint32_t abiogenesis_floor = 0;
+    bool has_enable_ecology = false;
+    bool enable_ecology = true;
+    bool has_enable_reproduction = false;
+    bool enable_reproduction = true;
+};
+
+struct CellContact {
+    uint32_t other_dense = 0;
+    uint8_t cell_a = 0;
+    uint8_t cell_b = 0;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float penetration = 0.0f;
+    float rel_ax = 0.0f;
+    float rel_ay = 0.0f;
+    float rel_bx = 0.0f;
+    float rel_by = 0.0f;
+};
+
+enum class BirthKind : uint8_t {
+    Spore = 0,
+    Asexual = 1,
+    Sexual = 2,
+};
+
+struct PendingBirth {
+    EntitySpawnDesc desc{};
+    uint32_t parent_species_id = 0;
+    BirthKind kind = BirthKind::Asexual;
+    uint32_t mutation_events = 0;
+};
+
+// Deterministic multi-threaded simulation core using a two-phase step:
+//   Phase 1 (Parallel Read/Compute): field sensing, Eye directional vision, narrowphase hex-cell
+//            contact detection, Linear GP bytecode VM execution, Muscle CoM thrust/torque & flow forces.
+//   Phase 2 (Ordered Commit): pairwise rigid-body impulses, sexual crossover mating, cell combat
+//            (Spike/Mouth/Venom/Grip), cell severing & disconnection pruning, Grip latches, multi-cell
+//            rock/wall collisions, dormancy/toxins/photosynthesis/grazing/scavenging/pheromones/growth/
+//            asexual budding/spores, death sweep, phylogeny speciation commit & soft abiogenesis floor.
+class Simulation {
+public:
+    static constexpr uint32_t kMaxContactsPerEntity = 24;
+    static constexpr uint32_t kMaxContactsPerPair = 4;
+
+    explicit Simulation(const WorldConfig& config);
+
+    // Advances the simulation by one fixed timestep (config.dt).
+    void step();
+
+    // Advances the simulation by `steps` fixed timesteps.
+    void step_n(uint64_t steps);
+
+    // Spawns an entity directly into the pool (caller should invoke between steps).
+    // Automatically resolves position according to topology and registers its species in phylogeny.
+    EntityHandle spawn_entity(EntitySpawnDesc desc);
+
+    // Extracts the full Genome (blueprint + traits + Linear GP program) of a living entity.
+    [[nodiscard]] Genome extract_genome(uint32_t dense_idx) const noexcept;
+
+    // Non-mutating debug evaluation of entity `dense_idx`'s Linear GP VM for live register inspection.
+    bool evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& out) const noexcept;
+
+    // Interactive inspection & God-mode sandbox helpers (caller invokes between steps).
+    [[nodiscard]] uint32_t find_dense_by_id(uint64_t entity_id) const noexcept;
+    [[nodiscard]] uint32_t pick_entity_at(float wx, float wy, float max_dist) const noexcept;
+    [[nodiscard]] uint32_t find_species_member(uint32_t species_id) const noexcept;
+    void apply_live_climate(const LiveClimateUpdate& upd);
+    uint32_t apply_rock_brush(float wx, float wy, float radius, bool add_rock);
+    uint32_t cull_in_radius(float wx, float wy, float radius);
+    uint32_t cull_fraction(float fraction, uint64_t seed_salt = 0);
+    bool kill_entity_by_id(uint64_t entity_id);
+    uint32_t mutate_in_radius(float wx, float wy, float radius, float intensity, uint64_t seed_salt = 0);
+    bool mutate_entity_by_id(uint64_t entity_id, float intensity, uint64_t seed_salt = 0);
+    EntityHandle spawn_archetype_at(uint32_t archetype_idx, float wx, float wy, uint64_t seed_salt = 0);
+    EntityHandle spawn_genome_at(
+        const Genome& genome,
+        float wx,
+        float wy,
+        uint32_t preferred_species_id = 0,
+        uint32_t generation = 0
+    );
+
+    [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
+    [[nodiscard]] uint64_t tick() const noexcept { return tick_; }
+    [[nodiscard]] uint32_t thread_count() const noexcept { return thread_pool_.thread_count(); }
+
+    [[nodiscard]] const EntityPool& entities() const noexcept { return pool_; }
+    [[nodiscard]] EntityPool& entities_mut() noexcept { return pool_; }
+    [[nodiscard]] const FieldGrid& fields() const noexcept { return fields_; }
+    [[nodiscard]] FieldGrid& fields_mut() noexcept { return fields_; }
+    [[nodiscard]] const SpatialHashGrid& spatial_hash() const noexcept { return spatial_hash_; }
+    [[nodiscard]] const PhylogenyTracker& phylogeny() const noexcept { return phylogeny_; }
+
+    [[nodiscard]] SimStats compute_stats() const noexcept;
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+
+private:
+    friend struct WorldPersistenceAccess;
+    struct UninitializedTag {};
+    Simulation(const WorldConfig& config, UninitializedTag);
+
+    void init_scratch_buffers();
+    void spawn_initial_population();
+    [[nodiscard]] VisionReading compute_entity_vision(
+        uint32_t dense_idx,
+        float cos_a,
+        float sin_a,
+        const std::array<float, kMaxBodyCells>& cell_wx,
+        const std::array<float, kMaxBodyCells>& cell_wy
+    ) const noexcept;
+    [[nodiscard]] std::array<float, kGpSensorCount> build_sensor_inputs(
+        uint32_t dense_idx,
+        float cos_a,
+        float sin_a,
+        float look_ahead
+    ) const noexcept;
+    void phase1_parallel_compute();
+    void phase2_ordered_commit();
+    void run_abiogenesis_floor();
+
+    void apply_cell_combat(
+        uint32_t attacker,
+        uint8_t att_cell,
+        uint32_t defender,
+        uint8_t def_cell,
+        float nx_att_to_def,
+        float ny_att_to_def,
+        float closing_speed,
+        float dt
+    ) noexcept;
+
+    WorldConfig config_;
+    ThreadPool thread_pool_;
+    EntityPool pool_;
+    SpatialHashGrid spatial_hash_;
+    FieldGrid fields_;
+    PhylogenyTracker phylogeny_;
+
+    // Pre-allocated Phase 1 -> Phase 2 scratch buffers (zero per-tick heap allocations).
+    std::vector<CellContact> contacts_;
+    std::vector<uint32_t> contact_counts_;
+    std::vector<uint8_t> body_dirty_;
+    std::vector<uint8_t> mated_this_tick_;
+    std::vector<float> sep_dx_;
+    std::vector<float> sep_dy_;
+    std::vector<PendingBirth> pending_births_;
+
+    uint64_t tick_ = 0;
+    uint64_t total_spawns_ = 0;
+    uint64_t total_deaths_ = 0;
+    uint64_t total_spores_launched_ = 0;
+    uint64_t total_asexual_births_ = 0;
+    uint64_t total_sexual_births_ = 0;
+    uint64_t total_abiogenesis_spawns_ = 0;
+    uint64_t total_mutations_ = 0;
+    uint64_t total_cells_grown_ = 0;
+    uint64_t total_cells_severed_ = 0;
+};
+
+} // namespace cc

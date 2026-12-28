@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Critter Commons — Evolutionary Artificial Life</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Header / Transport Bar -->
+    <header id="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="conn-dot" title="WebSocket Connection"></span>
+        <h1>Critter Commons</h1>
+        <span class="badge" id="topo-badge">TOROIDAL</span>
+      </div>
+
+      <div class="transport">
+        <button id="btn-pause" class="btn btn-primary" title="Play / Pause (Space)">Pause</button>
+        <button id="btn-step" class="btn" title="Single Step (.)">Step</button>
+        <select id="sel-speed" class="select" title="Simulation Speed">
+          <option value="0.2">0.2x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="2">2.0x</option>
+          <option value="4">4.0x</option>
+          <option value="10">10x</option>
+        </select>
+        <button id="btn-turbo" class="btn btn-turbo" title="Uncapped Multi-Core Turbo Fast-Forward">Turbo</button>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="pill"><span class="lbl">Tick</span><span class="val" id="hud-tick">0</span></div>
+        <div class="pill"><span class="lbl">Alive</span><span class="val" id="hud-alive">0</span></div>
+        <div class="pill"><span class="lbl">Species</span><span class="val" id="hud-species">0</span></div>
+        <div class="pill"><span class="lbl">TPS</span><span class="val" id="hud-tps">0</span></div>
+        <div class="pill" id="hud-cycle-pill"><span class="lbl">Cycle</span><span class="val" id="hud-cycle">Day • Spring</span></div>
+      </div>
+
+      <div class="header-actions">
+        <button id="btn-save-world" class="btn" title="Download .ccworld Snapshot">Save</button>
+        <button id="btn-load-world" class="btn" title="Upload .ccworld Snapshot">Load</button>
+        <input id="file-load-world" type="file" accept=".ccworld" hidden />
+        <input id="file-import-genome" type="file" accept=".ccgenome" hidden />
+        <button id="btn-toggle-drawer" class="btn" title="Toggle Inspector / Analytics Drawer">Panels</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div id="workspace">
+      <!-- Viewport Container -->
+      <main id="viewport-wrap">
+        <canvas id="gl-canvas"></canvas>
+        <canvas id="hud-canvas"></canvas>
+
+        <!-- Left Floating God-Mode Tool Palette -->
+        <aside id="tool-palette" class="floating-bar">
+          <div class="tool-group">
+            <button class="tool-btn active" data-tool="select" title="Select & Inspect Creature (Click)">Inspect</button>
+            <button class="tool-btn" data-tool="pan" title="Pan Camera">Pan</button>
+          </div>
+          <div class="tool-sep"></div>
+          <div class="tool-group">
+            <button class="tool-btn" data-tool="rock_add" title="Paint Rock Barrier">+Rock</button>
+            <button class="tool-btn" data-tool="rock_erase" title="Erase Rock Barrier">-Rock</button>
+            <button class="tool-btn" data-tool="nutrient" title="Paint Dissolved Nutrients">Nutr</button>
+            <button class="tool-btn" data-tool="plant" title="Paint Algae / Plants">Plant</button>
+            <button class="tool-btn" data-tool="detritus" title="Drop Edible Detritus / Meat">Meat</button>
+            <button class="tool-btn" data-tool="heat" title="Warm Local Biome">Heat</button>
+            <button class="tool-btn" data-tool="cold" title="Cool Local Biome">Cold</button>
+          </div>
+          <div class="tool-sep"></div>
+          <div class="tool-group">
+            <button class="tool-btn phero-r" data-tool="phero0" title="Paint Pheromone Ch 0 (Red)">Ph0</button>
+            <button class="tool-btn phero-g" data-tool="phero1" title="Paint Pheromone Ch 1 (Green)">Ph1</button>
+            <button class="tool-btn phero-b" data-tool="phero2" title="Paint Pheromone Ch 2 (Blue)">Ph2</button>
+          </div>
+          <div class="tool-sep"></div>
+          <div class="tool-group">
+            <button class="tool-btn" data-tool="spawn" title="Spawn Selected Archetype / Imported Genome">Spawn</button>
+            <button class="tool-btn" data-tool="mutate" title="Mutate Creatures in Brush">Mutate</button>
+            <button class="tool-btn danger" data-tool="cull" title="Cull Creatures in Brush">Cull</button>
+          </div>
+          <div id="brush-controls" class="brush-controls">
+            <label>R <input id="brush-radius" type="range" min="12" max="220" value="56" /></label>
+            <label>Str <input id="brush-strength" type="range" min="0.2" max="4" step="0.1" value="1" /></label>
+            <select id="spawn-archetype" class="select small" title="Spawn Archetype">
+              <option value="0">Autotroph</option>
+              <option value="1">Grazer</option>
+              <option value="2">Predator</option>
+              <option value="3">Scavenger</option>
+              <option value="4">Parasite</option>
+              <option value="5">Filter</option>
+              <option value="imported">Imported .ccgenome</option>
+            </select>
+          </div>
+        </aside>
+
+        <!-- Bottom-Left Overlay Toggle Bar -->
+        <div id="overlay-bar" class="floating-bar">
+          <button class="ov-btn active" data-ov="biome" title="Biome & Algae Layer">Biomes</button>
+          <button class="ov-btn" data-ov="nutrient" title="Dissolved Nutrient Overlay">Nutrients</button>
+          <button class="ov-btn" data-ov="temp" title="Temperature Heatmap Overlay">Temp</button>
+          <button class="ov-btn" data-ov="flow" title="2D Current Flow Field Vectors">Currents</button>
+          <button class="ov-btn" data-ov="phero" title="3-Channel Pheromone RGB Plumes">Pheromones</button>
+          <button class="ov-btn active" data-ov="vision" title="Selected Creature Eye Vision Cones & Ray">Vision</button>
+          <div class="tool-sep-v"></div>
+          <button id="btn-fit" class="ov-btn" title="Fit Entire World (F)">Fit</button>
+        </div>
+
+        <!-- Follow Camera Pill -->
+        <div id="follow-pill" class="hidden">
+          <span>Following #<strong id="follow-id">0</strong></span>
+          <button id="btn-unfollow" class="btn-xs">Stop</button>
+        </div>
+
+        <!-- Toast Banner -->
+        <div id="toast" class="hidden"></div>
+      </main>
+
+      <!-- Right Collapsible Drawer -->
+      <aside id="drawer">
+        <nav class="tabs">
+          <button class="tab-btn active" data-tab="inspector">Inspector & GP</button>
+          <button class="tab-btn" data-tab="analytics">Ecology & Clades</button>
+          <button class="tab-btn" data-tab="sandbox">Climate & World</button>
+        </nav>
+
+        <!-- Tab 1: Deep Creature Inspector & GP Bytecode Debugger -->
+        <section id="tab-inspector" class="tab-panel active">
+          <div id="insp-empty" class="empty-state">
+            Click any creature in the viewport to inspect its hex-cell anatomy, vitals, vision cone, and live Linear GP bytecode registers.
+          </div>
+
+          <div id="insp-body" class="hidden">
+            <div class="insp-header">
+              <div>
+                <div class="insp-title">
+                  <span id="insp-swatch" class="swatch"></span>
+                  <strong>Creature #<span id="insp-id">0</span></strong>
+                  <span class="tag" id="insp-species">Sp 1</span>
+                  <span class="tag" id="insp-gen">Gen 0</span>
+                </div>
+                <div class="insp-sub" id="insp-sub">Age 0t • Parent #0</div>
+              </div>
+              <div class="insp-actions">
+                <button id="btn-follow" class="btn-xs">Follow</button>
+                <button id="btn-insp-mutate" class="btn-xs">Mutate</button>
+                <button id="btn-insp-export" class="btn-xs">Export</button>
+                <button id="btn-insp-kill" class="btn-xs danger">Kill</button>
+              </div>
+            </div>
+
+            <div class="vitals-grid">
+              <div class="bar-row"><span>Energy</span><div class="bar"><div id="bar-energy" class="fill energy"></div></div><span id="txt-energy" class="num">0/0</span></div>
+              <div class="bar-row"><span>HP</span><div class="bar"><div id="bar-hp" class="fill hp"></div></div><span id="txt-hp" class="num">0/0</span></div>
+              <div class="bar-row"><span>Toxin</span><div class="bar"><div id="bar-toxin" class="fill toxin"></div></div><span id="txt-toxin" class="num">0</span></div>
+              <div class="bar-row"><span>Biomass</span><div class="bar"><div id="bar-bio" class="fill bio"></div></div><span id="txt-bio" class="num">0</span></div>
+            </div>
+
+            <div class="status-badges" id="insp-badges"></div>
+
+            <div class="card">
+              <div class="card-hdr">
+                <span>Hex-Lattice Anatomy & Cell HP</span>
+                <span id="insp-cell-hover" class="muted">Hover a cell</span>
+              </div>
+              <canvas id="anatomy-canvas" width="320" height="190"></canvas>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr"><span>Physiology & Life-History Traits</span></div>
+              <div id="insp-traits" class="traits-grid"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr">
+                <span>Linear GP Bytecode</span>
+                <span id="insp-gp-meta" class="muted">0 inst • 0 steps</span>
+              </div>
+              <pre id="insp-gp-code" class="gp-code"></pre>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr">
+                <span>Live GP Register Bank (64)</span>
+                <div class="reg-tabs">
+                  <button class="reg-tab active" data-bank="sensors">Sensors</button>
+                  <button class="reg-tab" data-bank="memory">Memory</button>
+                  <button class="reg-tab" data-bank="outputs">Outputs</button>
+                </div>
+              </div>
+              <div id="insp-gp-regs" class="reg-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Live Ecology & Phylogeny Analytics -->
+        <section id="tab-analytics" class="tab-panel">
+          <div class="card">
+            <div class="card-hdr"><span>Population & States</span><span id="ch-pop-legend" class="muted"></span></div>
+            <canvas id="chart-pop" class="chart-canvas" width="340" height="115"></canvas>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr"><span>Matter & Biomass Conservation</span><span id="ch-mat-legend" class="muted"></span></div>
+            <canvas id="chart-matter" class="chart-canvas" width="340" height="115"></canvas>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr"><span>Trophic Breakdown</span><span id="ch-troph-legend" class="muted"></span></div>
+            <canvas id="chart-trophic" class="chart-canvas" width="340" height="115"></canvas>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr"><span>Evolved Trait Trends</span><span id="ch-trait-legend" class="muted"></span></div>
+            <canvas id="chart-traits" class="chart-canvas" width="340" height="115"></canvas>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr">
+              <span>Phylogeny Clade Tree</span>
+              <span id="phylo-summary" class="muted">0 clades</span>
+            </div>
+            <canvas id="chart-phylo" class="chart-canvas" width="340" height="130"></canvas>
+            <div class="clade-table-wrap">
+              <table class="clade-table">
+                <thead>
+                  <tr><th>Sp</th><th>Par</th><th>Alive</th><th>Peak</th><th>Gen</th><th>Diet</th></tr>
+                </thead>
+                <tbody id="clade-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: Sandbox, Climate & World Persistence -->
+        <section id="tab-sandbox" class="tab-panel">
+          <div class="card">
+            <div class="card-hdr"><span>Climate & Evolution Knobs</span></div>
+            <div class="knobs-list">
+              <label class="knob">
+                <span>Base Temperature (<strong id="kv-temp">20</strong>°C)</span>
+                <input id="k-temp" type="range" min="-5" max="45" step="0.5" value="20" />
+              </label>
+              <label class="knob">
+                <span>Seasonal Swing (±<strong id="kv-season">8</strong>°C)</span>
+                <input id="k-season" type="range" min="0" max="25" step="0.5" value="8" />
+              </label>
+              <label class="knob">
+                <span>Diurnal Swing (±<strong id="kv-day">3</strong>°C)</span>
+                <input id="k-day" type="range" min="0" max="15" step="0.5" value="3" />
+              </label>
+              <label class="knob">
+                <span>Plant Growth Rate (<strong id="kv-plant">0.08</strong>)</span>
+                <input id="k-plant" type="range" min="0" max="0.4" step="0.01" value="0.08" />
+              </label>
+              <label class="knob">
+                <span>Current Strength (<strong id="kv-flow">18</strong>)</span>
+                <input id="k-flow" type="range" min="0" max="60" step="1" value="18" />
+              </label>
+              <label class="knob">
+                <span>Mutation Rate Scale (<strong id="kv-mut">1.0</strong>x)</span>
+                <input id="k-mut" type="range" min="0" max="5" step="0.1" value="1" />
+              </label>
+              <label class="knob">
+                <span>Abiogenesis Floor (<strong id="kv-abio">0</strong>)</span>
+                <input id="k-abio" type="range" min="0" max="300" step="5" value="0" />
+              </label>
+              <div class="toggle-row">
+                <label><input id="k-ecology" type="checkbox" checked /> Enable Ecology</label>
+                <label><input id="k-repro" type="checkbox" checked /> Enable Reproduction</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr"><span>God-Mode Actions & Genomes</span></div>
+            <div class="btn-grid">
+              <button id="btn-cull-50" class="btn danger">Cull 50% Extinction</button>
+              <button id="btn-import-genome" class="btn">Import .ccgenome</button>
+            </div>
+            <div id="imported-genome-status" class="muted small-note">No imported genome loaded.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr"><span>Generate New World</span></div>
+            <div class="form-grid">
+              <label>Seed <input id="nw-seed" type="number" value="42" min="0" /></label>
+              <label>Initial Entities <input id="nw-entities" type="number" value="1500" min="0" max="16384" /></label>
+              <label>World Size <input id="nw-size" type="number" value="2048" min="512" max="8192" step="256" /></label>
+              <label>Grid Size <input id="nw-grid" type="number" value="128" min="32" max="256" step="16" /></label>
+              <label>Topology
+                <select id="nw-topo" class="select">
+                  <option value="toroidal">Toroidal (Wrap)</option>
+                  <option value="bounded">Bounded (Walls)</option>
+                </select>
+              </label>
+            </div>
+            <button id="btn-reset-world" class="btn btn-primary full-width">Reset & Generate World</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

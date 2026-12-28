@@ -1,0 +1,180 @@
+#pragma once
+
+#include "cc/gp_vm.hpp"
+#include "cc/morphology.hpp"
+#include "cc/types.hpp"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace cc {
+
+struct WorldPersistenceAccess;
+
+constexpr uint8_t kEntityFlagAlive = 1U << 0;
+constexpr uint8_t kEntityFlagDormant = 1U << 1;
+constexpr uint8_t kEntityFlagPendingDeath = 1U << 2;
+constexpr uint8_t kEntityFlagSpore = 1U << 3;
+constexpr uint8_t kEntityFlagManualControl = 1U << 4;
+
+struct EntitySpawnDesc {
+    float x = 0.0f;
+    float y = 0.0f;
+    float angle = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float omega = 0.0f;
+    float radius = 6.0f;
+    float mass = 1.0f;
+    float inertia = 18.0f;
+    float drag = 1.4f;
+    float energy = 10.0f;
+    float max_energy = 25.0f;
+    float hp = 10.0f;
+    float max_hp = 10.0f;
+    float biomass = 1.0f;
+    float color_r = 0.3f;
+    float color_g = 0.8f;
+    float color_b = 0.4f;
+    uint32_t species_id = 1;
+    uint8_t flags = kEntityFlagAlive;
+
+    // Milestone 2 multi-cell morphology & physiology options.
+    // When use_blueprint == false, spawns a 1-cell Core using the explicit mass/inertia/radius/hp/energy above.
+    bool use_blueprint = false;
+    BodyBlueprint blueprint{};
+    uint32_t initial_grown_cells = 0; // 0 = grow entire blueprint; 1 = 1-cell zygote; N = first N cells
+    float cell_radius = 3.5f;
+    float drag_scale = 1.4f;
+    PhysiologyTraits traits{};
+    bool use_traits_color = false;
+    uint64_t parent_id = 0;
+    float initial_energy_ratio = -1.0f; // >= 0 overrides energy = max_energy * ratio when use_blueprint == true
+
+    // Milestone 3 Linear GP brain & lineage options.
+    bool use_program = false;
+    GpProgram program{};
+    uint32_t generation = 0;
+};
+
+// Pre-allocated Structure-of-Arrays (SoA) entity pool with generational handles.
+// Guaranteed zero heap allocations during spawn, despawn, and simulation ticks after init().
+class EntityPool {
+public:
+    EntityPool() = default;
+    explicit EntityPool(uint32_t capacity);
+
+    void init(uint32_t capacity);
+    void clear() noexcept;
+
+    [[nodiscard]] EntityHandle spawn(const EntitySpawnDesc& desc) noexcept;
+    bool despawn(EntityHandle handle) noexcept;
+    bool despawn_dense(uint32_t dense_idx) noexcept;
+
+    [[nodiscard]] bool is_alive(EntityHandle handle) const noexcept;
+    [[nodiscard]] uint32_t resolve_dense(EntityHandle handle) const noexcept;
+    [[nodiscard]] EntityHandle handle_at(uint32_t dense_idx) const noexcept;
+
+    // Synchronizes rigid-body & vital SoA scalars (mass, inv_mass, inertia, inv_inertia, drag,
+    // radius, max_energy, max_hp, hp) from body[dense_idx] after cell growth or severing.
+    void sync_body_scalars(uint32_t dense_idx) noexcept;
+
+    [[nodiscard]] uint32_t count() const noexcept { return count_; }
+    [[nodiscard]] uint32_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+    [[nodiscard]] bool full() const noexcept { return count_ >= capacity_; }
+    [[nodiscard]] uint64_t next_id() const noexcept { return next_id_; }
+
+    // Dense SoA arrays (valid indices: [0, count())).
+    // Identity & lifecycle
+    std::vector<uint64_t> id;
+    std::vector<uint64_t> parent_id;
+    std::vector<uint32_t> species_id;
+    std::vector<uint32_t> generation;
+    std::vector<uint32_t> age_ticks;
+    std::vector<uint32_t> spore_cooldown;
+    std::vector<uint32_t> repro_cooldown;
+    std::vector<uint8_t> flags;
+
+    // Rigid-body kinematics & dynamics
+    std::vector<float> x;
+    std::vector<float> y;
+    std::vector<float> angle;
+    std::vector<float> vx;
+    std::vector<float> vy;
+    std::vector<float> omega;
+    std::vector<float> radius;
+    std::vector<float> mass;
+    std::vector<float> inv_mass;
+    std::vector<float> inertia;
+    std::vector<float> inv_inertia;
+    std::vector<float> drag;
+
+    // Vitals, coloration & toxins
+    std::vector<float> energy;
+    std::vector<float> max_energy;
+    std::vector<float> hp;
+    std::vector<float> max_hp;
+    std::vector<float> biomass;
+    std::vector<float> toxin_load;
+    std::vector<float> color_r;
+    std::vector<float> color_g;
+    std::vector<float> color_b;
+
+    // Multi-cell morphology, physiology traits, Linear GP brain, actuators & latch state
+    std::vector<BodyBlueprint> blueprint;
+    std::vector<BodyState> body;
+    std::vector<PhysiologyTraits> traits;
+    std::vector<GpProgram> brain;
+    std::vector<std::array<float, kGpMemoryCount>> brain_mem;
+    std::vector<ActuatorState> actuators;
+    std::vector<VisionReading> vision;
+    std::vector<LatchType> latch_type;
+    std::vector<EntityHandle> latch_target;
+    std::vector<uint8_t> latch_local_cell;
+    std::vector<uint8_t> latch_host_cell;
+    std::vector<float> latch_anchor_x;
+    std::vector<float> latch_anchor_y;
+
+    // Parallel Phase 1 scratch outputs (written only by entity i's worker, read in Phase 2)
+    std::vector<float> force_x;
+    std::vector<float> force_y;
+    std::vector<float> torque;
+    std::vector<float> muscle_energy_burn;
+    std::vector<float> sensed_sunlight;
+    std::vector<float> sensed_temperature;
+    std::vector<float> sensed_nutrient;
+    std::vector<float> sensed_plant;
+    std::vector<float> sensed_detritus;
+    std::vector<float> sensed_flow_x;
+    std::vector<float> sensed_flow_y;
+    std::vector<float> sensed_pheromone_0;
+    std::vector<float> sensed_pheromone_1;
+    std::vector<float> sensed_pheromone_2;
+    std::vector<std::array<Vec2, 3>> sensed_pheromone_grad;
+    std::vector<float> emit_pheromone_0;
+    std::vector<float> emit_pheromone_1;
+    std::vector<float> emit_pheromone_2;
+    std::vector<float> nearest_dist_sq;
+    std::vector<uint32_t> nearest_neighbor_dense;
+    std::vector<uint32_t> neighbor_count;
+    std::vector<uint8_t> touched_rock;
+    std::vector<uint8_t> touched_entity;
+
+private:
+    friend struct WorldPersistenceAccess;
+    void copy_dense_entry(uint32_t dst, uint32_t src) noexcept;
+
+    uint32_t capacity_ = 0;
+    uint32_t count_ = 0;
+    uint64_t next_id_ = 1;
+
+    std::vector<uint32_t> dense_to_slot_;
+    std::vector<uint32_t> slot_to_dense_;
+    std::vector<uint32_t> slot_generation_;
+    std::vector<uint32_t> free_slots_;
+    uint32_t free_top_ = 0;
+};
+
+} // namespace cc

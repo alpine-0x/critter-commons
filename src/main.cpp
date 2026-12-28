@@ -1,0 +1,574 @@
+#include "cc/config.hpp"
+#include "cc/gp_vm.hpp"
+#include "cc/persistence.hpp"
+#include "cc/server.hpp"
+#include "cc/simulation.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_signal_stop{false};
+
+void handle_shutdown_signal(int) {
+    g_signal_stop.store(true, std::memory_order_release);
+}
+
+struct CliOptions {
+    cc::WorldConfig config{};
+    uint64_t ticks = 500;
+    uint64_t report_every = 0;
+    bool verify_determinism = false;
+    bool benchmark = false;
+    bool max_entities_explicit = false;
+    bool disassemble_top = false;
+    std::string save_world_path;
+    std::string load_world_path;
+    std::string export_genome_path;
+    // Interactive Server Mode options (Milestone 4)
+    bool serve = false;
+    bool start_paused = false;
+    std::string bind_host = "0.0.0.0";
+    uint16_t port = 8080;
+    std::string web_dir;
+};
+
+void print_usage(const char* prog) {
+    std::cout
+        << "Critter Commons (Milestone 4 — Embedded Server & WebGL2 Frontend)\n"
+        << "Usage: " << prog << " [options]\n\n"
+        << "Interactive Server Options:\n"
+        << "  --serve                     Run embedded HTTP + binary WebSocket server with WebGL2 UI\n"
+        << "  --host <ip>                 Bind IPv4 address (default: 0.0.0.0)\n"
+        << "  --port <N>                  Bind TCP port, 0 = ephemeral (default: 8080)\n"
+        << "  --web-dir <path>            Serve frontend assets from disk instead of embedded binary\n"
+        << "  --paused                    Start interactive server paused\n\n"
+        << "Simulation & Headless Options:\n"
+        << "  --ticks <N>                 Number of simulation ticks to run in headless mode (default: 500)\n"
+        << "  --entities <N>              Initial entity count (default: 4000, or 1500 in --serve)\n"
+        << "  --max-entities <N>          Pre-allocated pool capacity (default: max(16384, entities))\n"
+        << "  --threads <N>               Worker thread count, 0 = auto (default: 0)\n"
+        << "  --seed <U64>                Deterministic RNG seed (default: 42)\n"
+        << "  --world-size <F>            Square world width & height (default: 2048)\n"
+        << "  --grid-size <N>             Environmental field grid width & height (default: 128)\n"
+        << "  --cell-size <F>             Spatial hash target cell size (default: 32)\n"
+        << "  --topology <mode>           'toroidal' (default) or 'bounded'\n"
+        << "  --abiogenesis-floor <N>     Soft abiogenesis population floor (default: 0 = disabled)\n"
+        << "  --save-world <path>         Save final world snapshot to .ccworld file\n"
+        << "  --load-world <path>         Load initial world snapshot from .ccworld file\n"
+        << "  --export-genome <path>      Export top living creature's genome to .ccgenome file\n"
+        << "  --disassemble-top           Print disassembled Linear GP bytecode of top creature\n"
+        << "  --report-every <N>          Print telemetry every N ticks (default: 0 = summary only)\n"
+        << "  --verify-determinism        Compare 1-thread vs --threads final state hashes\n"
+        << "  --benchmark                 Run multi-core thread scaling & determinism benchmark\n"
+        << "  -h, --help                  Show this help message\n";
+}
+
+bool parse_u64(const std::string& s, uint64_t& out) {
+    if (s.empty() || s[0] < '0' || s[0] > '9') {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long val = std::strtoull(s.c_str(), &end, 10);
+    if (errno != 0 || end == nullptr || *end != '\0') {
+        return false;
+    }
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+bool parse_u32(const std::string& s, uint32_t& out) {
+    uint64_t v = 0;
+    if (!parse_u64(s, v) || v > 0xFFFFFFFFULL) {
+        return false;
+    }
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool parse_f32(const std::string& s, float& out) {
+    if (s.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const float val = std::strtof(s.c_str(), &end);
+    if (errno != 0 || end == nullptr || *end != '\0' || !std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+std::string hex_hash(uint64_t h) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::setw(16) << std::setfill('0') << h;
+    return oss.str();
+}
+
+void print_stats_line(const cc::SimStats& st) {
+    std::cout << "  tick=" << std::setw(6) << st.tick
+              << " alive=" << std::setw(5) << st.alive_entities
+              << " spp=" << std::setw(3) << st.extant_species << "/" << st.total_species
+              << " gen=" << std::setw(2) << st.max_generation
+              << " asex=" << std::setw(4) << st.total_asexual_births
+              << " sex=" << std::setw(4) << st.total_sexual_births
+              << " spores=" << std::setw(4) << st.total_spores_launched
+              << " deaths=" << std::setw(4) << st.total_deaths
+              << " matter=" << std::fixed << std::setprecision(2) << st.total_matter
+              << " sun=" << std::setprecision(2) << st.global_sunlight
+              << " meanE=" << std::setprecision(2) << st.mean_energy
+              << "\n";
+}
+
+struct RunResult {
+    double elapsed_sec = 0.0;
+    uint64_t final_hash = 0;
+    uint64_t total_entity_steps = 0;
+    cc::SimStats initial_stats{};
+    cc::SimStats final_stats{};
+    uint32_t threads_used = 1;
+};
+
+RunResult execute_run(const cc::WorldConfig& cfg, uint64_t ticks, uint64_t report_every) {
+    cc::Simulation sim(cfg);
+    RunResult res{};
+    res.threads_used = sim.thread_count();
+    res.initial_stats = sim.compute_stats();
+
+    if (report_every > 0) {
+        print_stats_line(res.initial_stats);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint64_t t = 1; t <= ticks; ++t) {
+        res.total_entity_steps += sim.entities().count();
+        sim.step();
+        if (report_every > 0 && (t % report_every == 0)) {
+            print_stats_line(sim.compute_stats());
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+    res.final_stats = sim.compute_stats();
+    res.final_hash = sim.compute_state_hash();
+    return res;
+}
+
+int run_benchmark(const CliOptions& opts) {
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0) {
+        hw = 1;
+    }
+
+    std::vector<uint32_t> thread_counts = {1};
+    for (uint32_t t : {2U, 4U, 8U, hw}) {
+        if (t <= hw && std::find(thread_counts.begin(), thread_counts.end(), t) == thread_counts.end()) {
+            thread_counts.push_back(t);
+        }
+    }
+    if (opts.config.num_threads > 0 &&
+        std::find(thread_counts.begin(), thread_counts.end(), opts.config.num_threads) == thread_counts.end()) {
+        thread_counts.push_back(opts.config.num_threads);
+    }
+    std::sort(thread_counts.begin(), thread_counts.end());
+
+    std::cout << "=== Critter Commons Headless Scaling Benchmark ===\n"
+              << "World: " << opts.config.world_width << "x" << opts.config.world_height
+              << " (" << (opts.config.topology == cc::Topology::Toroidal ? "toroidal" : "bounded") << ")"
+              << ", FieldGrid: " << opts.config.grid_width << "x" << opts.config.grid_height
+              << ", Entities: " << opts.config.initial_entities
+              << ", Ticks: " << opts.ticks
+              << ", Seed: " << opts.config.seed
+              << ", HW Cores: " << hw << "\n\n";
+
+    std::cout << std::left
+              << std::setw(9) << "Threads"
+              << std::setw(12) << "Time(s)"
+              << std::setw(13) << "Ticks/s"
+              << std::setw(12) << "ms/tick"
+              << std::setw(16) << "MEntity-step/s"
+              << std::setw(10) << "Speedup"
+              << std::setw(20) << "StateHash"
+              << "DetMatch\n";
+    std::cout << std::string(100, '-') << "\n";
+
+    double base_sec = 0.0;
+    uint64_t ref_hash = 0;
+    bool all_match = true;
+
+    for (uint32_t tc : thread_counts) {
+        cc::WorldConfig cfg = opts.config;
+        cfg.num_threads = tc;
+        const RunResult r = execute_run(cfg, opts.ticks, 0);
+
+        if (tc == thread_counts.front()) {
+            base_sec = r.elapsed_sec;
+            ref_hash = r.final_hash;
+        }
+
+        const double tps = r.elapsed_sec > 0.0 ? static_cast<double>(opts.ticks) / r.elapsed_sec : 0.0;
+        const double ms_per_tick = opts.ticks > 0 ? (r.elapsed_sec * 1000.0) / static_cast<double>(opts.ticks) : 0.0;
+        const double ment_per_sec = r.elapsed_sec > 0.0
+            ? static_cast<double>(r.total_entity_steps) / (r.elapsed_sec * 1e6)
+            : 0.0;
+        const double speedup = (r.elapsed_sec > 0.0 && base_sec > 0.0) ? (base_sec / r.elapsed_sec) : 1.0;
+        const bool match = (r.final_hash == ref_hash);
+        if (!match) {
+            all_match = false;
+        }
+
+        std::cout << std::left
+                  << std::setw(9) << tc
+                  << std::fixed << std::setprecision(4) << std::setw(12) << r.elapsed_sec
+                  << std::setprecision(1) << std::setw(13) << tps
+                  << std::setprecision(3) << std::setw(12) << ms_per_tick
+                  << std::setprecision(2) << std::setw(16) << ment_per_sec
+                  << std::setprecision(2) << std::setw(10) << speedup
+                  << std::setw(20) << hex_hash(r.final_hash)
+                  << (match ? "PASS" : "FAIL") << "\n";
+    }
+
+    if (!all_match) {
+        std::cerr << "\nERROR: Non-deterministic state hash mismatch across thread counts!\n";
+        return 1;
+    }
+    std::cout << "\nAll thread counts matched reference hash " << hex_hash(ref_hash) << " (bitwise deterministic).\n";
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    CliOptions opts{};
+    opts.config.initial_entities = 4000;
+    bool entities_explicit = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto need_val = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << flag << "\n";
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "-h" || arg == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (arg == "--serve") {
+            opts.serve = true;
+        } else if (arg == "--paused") {
+            opts.start_paused = true;
+        } else if (arg == "--host") {
+            const char* v = need_val("--host");
+            if (!v) return 2;
+            opts.bind_host = v;
+        } else if (arg == "--port") {
+            const char* v = need_val("--port");
+            uint32_t p = 0;
+            if (!v || !parse_u32(v, p) || p > 65535U) {
+                std::cerr << "Invalid --port value\n";
+                return 2;
+            }
+            opts.port = static_cast<uint16_t>(p);
+        } else if (arg == "--web-dir") {
+            const char* v = need_val("--web-dir");
+            if (!v) return 2;
+            opts.web_dir = v;
+        } else if (arg == "--ticks") {
+            const char* v = need_val("--ticks");
+            if (!v || !parse_u64(v, opts.ticks)) {
+                std::cerr << "Invalid --ticks value\n";
+                return 2;
+            }
+        } else if (arg == "--entities") {
+            const char* v = need_val("--entities");
+            if (!v || !parse_u32(v, opts.config.initial_entities)) {
+                std::cerr << "Invalid --entities value\n";
+                return 2;
+            }
+            entities_explicit = true;
+        } else if (arg == "--max-entities") {
+            const char* v = need_val("--max-entities");
+            if (!v || !parse_u32(v, opts.config.max_entities)) {
+                std::cerr << "Invalid --max-entities value\n";
+                return 2;
+            }
+            opts.max_entities_explicit = true;
+        } else if (arg == "--threads") {
+            const char* v = need_val("--threads");
+            if (!v || !parse_u32(v, opts.config.num_threads)) {
+                std::cerr << "Invalid --threads value\n";
+                return 2;
+            }
+        } else if (arg == "--seed") {
+            const char* v = need_val("--seed");
+            if (!v || !parse_u64(v, opts.config.seed)) {
+                std::cerr << "Invalid --seed value\n";
+                return 2;
+            }
+        } else if (arg == "--world-size") {
+            const char* v = need_val("--world-size");
+            float ws = 0.0f;
+            if (!v || !parse_f32(v, ws)) {
+                std::cerr << "Invalid --world-size value\n";
+                return 2;
+            }
+            opts.config.world_width = ws;
+            opts.config.world_height = ws;
+        } else if (arg == "--grid-size") {
+            const char* v = need_val("--grid-size");
+            uint32_t gs = 0;
+            if (!v || !parse_u32(v, gs)) {
+                std::cerr << "Invalid --grid-size value\n";
+                return 2;
+            }
+            opts.config.grid_width = gs;
+            opts.config.grid_height = gs;
+        } else if (arg == "--cell-size") {
+            const char* v = need_val("--cell-size");
+            if (!v || !parse_f32(v, opts.config.spatial_cell_size)) {
+                std::cerr << "Invalid --cell-size value\n";
+                return 2;
+            }
+        } else if (arg == "--topology") {
+            const char* v = need_val("--topology");
+            if (!v) return 2;
+            const std::string mode(v);
+            if (mode == "toroidal") {
+                opts.config.topology = cc::Topology::Toroidal;
+            } else if (mode == "bounded") {
+                opts.config.topology = cc::Topology::Bounded;
+            } else {
+                std::cerr << "Invalid --topology value: " << mode << " (expected toroidal|bounded)\n";
+                return 2;
+            }
+        } else if (arg == "--abiogenesis-floor") {
+            const char* v = need_val("--abiogenesis-floor");
+            if (!v || !parse_u32(v, opts.config.abiogenesis_floor)) {
+                std::cerr << "Invalid --abiogenesis-floor value\n";
+                return 2;
+            }
+        } else if (arg == "--save-world") {
+            const char* v = need_val("--save-world");
+            if (!v) return 2;
+            opts.save_world_path = v;
+        } else if (arg == "--load-world") {
+            const char* v = need_val("--load-world");
+            if (!v) return 2;
+            opts.load_world_path = v;
+        } else if (arg == "--export-genome") {
+            const char* v = need_val("--export-genome");
+            if (!v) return 2;
+            opts.export_genome_path = v;
+        } else if (arg == "--disassemble-top") {
+            opts.disassemble_top = true;
+        } else if (arg == "--report-every") {
+            const char* v = need_val("--report-every");
+            if (!v || !parse_u64(v, opts.report_every)) {
+                std::cerr << "Invalid --report-every value\n";
+                return 2;
+            }
+        } else if (arg == "--verify-determinism") {
+            opts.verify_determinism = true;
+        } else if (arg == "--benchmark") {
+            opts.benchmark = true;
+        } else {
+            std::cerr << "Unknown argument: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (opts.serve && !entities_explicit) {
+        opts.config.initial_entities = 1500;
+    }
+
+    if (!opts.max_entities_explicit) {
+        opts.config.max_entities = std::max(16384U, opts.config.initial_entities);
+    }
+
+    if (auto err = opts.config.validate(); err.has_value()) {
+        std::cerr << "Configuration error: " << *err << "\n";
+        return 2;
+    }
+
+    if (opts.benchmark) {
+        return run_benchmark(opts);
+    }
+
+    std::unique_ptr<cc::Simulation> sim_ptr;
+    if (!opts.load_world_path.empty()) {
+        std::string err;
+        sim_ptr = cc::load_world_file(opts.load_world_path, &err);
+        if (!sim_ptr) {
+            std::cerr << "Failed to load .ccworld: " << err << "\n";
+            return 1;
+        }
+    } else {
+        sim_ptr = std::make_unique<cc::Simulation>(opts.config);
+    }
+
+    if (opts.serve) {
+        cc::ServerConfig scfg{};
+        scfg.bind_host = opts.bind_host;
+        scfg.port = opts.port;
+        scfg.web_dir = opts.web_dir;
+        scfg.start_paused = opts.start_paused;
+
+        cc::SimServer server(std::move(sim_ptr), scfg);
+        std::string err;
+        if (!server.start(&err)) {
+            std::cerr << "Failed to start interactive server: " << err << "\n";
+            return 1;
+        }
+
+        g_signal_stop.store(false, std::memory_order_release);
+        std::signal(SIGINT, handle_shutdown_signal);
+        std::signal(SIGTERM, handle_shutdown_signal);
+#ifdef SIGPIPE
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
+
+        std::cout << "Critter Commons Interactive Server running\n"
+                  << "  URL:      http://localhost:" << server.bound_port() << "/\n"
+                  << "  Bind:     " << opts.bind_host << ":" << server.bound_port() << "\n"
+                  << "  Assets:   " << (opts.web_dir.empty() ? "embedded" : opts.web_dir) << "\n"
+                  << "  State:    " << (opts.start_paused ? "paused" : "running") << "\n"
+                  << "Press Ctrl+C to stop.\n" << std::flush;
+
+        while (!g_signal_stop.load(std::memory_order_acquire) && server.is_running()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        std::cout << "\nShutting down server (tick=" << server.current_tick() << ")...\n";
+        server.stop();
+        return 0;
+    }
+
+    cc::Simulation& sim = *sim_ptr;
+    RunResult res{};
+    res.threads_used = sim.thread_count();
+    res.initial_stats = sim.compute_stats();
+    if (opts.report_every > 0) {
+        print_stats_line(res.initial_stats);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint64_t t = 1; t <= opts.ticks; ++t) {
+        res.total_entity_steps += sim.entities().count();
+        sim.step();
+        if (opts.report_every > 0 && (t % opts.report_every == 0)) {
+            print_stats_line(sim.compute_stats());
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+    res.final_stats = sim.compute_stats();
+    res.final_hash = sim.compute_state_hash();
+
+    const double tps = res.elapsed_sec > 0.0 ? static_cast<double>(opts.ticks) / res.elapsed_sec : 0.0;
+    const double ms_per_tick = opts.ticks > 0 ? (res.elapsed_sec * 1000.0) / static_cast<double>(opts.ticks) : 0.0;
+    const double matter_drift = res.final_stats.total_matter - res.initial_stats.total_matter;
+
+    std::cout << "Critter Commons Headless Run Complete\n"
+              << "  Threads:        " << res.threads_used << "\n"
+              << "  Ticks:          " << opts.ticks << " (world tick=" << res.final_stats.tick << ")\n"
+              << "  Elapsed:        " << std::fixed << std::setprecision(4) << res.elapsed_sec << " s"
+              << " (" << std::setprecision(1) << tps << " ticks/s, "
+              << std::setprecision(3) << ms_per_tick << " ms/tick)\n"
+              << "  Alive Entities: " << res.final_stats.alive_entities
+              << " (cells: " << res.final_stats.total_cells
+              << ", spores: " << res.final_stats.spore_entities
+              << ", latched: " << res.final_stats.latched_entities
+              << ", dormant: " << res.final_stats.dormant_entities << ")\n"
+              << "  Phylogeny:      extant=" << res.final_stats.extant_species
+              << " total_clades=" << res.final_stats.total_species
+              << " extinct=" << res.final_stats.extinct_species
+              << " max_gen=" << res.final_stats.max_generation
+              << " mean_gp_len=" << std::setprecision(1) << res.final_stats.mean_genome_length
+              << " mean_mut=" << std::setprecision(3) << res.final_stats.mean_mutation_rate << "\n"
+              << "  Lifecycle:      spawns=" << res.final_stats.total_spawns
+              << " asex=" << res.final_stats.total_asexual_births
+              << " sex=" << res.final_stats.total_sexual_births
+              << " spores=" << res.final_stats.total_spores_launched
+              << " abio=" << res.final_stats.total_abiogenesis_spawns
+              << " deaths=" << res.final_stats.total_deaths
+              << " muts=" << res.final_stats.total_mutations << "\n"
+              << "  Total Matter:   " << std::setprecision(4) << res.final_stats.total_matter
+              << " (drift: " << std::scientific << std::setprecision(3) << matter_drift << ")\n"
+              << "  State Hash:     " << hex_hash(res.final_hash) << "\n";
+
+    if (!opts.save_world_path.empty()) {
+        std::string err;
+        if (!cc::save_world_file(opts.save_world_path, sim, &err)) {
+            std::cerr << "Failed to save .ccworld: " << err << "\n";
+            return 1;
+        }
+        std::cout << "  Saved World:    " << opts.save_world_path << "\n";
+    }
+
+    if ((!opts.export_genome_path.empty() || opts.disassemble_top) && sim.entities().count() > 0U) {
+        const auto& pool = sim.entities();
+        uint32_t top_i = 0U;
+        for (uint32_t i = 1U; i < pool.count(); ++i) {
+            if (pool.energy[i] > pool.energy[top_i]) {
+                top_i = i;
+            }
+        }
+        if (!opts.export_genome_path.empty()) {
+            cc::GenomeFileData gd{};
+            gd.genome = sim.extract_genome(top_i);
+            gd.species_id = pool.species_id[top_i];
+            gd.generation = pool.generation[top_i];
+            gd.name = "species_" + std::to_string(gd.species_id) + "_gen_" + std::to_string(gd.generation);
+            std::string err;
+            if (!cc::save_genome_file(opts.export_genome_path, gd, &err)) {
+                std::cerr << "Failed to export .ccgenome: " << err << "\n";
+                return 1;
+            }
+            std::cout << "  Exported Genome:" << opts.export_genome_path << "\n";
+        }
+        if (opts.disassemble_top) {
+            std::cout << "\n--- Top Creature GP Brain (id=" << pool.id[top_i]
+                      << " species=" << pool.species_id[top_i]
+                      << " gen=" << pool.generation[top_i]
+                      << " cells=" << static_cast<uint32_t>(pool.body[top_i].grown_count)
+                      << " E=" << std::fixed << std::setprecision(2) << pool.energy[top_i] << ") ---\n"
+                      << cc::disassemble_program(pool.brain[top_i]) << "\n";
+        }
+    }
+
+    if (opts.verify_determinism && opts.load_world_path.empty()) {
+        cc::WorldConfig single_cfg = opts.config;
+        single_cfg.num_threads = 1;
+        const RunResult ref = execute_run(single_cfg, opts.ticks, 0);
+        if (ref.final_hash != res.final_hash) {
+            std::cerr << "DETERMINISM FAILURE: " << res.threads_used << "-thread hash "
+                      << hex_hash(res.final_hash) << " != 1-thread hash "
+                      << hex_hash(ref.final_hash) << "\n";
+            return 1;
+        }
+        std::cout << "  Determinism:    PASS (matched 1-thread reference hash)\n";
+    }
+
+    return 0;
+}

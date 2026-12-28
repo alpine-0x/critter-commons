@@ -1,0 +1,368 @@
+#include "test_framework.hpp"
+
+#include "cc/embedded_assets.hpp"
+#include "cc/net_utils.hpp"
+#include "cc/protocol.hpp"
+#include "cc/simulation.hpp"
+
+#include <cstring>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::string to_hex(const std::array<uint8_t, 20>& d) {
+    std::ostringstream os;
+    os << std::hex << std::setfill('0');
+    for (uint8_t b : d) {
+        os << std::setw(2) << static_cast<unsigned int>(b);
+    }
+    return os.str();
+}
+
+uint32_t read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t read_le64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(p[i]) << (i * 8);
+    }
+    return v;
+}
+
+void test_sha1_base64_and_ws_accept() {
+    // Standard FIPS 180-4 / RFC 3174 SHA-1 test vectors
+    CC_CHECK_EQ(to_hex(cc::sha1_digest("")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    CC_CHECK_EQ(to_hex(cc::sha1_digest("abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    CC_CHECK_EQ(
+        to_hex(cc::sha1_digest("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    );
+
+    // RFC 4648 Base64 vectors
+    CC_CHECK_EQ(cc::base64_encode(reinterpret_cast<const uint8_t*>(""), 0), "");
+    CC_CHECK_EQ(cc::base64_encode(reinterpret_cast<const uint8_t*>("f"), 1), "Zg==");
+    CC_CHECK_EQ(cc::base64_encode(reinterpret_cast<const uint8_t*>("fo"), 2), "Zm8=");
+    CC_CHECK_EQ(cc::base64_encode(reinterpret_cast<const uint8_t*>("foo"), 3), "Zm9v");
+    CC_CHECK_EQ(cc::base64_encode(reinterpret_cast<const uint8_t*>("foobar"), 6), "Zm9vYmFy");
+
+    // RFC 6455 Section 4.2.2 canonical handshake example
+    CC_CHECK_EQ(cc::compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    CC_CHECK_EQ(cc::compute_websocket_accept("  dGhlIHNhbXBsZSBub25jZQ==  "), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+}
+
+void test_ws_frame_codec_and_edge_cases() {
+    // Small, medium (16-bit len), and large (64-bit len > 65535) masked frames
+    const std::vector<size_t> sizes = {0, 1, 125, 126, 300, 70000};
+    cc::WsFrameDecoder dec(1024U * 1024U, true);
+    for (size_t sz : sizes) {
+        std::vector<uint8_t> payload(sz);
+        for (size_t i = 0; i < sz; ++i) {
+            payload[i] = static_cast<uint8_t>((i * 37U + 13U) & 0xFFU);
+        }
+        auto wire = cc::ws_encode_frame(cc::WsOpcode::Binary, payload.data(), payload.size(), true, 0xCAFEBABEU);
+        // Feed in two partial chunks to verify incremental buffering
+        const size_t split = wire.size() / 2;
+        std::vector<uint8_t> buf(wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(split));
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(dec.feed(buf, out) == cc::WsDecodeStatus::Ok);
+        if (split < wire.size()) {
+            CC_CHECK_EQ(out.size(), 0U);
+        }
+        buf.insert(buf.end(), wire.begin() + static_cast<std::ptrdiff_t>(split), wire.end());
+        CC_CHECK(dec.feed(buf, out) == cc::WsDecodeStatus::Ok);
+        CC_CHECK_EQ(buf.size(), 0U);
+        CC_CHECK_EQ(out.size(), 1U);
+        CC_CHECK(out[0].opcode == cc::WsOpcode::Binary);
+        CC_CHECK(out[0].payload == payload);
+    }
+
+    // Fragmented message with interleaved Ping control frame
+    {
+        std::vector<uint8_t> buf;
+        // Fragment 1: FIN=0, opcode=Text, masked, "Hello "
+        const uint8_t mk[4] = {0x11, 0x22, 0x33, 0x44};
+        const std::string p1 = "Hello ";
+        buf.push_back(0x01); // FIN=0, Text
+        buf.push_back(static_cast<uint8_t>(0x80U | p1.size()));
+        buf.insert(buf.end(), mk, mk + 4);
+        for (size_t i = 0; i < p1.size(); ++i) buf.push_back(static_cast<uint8_t>(p1[i] ^ mk[i & 3U]));
+
+        // Interleaved Ping: FIN=1, opcode=Ping, masked, "hi"
+        auto ping = cc::ws_encode_frame(cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("hi"), 2, true, 0x01020304U);
+        buf.insert(buf.end(), ping.begin(), ping.end());
+
+        // Fragment 2: FIN=1, opcode=Continuation, masked, "World"
+        const std::string p2 = "World";
+        buf.push_back(0x80); // FIN=1, Cont
+        buf.push_back(static_cast<uint8_t>(0x80U | p2.size()));
+        buf.insert(buf.end(), mk, mk + 4);
+        for (size_t i = 0; i < p2.size(); ++i) buf.push_back(static_cast<uint8_t>(p2[i] ^ mk[i & 3U]));
+
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(dec.feed(buf, out) == cc::WsDecodeStatus::Ok);
+        CC_CHECK_EQ(out.size(), 2U);
+        CC_CHECK(out[0].opcode == cc::WsOpcode::Ping);
+        CC_CHECK_EQ(std::string(out[0].payload.begin(), out[0].payload.end()), "hi");
+        CC_CHECK(out[1].opcode == cc::WsOpcode::Text);
+        CC_CHECK_EQ(std::string(out[1].payload.begin(), out[1].payload.end()), "Hello World");
+    }
+
+    // Unmasked client frame rejected when require_masked=true
+    {
+        auto unmasked = cc::ws_encode_text("bad", false);
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(dec.feed(unmasked, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // Oversized frame rejected
+    {
+        cc::WsFrameDecoder small_dec(64, true);
+        std::vector<uint8_t> big(128, 0x55);
+        auto wire = cc::ws_encode_frame(cc::WsOpcode::Binary, big.data(), big.size(), true);
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(small_dec.feed(wire, out) == cc::WsDecodeStatus::PayloadTooLarge);
+    }
+}
+
+void test_http_and_json_parsers() {
+    const std::string raw =
+        "POST /api/genome/import?x=12.5&y=99.25 HTTP/1.1\r\n"
+        "Host: localhost:8080\r\n"
+        "Content-Length: 4\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+        "ABCD";
+
+    cc::HttpRequest req{};
+    size_t consumed = 0;
+    // Partial header => Incomplete
+    CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(raw.data()), 15, req, consumed) == cc::HttpParseStatus::Incomplete);
+    // Partial body => Incomplete
+    CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(raw.data()), raw.size() - 2, req, consumed) == cc::HttpParseStatus::Incomplete);
+    // Full => Complete
+    CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), req, consumed) == cc::HttpParseStatus::Complete);
+    CC_CHECK_EQ(consumed, raw.size());
+    CC_CHECK_EQ(req.method, "POST");
+    CC_CHECK_EQ(req.path, "/api/genome/import");
+    CC_CHECK_EQ(req.header("host"), "localhost:8080");
+    CC_CHECK_EQ(req.body.size(), 4U);
+
+    const auto q = cc::parse_query_params(req.query);
+    CC_CHECK_EQ(q.at("x"), "12.5");
+    CC_CHECK_EQ(q.at("y"), "99.25");
+
+    // Duplicate headers merged (RFC 9110), conflicting Content-Length & chunked TE rejected
+    {
+        const std::string dup_hdr =
+            "GET /ws HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: keep-alive\r\n"
+            "Connection: Upgrade\r\n\r\n";
+        cc::HttpRequest r2{};
+        size_t c2 = 0;
+        CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(dup_hdr.data()), dup_hdr.size(), r2, c2) == cc::HttpParseStatus::Complete);
+        CC_CHECK(cc::header_contains_token(r2.header("connection"), "upgrade"));
+        CC_CHECK(cc::header_contains_token(r2.header("connection"), "keep-alive"));
+
+        const std::string bad_cl =
+            "POST /api/world/upload HTTP/1.1\r\n"
+            "Content-Length: 4\r\n"
+            "Content-Length: 8\r\n\r\nABCD";
+        CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(bad_cl.data()), bad_cl.size(), r2, c2) == cc::HttpParseStatus::Error);
+
+        const std::string huge_cl =
+            "POST /api/world/upload HTTP/1.1\r\n"
+            "Content-Length: 99999999999999999999999999999\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(huge_cl.data()), huge_cl.size(), r2, c2) == cc::HttpParseStatus::PayloadTooLarge);
+
+        const std::string chunked =
+            "POST /api/world/upload HTTP/1.1\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(reinterpret_cast<const uint8_t*>(chunked.data()), chunked.size(), r2, c2) == cc::HttpParseStatus::Error);
+    }
+
+    // Flat JSON parser valid & malformed edge cases
+    std::unordered_map<std::string, cc::JsonValue> obj;
+    CC_CHECK(cc::parse_flat_json_object("{\"cmd\":\"brush\",\"x\":12.5,\"paused\":true,\"n\":null}", obj));
+    CC_CHECK_EQ(obj["cmd"].str_val, "brush");
+    CC_CHECK_NEAR(obj["x"].num_val, 12.5, 1e-6);
+    CC_CHECK_EQ(obj["paused"].bool_val, true);
+    CC_CHECK(obj["n"].type == cc::JsonValue::Type::Null);
+
+    CC_CHECK(cc::parse_flat_json_object("{}", obj));
+    CC_CHECK_EQ(obj.size(), 0U);
+    CC_CHECK(!cc::parse_flat_json_object("", obj));
+    CC_CHECK(!cc::parse_flat_json_object("{\"a\":}", obj));
+    CC_CHECK(!cc::parse_flat_json_object("[1,2,3]", obj));
+    CC_CHECK(!cc::parse_flat_json_object("{\"a\":1} trailing", obj));
+}
+
+void test_embedded_assets_present() {
+    const auto* idx = cc::find_embedded_asset("/");
+    CC_CHECK(idx != nullptr);
+    CC_CHECK(idx->size > 200U);
+    CC_CHECK(std::string(idx->mime_type).find("text/html") != std::string::npos);
+
+    for (const char* path : {"/index.html", "/styles.css", "/js/app.js", "/js/protocol.js", "/js/renderer.js", "/js/inspector.js", "/js/charts.js"}) {
+        const auto* a = cc::find_embedded_asset(path);
+        CC_CHECK(a != nullptr);
+        CC_CHECK(a->size > 100U);
+    }
+    CC_CHECK(cc::find_embedded_asset("/does-not-exist.xyz") == nullptr);
+}
+
+void test_binary_delta_protocol_and_trophic_stats() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 60;
+    cfg.max_entities = 256;
+    cfg.num_threads = 2;
+    cfg.seed = 12345;
+
+    cc::Simulation sim(cfg);
+    const auto st = sim.compute_stats();
+    const uint32_t trophic_sum = st.trophic_autotrophs + st.trophic_herbivores + st.trophic_omnivores +
+                                 st.trophic_carnivores + st.trophic_parasites + st.trophic_scavengers;
+    CC_CHECK_EQ(trophic_sum, st.alive_entities);
+
+    // World init payload exact size check
+    const auto init = cc::encode_world_init(sim, 1);
+    CC_CHECK_EQ(init.size(), 92U + 32U * 32U * 4U);
+    CC_CHECK_EQ(init[0], static_cast<uint8_t>(cc::WireMsgType::WorldInit));
+
+    // Field snapshot exact size check
+    const uint8_t mask = static_cast<uint8_t>(cc::kFieldLayerPlant | cc::kFieldLayerNutrient | cc::kFieldLayerTerrain);
+    const auto fsnap = cc::encode_field_snapshot(sim, mask);
+    CC_CHECK_EQ(fsnap.size(), 20U + 32U * 32U * 2U + 4U + 32U * 32U * 4U);
+
+    // Keyframe followed by no-change delta, then movement/death/spawn delta
+    cc::DeltaEncoderState enc;
+    const auto snap0 = cc::capture_frame_snapshot(sim, 1, false, false, 10, 60.0f, false);
+    const auto kf = enc.encode_delta(snap0);
+    CC_CHECK_EQ(kf[0], static_cast<uint8_t>(cc::WireMsgType::FrameDelta));
+    CC_CHECK((kf[2] & 4U) != 0U); // is_keyframe bit set
+
+    // Encoding identical snapshot again => 0 removed, 0 struct, 0 kin updates!
+    const auto empty_delta = enc.encode_delta(snap0);
+    CC_CHECK((empty_delta[2] & 4U) == 0U);
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 44), 0U); // removed_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 48), 0U); // struct_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 52), 0U); // kin_count
+    CC_CHECK(empty_delta.size() < kf.size() / 4U);
+
+    // Kill one entity, step once, verify removed_count >= 1
+    const uint64_t victim_id = sim.entities().id[0];
+    CC_CHECK(sim.kill_entity_by_id(victim_id));
+    sim.step();
+    const auto snap1 = cc::capture_frame_snapshot(sim, 1, false, false, 10, 60.0f, false);
+    const auto d1 = enc.encode_delta(snap1);
+    const uint32_t rem_cnt = read_le32(d1.data() + 44);
+    CC_CHECK(rem_cnt >= 1U);
+    bool found_victim = false;
+    for (uint32_t i = 0; i < rem_cnt; ++i) {
+        if (read_le64(d1.data() + 48 + i * 8) == victim_id) {
+            found_victim = true;
+        }
+    }
+    CC_CHECK(found_victim);
+
+    // Inspector JSON contains GP disassembly & registers
+    const uint64_t alive_id = sim.entities().id[0];
+    const std::string insp = cc::encode_inspector_json(sim, alive_id);
+    CC_CHECK(insp.find("\"found\":true") != std::string::npos);
+    CC_CHECK(insp.find("\"S_ENERGY\"") != std::string::npos);
+    CC_CHECK(insp.find("\"O_THRUST\"") != std::string::npos);
+}
+
+void test_god_mode_brushes_and_climate() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 40;
+    cfg.max_entities = 256;
+    cfg.num_threads = 2;
+    cfg.rock_threshold = 0.99f; // Start mostly open water
+    cc::Simulation sim(cfg);
+
+    const float base_nutr = sim.fields().sample_nutrient(256.0f, 256.0f);
+    CC_CHECK(sim.fields_mut().apply_nutrient_brush(256.0f, 256.0f, 48.0f, 3.0f) > 0U);
+    CC_CHECK(sim.fields().sample_nutrient(256.0f, 256.0f) > base_nutr + 1.0f);
+
+    const float base_temp = sim.fields().sample_temperature(128.0f, 128.0f);
+    CC_CHECK(sim.fields_mut().apply_temperature_brush(128.0f, 128.0f, 40.0f, 10.0f) > 0U);
+    CC_CHECK(sim.fields().sample_temperature(128.0f, 128.0f) > base_temp + 4.0f);
+
+    CC_CHECK(sim.fields_mut().apply_pheromone_brush(1, 200.0f, 200.0f, 40.0f, 5.0f) > 0U);
+    CC_CHECK(sim.fields().sample_pheromone(1, 200.0f, 200.0f) > 1.0f);
+
+    // Rock brush safety: painting rock on top of a living creature cleanly displaces it out of rock
+    {
+        const auto h_rock = sim.spawn_archetype_at(1, 256.0f, 256.0f, 77);
+        CC_CHECK(h_rock.is_valid());
+        const uint32_t d0 = sim.entities().resolve_dense(h_rock);
+        CC_CHECK(d0 != cc::EntityHandle::kInvalidSlot);
+        const uint64_t eid = sim.entities().id[d0];
+        CC_CHECK(sim.apply_rock_brush(256.0f, 256.0f, 40.0f, true) > 0U);
+        const uint32_t d1 = sim.find_dense_by_id(eid);
+        CC_CHECK(d1 != cc::EntityHandle::kInvalidSlot);
+        CC_CHECK(!sim.fields().is_rock_at(sim.entities().x[d1], sim.entities().y[d1]));
+    }
+
+    // Rock brush safety: painting giant rock over entire world preserves >= 1 passable cell
+    (void)sim.apply_rock_brush(256.0f, 256.0f, 1000.0f, true);
+    CC_CHECK(sim.fields().passable_cell_count() >= 1U);
+    // Erasing rock restores passable cells
+    CC_CHECK(sim.apply_rock_brush(256.0f, 256.0f, 128.0f, false) > 0U);
+    CC_CHECK(sim.fields().passable_cell_count() > 10U);
+
+    // Live climate update
+    cc::LiveClimateUpdate upd{};
+    upd.has_base_temperature = true;
+    upd.base_temperature = 30.0f;
+    upd.has_abiogenesis_floor = true;
+    upd.abiogenesis_floor = 25;
+    sim.apply_live_climate(upd);
+    CC_CHECK_NEAR(sim.config().base_temperature, 30.0f, 1e-4f);
+    CC_CHECK_EQ(sim.config().abiogenesis_floor, 25U);
+
+    // Spawn archetype & mutate & cull fraction
+    const auto h = sim.spawn_archetype_at(2, 256.0f, 256.0f, 99);
+    CC_CHECK(h.is_valid());
+    const uint32_t d = sim.entities().resolve_dense(h);
+    CC_CHECK(d != cc::EntityHandle::kInvalidSlot);
+    const uint64_t sid = sim.entities().id[d];
+    CC_CHECK(sim.mutate_entity_by_id(sid, 2.0f, 7));
+
+    const uint32_t before = sim.entities().count();
+    const uint32_t culled = sim.cull_fraction(0.5f, 1);
+    CC_CHECK(culled > 0U);
+    CC_CHECK_EQ(sim.entities().count(), before - culled);
+
+    // Simulation still steps cleanly after all God-mode edits
+    sim.step_n(5);
+    CC_CHECK_EQ(sim.tick(), 5ULL);
+}
+
+} // namespace
+
+int main() {
+    CC_RUN_TEST(test_sha1_base64_and_ws_accept);
+    CC_RUN_TEST(test_ws_frame_codec_and_edge_cases);
+    CC_RUN_TEST(test_http_and_json_parsers);
+    CC_RUN_TEST(test_embedded_assets_present);
+    CC_RUN_TEST(test_binary_delta_protocol_and_trophic_stats);
+    CC_RUN_TEST(test_god_mode_brushes_and_climate);
+    return cc_test::summary("net_and_protocol");
+}

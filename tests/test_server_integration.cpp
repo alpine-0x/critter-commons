@@ -1,0 +1,923 @@
+#include "test_framework.hpp"
+
+#include "cc/net_utils.hpp"
+#include "cc/persistence.hpp"
+#include "cc/protocol.hpp"
+#include "cc/server.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int connect_local(uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool send_all(int fd, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_str(int fd, const std::string& s) {
+    return send_all(fd, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+struct HttpResp {
+    int status = 0;
+    std::string headers;
+    std::vector<uint8_t> body;
+};
+
+HttpResp http_request(
+    uint16_t port,
+    const std::string& method,
+    const std::string& target,
+    const std::vector<uint8_t>& body = {}
+) {
+    HttpResp res{};
+    const int fd = connect_local(port);
+    if (fd < 0) return res;
+
+    std::string req = method + " " + target + " HTTP/1.1\r\n"
+                      "Host: 127.0.0.1\r\n"
+                      "Connection: close\r\n";
+    if (!body.empty()) {
+        req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    req += "\r\n";
+    if (!send_str(fd, req) || (!body.empty() && !send_all(fd, body.data(), body.size()))) {
+        ::close(fd);
+        return res;
+    }
+
+    std::vector<uint8_t> raw;
+    uint8_t tmp[4096];
+    pollfd pfd{fd, POLLIN, 0};
+    while (::poll(&pfd, 1, 2000) > 0) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        raw.insert(raw.end(), tmp, tmp + n);
+    }
+    ::close(fd);
+
+    const std::string_view sv(reinterpret_cast<const char*>(raw.data()), raw.size());
+    const size_t sep = sv.find("\r\n\r\n");
+    if (sep == std::string_view::npos) return res;
+    res.headers = std::string(sv.substr(0, sep));
+    const size_t sp1 = res.headers.find(' ');
+    if (sp1 != std::string::npos) {
+        res.status = std::atoi(res.headers.c_str() + sp1 + 1);
+    }
+    res.body.assign(raw.begin() + static_cast<std::ptrdiff_t>(sep + 4), raw.end());
+    return res;
+}
+
+bool read_until_frames(
+    int fd,
+    std::vector<uint8_t>& buf,
+    cc::WsFrameDecoder& dec,
+    std::vector<cc::WsFrame>& collected,
+    int timeout_ms,
+    const std::function<bool(const std::vector<cc::WsFrame>&)>& done_pred
+) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    uint8_t tmp[16384];
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (done_pred(collected)) return true;
+        pollfd pfd{fd, POLLIN, 0};
+        const int r = ::poll(&pfd, 1, 50);
+        if (r > 0 && (pfd.revents & POLLIN) != 0) {
+            const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.insert(buf.end(), tmp, tmp + n);
+            if (dec.feed(buf, collected) != cc::WsDecodeStatus::Ok) {
+                return false;
+            }
+        }
+    }
+    return done_pred(collected);
+}
+
+void test_http_static_and_persistence_endpoints() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 50;
+    cfg.max_entities = 256;
+    cfg.num_threads = 2;
+    cfg.seed = 777;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    sim->step_n(5);
+    const uint64_t sample_eid = sim->entities().id[0];
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0; // ephemeral
+    scfg.start_paused = true;
+
+    cc::SimServer server(std::move(sim), scfg);
+    std::string err;
+    CC_CHECK(server.start(&err));
+    const uint16_t port = server.bound_port();
+    CC_CHECK(port > 0);
+
+    // 1. Static embedded frontend files
+    const auto r_index = http_request(port, "GET", "/");
+    CC_CHECK_EQ(r_index.status, 200);
+    CC_CHECK(std::string(r_index.body.begin(), r_index.body.end()).find("Critter Commons") != std::string::npos);
+
+    const auto r_js = http_request(port, "GET", "/js/app.js");
+    CC_CHECK_EQ(r_js.status, 200);
+    CC_CHECK(r_js.headers.find("application/javascript") != std::string::npos);
+
+    const auto r_404 = http_request(port, "GET", "/nonexistent");
+    CC_CHECK_EQ(r_404.status, 404);
+
+    // HEAD / returns true Content-Length > 200 with 0 body bytes
+    const auto r_head = http_request(port, "HEAD", "/");
+    CC_CHECK_EQ(r_head.status, 200);
+    CC_CHECK_EQ(r_head.body.size(), 0U);
+    CC_CHECK(r_head.headers.find("Content-Length: 0\r\n") == std::string::npos);
+
+    // Path traversal blocked
+    const auto r_trav = http_request(port, "GET", "/../CMakeLists.txt");
+    CC_CHECK_EQ(r_trav.status, 404);
+
+    // HTTP half-close (shutdown SHUT_WR immediately after sending request) still receives full 200 response
+    {
+        const int hfd = connect_local(port);
+        CC_CHECK(hfd >= 0);
+        const std::string req = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        CC_CHECK(send_str(hfd, req));
+        (void)::shutdown(hfd, SHUT_WR);
+        std::vector<uint8_t> raw;
+        uint8_t tmp[4096];
+        pollfd pfd{hfd, POLLIN, 0};
+        while (::poll(&pfd, 1, 2000) > 0) {
+            const ssize_t n = ::recv(hfd, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            raw.insert(raw.end(), tmp, tmp + n);
+        }
+        ::close(hfd);
+        const std::string s(raw.begin(), raw.end());
+        CC_CHECK(s.find("200 OK") != std::string::npos);
+        CC_CHECK(s.find("\"tick\":5") != std::string::npos);
+    }
+
+    // 2. Status API
+    const auto r_status = http_request(port, "GET", "/api/status");
+    CC_CHECK_EQ(r_status.status, 200);
+    const std::string status_body(r_status.body.begin(), r_status.body.end());
+    CC_CHECK(status_body.find("\"tick\":5") != std::string::npos);
+    CC_CHECK(status_body.find("\"paused\":true") != std::string::npos);
+
+    // 3. Download .ccworld -> verify valid binary -> upload back
+    const auto r_dl = http_request(port, "GET", "/api/world/download");
+    CC_CHECK_EQ(r_dl.status, 200);
+    CC_CHECK(r_dl.body.size() > 256U);
+    {
+        std::string derr;
+        auto parsed = cc::deserialize_world(r_dl.body.data(), r_dl.body.size(), &derr);
+        CC_CHECK(parsed != nullptr);
+        CC_CHECK_EQ(parsed->tick(), 5ULL);
+    }
+
+    const auto r_ul = http_request(port, "POST", "/api/world/upload", r_dl.body);
+    CC_CHECK_EQ(r_ul.status, 200);
+    CC_CHECK(std::string(r_ul.body.begin(), r_ul.body.end()).find("\"ok\":true") != std::string::npos);
+
+    // Corrupt .ccworld rejected cleanly with 400
+    const std::vector<uint8_t> junk = {1, 2, 3, 4, 5};
+    const auto r_bad_ul = http_request(port, "POST", "/api/world/upload", junk);
+    CC_CHECK_EQ(r_bad_ul.status, 400);
+
+    // 4. Export .ccgenome -> Import .ccgenome
+    const auto r_gexp = http_request(port, "GET", "/api/genome/export?id=" + std::to_string(sample_eid));
+    CC_CHECK_EQ(r_gexp.status, 200);
+    CC_CHECK(r_gexp.body.size() > 32U);
+
+    const auto r_gimp = http_request(port, "POST", "/api/genome/import", r_gexp.body);
+    CC_CHECK_EQ(r_gimp.status, 200);
+    CC_CHECK(std::string(r_gimp.body.begin(), r_gimp.body.end()).find("\"ok\":true") != std::string::npos);
+
+    // Missing entity ID export => 404
+    const auto r_g404 = http_request(port, "GET", "/api/genome/export?id=999999999");
+    CC_CHECK_EQ(r_g404.status, 404);
+
+    server.stop();
+}
+
+void test_websocket_binary_stream_and_commands() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 40;
+    cfg.max_entities = 256;
+    cfg.num_threads = 2;
+    cfg.seed = 2025;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    const uint64_t target_eid = sim->entities().id[0];
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.start_paused = true;
+
+    cc::SimServer server(std::move(sim), scfg);
+    CC_CHECK(server.start());
+    const uint16_t port = server.bound_port();
+
+    const int fd = connect_local(port);
+    CC_CHECK(fd >= 0);
+
+    // Send RFC 6455 Upgrade handshake
+    const std::string hs_req =
+        "GET /ws HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    CC_CHECK(send_str(fd, hs_req));
+
+    // Read HTTP 101 response + any trailing WS bytes
+    std::vector<uint8_t> buf;
+    uint8_t tmp[8192];
+    size_t hdr_end = std::string::npos;
+    const auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < hs_deadline) {
+        pollfd pfd{fd, POLLIN, 0};
+        if (::poll(&pfd, 1, 50) > 0) {
+            const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.insert(buf.end(), tmp, tmp + n);
+            const std::string_view sv(reinterpret_cast<const char*>(buf.data()), buf.size());
+            hdr_end = sv.find("\r\n\r\n");
+            if (hdr_end != std::string_view::npos) break;
+        }
+    }
+    CC_CHECK(hdr_end != std::string::npos);
+    const std::string hs_resp(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    CC_CHECK(hs_resp.find("101 Switching Protocols") != std::string::npos);
+    CC_CHECK(hs_resp.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+    buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+
+    // Server frames are unmasked (require_masked = false on client decoder)
+    cc::WsFrameDecoder dec(16U * 1024U * 1024U, false);
+    std::vector<cc::WsFrame> frames;
+    CC_CHECK(dec.feed(buf, frames) == cc::WsDecodeStatus::Ok);
+
+    // Wait for initial WORLD_INIT + FRAME_DELTA + FIELD_SNAPSHOT + phylogeny
+    auto has_init_bundle = [](const std::vector<cc::WsFrame>& fs) {
+        bool saw_init = false, saw_delta = false, saw_field = false, saw_phylo = false;
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Binary && !f.payload.empty()) {
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit)) saw_init = true;
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta)) saw_delta = true;
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot)) saw_field = true;
+            } else if (f.opcode == cc::WsOpcode::Text) {
+                const std::string s(f.payload.begin(), f.payload.end());
+                if (s.find("\"type\":\"phylogeny\"") != std::string::npos) saw_phylo = true;
+            }
+        }
+        return saw_init && saw_delta && saw_field && saw_phylo;
+    };
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, has_init_bundle));
+    CC_CHECK_EQ(server.client_count(), 1U);
+
+    // Send Ping -> expect Pong
+    const auto ping = cc::ws_encode_frame(cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("abc"), 3, true);
+    CC_CHECK(send_all(fd, ping.data(), ping.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [](const std::vector<cc::WsFrame>& fs) {
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Pong &&
+                std::string(f.payload.begin(), f.payload.end()) == "abc") {
+                return true;
+            }
+        }
+        return false;
+    }));
+
+    // Send select_entity -> expect live GP inspector JSON
+    const auto sel_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"select_entity\",\"id\":" + std::to_string(target_eid) + "}", true
+    );
+    CC_CHECK(send_all(fd, sel_cmd.data(), sel_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Text) {
+                const std::string s(f.payload.begin(), f.payload.end());
+                if (s.find("\"type\":\"inspector\"") != std::string::npos &&
+                    s.find("\"found\":true") != std::string::npos &&
+                    s.find("\"S_ENERGY\"") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    // Send request_keyframe while paused -> must wake sim_thread and return keyframe FRAME_DELTA
+    const size_t frames_before_kf = frames.size();
+    const auto kf_cmd = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
+    CC_CHECK(send_all(fd, kf_cmd.data(), kf_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = frames_before_kf; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary &&
+                fs[i].payload.size() >= 4 &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                (fs[i].payload[2] & 4U) != 0U) {
+                return true;
+            }
+        }
+        return false;
+    }));
+
+    // Send step command (count=3) while paused -> verify tick reaches 3
+    const auto step_cmd = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":3}", true);
+    CC_CHECK(send_all(fd, step_cmd.data(), step_cmd.size()));
+    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (server.current_tick() < 3ULL && std::chrono::steady_clock::now() < wait_end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CC_CHECK_EQ(server.current_tick(), 3ULL);
+
+    // Send Turbo + Unpause -> verify simulation rapidly advances beyond tick 20
+    const auto turbo_cmd = cc::ws_encode_text("{\"cmd\":\"set_speed\",\"turbo\":true}", true);
+    const auto play_cmd = cc::ws_encode_text("{\"cmd\":\"set_pause\",\"paused\":false}", true);
+    CC_CHECK(send_all(fd, turbo_cmd.data(), turbo_cmd.size()));
+    CC_CHECK(send_all(fd, play_cmd.data(), play_cmd.size()));
+
+    const auto turbo_end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server.current_tick() < 25ULL && std::chrono::steady_clock::now() < turbo_end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CC_CHECK(server.current_tick() >= 25ULL);
+
+    // Pause and exercise God-mode sandbox WS commands (brush, spawn, climate, cull, locate, reset)
+    const auto pause_cmd = cc::ws_encode_text("{\"cmd\":\"set_pause\",\"paused\":true}", true);
+    const auto brush_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"brush\",\"tool\":\"rock_add\",\"x\":100,\"y\":100,\"radius\":32,\"strength\":1}", true
+    );
+    const auto nutr_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"brush\",\"tool\":\"nutrient\",\"x\":256,\"y\":256,\"radius\":48,\"strength\":2}", true
+    );
+    const auto spawn_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"spawn\",\"archetype\":1,\"x\":256,\"y\":256}", true
+    );
+    const auto climate_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"set_climate\",\"base_temperature\":24.5,\"current_strength\":12.0,\"abiogenesis_floor\":10}", true
+    );
+    const auto cull_cmd = cc::ws_encode_text("{\"cmd\":\"cull_fraction\",\"fraction\":0.25}", true);
+    CC_CHECK(send_all(fd, pause_cmd.data(), pause_cmd.size()));
+    CC_CHECK(send_all(fd, brush_cmd.data(), brush_cmd.size()));
+    CC_CHECK(send_all(fd, nutr_cmd.data(), nutr_cmd.size()));
+    CC_CHECK(send_all(fd, spawn_cmd.data(), spawn_cmd.size()));
+    CC_CHECK(send_all(fd, climate_cmd.data(), climate_cmd.size()));
+    CC_CHECK(send_all(fd, cull_cmd.data(), cull_cmd.size()));
+
+    // Verify spawn emits picked JSON as well as inspector JSON
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [](const std::vector<cc::WsFrame>& fs) {
+        bool saw_toast = false;
+        bool saw_picked = false;
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Text) {
+                const std::string s(f.payload.begin(), f.payload.end());
+                if (s.find("\"type\":\"toast\"") != std::string::npos &&
+                    s.find("Culled ") != std::string::npos) {
+                    saw_toast = true;
+                }
+                if (s.find("\"type\":\"picked\"") != std::string::npos &&
+                    s.find("\"found\":true") != std::string::npos) {
+                    saw_picked = true;
+                }
+            }
+        }
+        return saw_toast && saw_picked;
+    }));
+
+    // Reset world -> expect fresh WORLD_INIT binary frame with world_epoch >= 2
+    const size_t frames_before_reset = frames.size();
+    const auto reset_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"reset_world\",\"seed\":101,\"initial_entities\":30,\"world_size\":512,\"grid_size\":32,\"topology\":\"bounded\"}",
+        true
+    );
+    CC_CHECK(send_all(fd, reset_cmd.data(), reset_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = frames_before_reset; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary &&
+                fs[i].payload.size() >= 8 &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
+                fs[i].payload[2] == static_cast<uint8_t>(cc::Topology::Bounded)) {
+                return true;
+            }
+        }
+        return false;
+    }));
+    CC_CHECK_EQ(server.current_tick(), 0ULL);
+
+    // Clean WebSocket Close
+    const auto close_fr = cc::ws_encode_frame(cc::WsOpcode::Close, nullptr, 0, true);
+    (void)send_all(fd, close_fr.data(), close_fr.size());
+    ::close(fd);
+
+    server.stop();
+    CC_CHECK_EQ(server.client_count(), 0U);
+}
+
+int connect_ws_client(
+    uint16_t port,
+    std::vector<uint8_t>& buf,
+    cc::WsFrameDecoder& dec,
+    std::vector<cc::WsFrame>& frames
+) {
+    const int fd = connect_local(port);
+    if (fd < 0) return -1;
+
+    const std::string hs_req =
+        "GET /ws HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (!send_str(fd, hs_req)) {
+        ::close(fd);
+        return -1;
+    }
+
+    uint8_t tmp[8192];
+    size_t hdr_end = std::string::npos;
+    const auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < hs_deadline) {
+        pollfd pfd{fd, POLLIN, 0};
+        if (::poll(&pfd, 1, 50) > 0) {
+            const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.insert(buf.end(), tmp, tmp + n);
+            const std::string_view sv(reinterpret_cast<const char*>(buf.data()), buf.size());
+            hdr_end = sv.find("\r\n\r\n");
+            if (hdr_end != std::string_view::npos) break;
+        }
+    }
+    if (hdr_end == std::string::npos) {
+        ::close(fd);
+        return -1;
+    }
+    const std::string hs_resp(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    if (hs_resp.find("101 Switching Protocols") == std::string::npos) {
+        ::close(fd);
+        return -1;
+    }
+    buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+    if (dec.feed(buf, frames) != cc::WsDecodeStatus::Ok) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+size_t count_substring(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return 0U;
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+std::string fetch_welcome_analytics_history(uint16_t port) {
+    std::vector<uint8_t> buf;
+    cc::WsFrameDecoder dec(16U * 1024U * 1024U, false);
+    std::vector<cc::WsFrame> frames;
+    const int fd = connect_ws_client(port, buf, dec, frames);
+    CC_CHECK(fd >= 0);
+
+    std::string hist;
+    const bool ok = read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Text) {
+                const std::string s(f.payload.begin(), f.payload.end());
+                if (s.find("\"type\":\"analytics_history\"") != std::string::npos) {
+                    hist = s;
+                    return true;
+                }
+            }
+        }
+        return false;
+    });
+    CC_CHECK(ok);
+
+    const auto close_fr = cc::ws_encode_frame(cc::WsOpcode::Close, nullptr, 0, true);
+    (void)send_all(fd, close_fr.data(), close_fr.size());
+    ::close(fd);
+    return hist;
+}
+
+void test_paused_analytics_no_duplicate_spam() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 40;
+    cfg.max_entities = 256;
+    cfg.num_threads = 2;
+    cfg.seed = 4242;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    CC_CHECK_EQ(sim->entities().count(), 40U);
+    const uint64_t e0_id = sim->entities().id[0];
+    const float e0_x = sim->entities().x[0];
+    const float e0_y = sim->entities().y[0];
+    const uint32_t e0_sp = sim->entities().species_id[0];
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.start_paused = true;
+
+    cc::SimServer server(std::move(sim), scfg);
+    CC_CHECK(server.start());
+    const uint16_t port = server.bound_port();
+
+    // Export entity 0's genome before culling so we can test paused HTTP genome import.
+    const auto r_gexp = http_request(port, "GET", "/api/genome/export?id=" + std::to_string(e0_id));
+    CC_CHECK_EQ(r_gexp.status, 200);
+    CC_CHECK(r_gexp.body.size() > 32U);
+
+    // Connect primary WS client while paused at tick 0.
+    std::vector<uint8_t> buf;
+    cc::WsFrameDecoder dec(16U * 1024U * 1024U, false);
+    std::vector<cc::WsFrame> frames;
+    const int fd = connect_ws_client(port, buf, dec, frames);
+    CC_CHECK(fd >= 0);
+
+    std::string init_hist;
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+        bool saw_delta = false;
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Binary && !f.payload.empty() &&
+                f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta)) {
+                saw_delta = true;
+            } else if (f.opcode == cc::WsOpcode::Text) {
+                const std::string s(f.payload.begin(), f.payload.end());
+                if (s.find("\"type\":\"analytics_history\"") != std::string::npos) {
+                    init_hist = s;
+                }
+            }
+        }
+        return saw_delta && !init_hist.empty();
+    }));
+    CC_CHECK_EQ(count_substring(init_hist, "\"type\":\"analytics\""), 1U);
+    CC_CHECK(init_hist.find("\"tick\":0") != std::string::npos);
+    CC_CHECK(init_hist.find("\"alive\":40") != std::string::npos);
+
+    // Send read-only commands while paused: must NOT broadcast analytics or grow history.
+    const size_t idx_before_ro = frames.size();
+    const auto ov_cmd = cc::ws_encode_text("{\"cmd\":\"set_overlays\",\"mask\":127}", true);
+    const auto pick_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"pick_entity\",\"x\":" + std::to_string(e0_x) +
+        ",\"y\":" + std::to_string(e0_y) + ",\"max_dist\":64}", true
+    );
+    const auto sel_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"select_entity\",\"id\":" + std::to_string(e0_id) + "}", true
+    );
+    const auto loc_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"locate_species\",\"species_id\":" + std::to_string(e0_sp) + "}", true
+    );
+    const auto pause_ro_cmd = cc::ws_encode_text("{\"cmd\":\"set_pause\",\"paused\":true}", true);
+    const auto speed_ro_cmd = cc::ws_encode_text("{\"cmd\":\"set_speed\",\"speed\":2.0,\"turbo\":false}", true);
+    const auto kf_cmd = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
+
+    CC_CHECK(send_all(fd, ov_cmd.data(), ov_cmd.size()));
+    CC_CHECK(send_all(fd, pick_cmd.data(), pick_cmd.size()));
+    CC_CHECK(send_all(fd, sel_cmd.data(), sel_cmd.size()));
+    CC_CHECK(send_all(fd, loc_cmd.data(), loc_cmd.size()));
+    CC_CHECK(send_all(fd, pause_ro_cmd.data(), pause_ro_cmd.size()));
+    CC_CHECK(send_all(fd, speed_ro_cmd.data(), speed_ro_cmd.size()));
+    CC_CHECK(send_all(fd, kf_cmd.data(), kf_cmd.size()));
+
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        bool saw_picked = false, saw_located = false, saw_inspector = false, saw_kf = false;
+        for (size_t i = idx_before_ro; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"picked\"") != std::string::npos) saw_picked = true;
+                if (s.find("\"type\":\"located\"") != std::string::npos) saw_located = true;
+                if (s.find("\"type\":\"inspector\"") != std::string::npos) saw_inspector = true;
+            } else if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 4 &&
+                       fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                       (fs[i].payload[2] & 4U) != 0U) {
+                saw_kf = true;
+            }
+        }
+        return saw_picked && saw_located && saw_inspector && saw_kf;
+    }));
+
+    // Ping/Pong barrier to ensure all outbox frames from those read-only commands have arrived.
+    const auto ping = cc::ws_encode_frame(
+        cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("ro_done"), 7, true
+    );
+    CC_CHECK(send_all(fd, ping.data(), ping.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [](const std::vector<cc::WsFrame>& fs) {
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Pong &&
+                std::string(f.payload.begin(), f.payload.end()) == "ro_done") {
+                return true;
+            }
+        }
+        return false;
+    }));
+
+    size_t analytics_broadcasts = 0;
+    for (const auto& f : frames) {
+        if (f.opcode == cc::WsOpcode::Text) {
+            const std::string s(f.payload.begin(), f.payload.end());
+            if (s.find("\"type\":\"analytics_history\"") == std::string::npos &&
+                s.find("\"type\":\"analytics\"") != std::string::npos) {
+                ++analytics_broadcasts;
+            }
+        }
+    }
+    CC_CHECK_EQ(analytics_broadcasts, 0U);
+
+    // A newly connecting client must still see only 1 sample in analytics_history.
+    const std::string hist_after_ro = fetch_welcome_analytics_history(port);
+    CC_CHECK_EQ(count_substring(hist_after_ro, "\"type\":\"analytics\""), 1U);
+
+    // State-mutating paused actions (cull_fraction, brush, HTTP genome import) should update
+    // analytics in place for tick 0 and broadcast fresh stats without duplicating tick-0 history.
+    const size_t idx_before_cull = frames.size();
+    const auto cull_cmd = cc::ws_encode_text("{\"cmd\":\"cull_fraction\",\"fraction\":0.5}", true);
+    CC_CHECK(send_all(fd, cull_cmd.data(), cull_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_cull; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos &&
+                    s.find("\"alive\":20") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    const size_t idx_before_brush = frames.size();
+    const auto brush_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"brush\",\"tool\":\"nutrient\",\"x\":" + std::to_string(e0_x) +
+        ",\"y\":" + std::to_string(e0_y) + ",\"radius\":64,\"strength\":2}", true
+    );
+    CC_CHECK(send_all(fd, brush_cmd.data(), brush_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_brush; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    const size_t idx_before_imp = frames.size();
+    const auto r_gimp = http_request(port, "POST", "/api/genome/import", r_gexp.body);
+    CC_CHECK_EQ(r_gimp.status, 200);
+    std::unordered_map<std::string, cc::JsonValue> imp_obj;
+    CC_CHECK(cc::parse_flat_json_object(std::string(r_gimp.body.begin(), r_gimp.body.end()), imp_obj));
+    CC_CHECK(imp_obj.count("id") == 1U && imp_obj["id"].type == cc::JsonValue::Type::Number);
+    const uint64_t imported_id = static_cast<uint64_t>(imp_obj["id"].num_val);
+    CC_CHECK(imported_id > 0ULL);
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_imp; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos &&
+                    s.find("\"alive\":21") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    // Exercise spawn, mutate_entity, kill_entity, and set_climate while paused:
+    // each updates tick-0 analytics in place without growing duplicate history.
+    const size_t idx_before_spawn = frames.size();
+    const auto spawn_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"spawn\",\"archetype\":0,\"x\":" + std::to_string(e0_x) +
+        ",\"y\":" + std::to_string(e0_y) + "}", true
+    );
+    CC_CHECK(send_all(fd, spawn_cmd.data(), spawn_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_spawn; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos &&
+                    s.find("\"alive\":22") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    const size_t idx_before_mut = frames.size();
+    const auto mut_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"mutate_entity\",\"id\":" + std::to_string(imported_id) + ",\"intensity\":1.5}", true
+    );
+    CC_CHECK(send_all(fd, mut_cmd.data(), mut_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_mut; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos &&
+                    s.find("\"alive\":22") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    const size_t idx_before_kill = frames.size();
+    const auto kill_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"kill_entity\",\"id\":" + std::to_string(imported_id) + "}", true
+    );
+    CC_CHECK(send_all(fd, kill_cmd.data(), kill_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_kill; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos &&
+                    s.find("\"alive\":21") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    const size_t idx_before_clim = frames.size();
+    const auto clim_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"set_climate\",\"base_temperature\":23.0,\"current_strength\":10.0}", true
+    );
+    CC_CHECK(send_all(fd, clim_cmd.data(), clim_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_clim; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":0") != std::string::npos &&
+                    s.find("\"alive\":21") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+
+    const std::string hist_after_mut = fetch_welcome_analytics_history(port);
+    CC_CHECK_EQ(count_substring(hist_after_mut, "\"type\":\"analytics\""), 1U);
+    CC_CHECK(hist_after_mut.find("\"tick\":0") != std::string::npos);
+    CC_CHECK(hist_after_mut.find("\"alive\":21") != std::string::npos);
+
+    // Stepping while paused advances ticks and appends a distinct new sample (tick 2).
+    const size_t idx_before_step = frames.size();
+    const auto step_cmd = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":2}", true);
+    CC_CHECK(send_all(fd, step_cmd.data(), step_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_step; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                    s.find("\"tick\":2") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }));
+    CC_CHECK_EQ(server.current_tick(), 2ULL);
+
+    const std::string hist_after_step = fetch_welcome_analytics_history(port);
+    CC_CHECK_EQ(count_substring(hist_after_step, "\"type\":\"analytics\""), 2U);
+    CC_CHECK(hist_after_step.find("\"tick\":0") != std::string::npos);
+    CC_CHECK(hist_after_step.find("\"tick\":2") != std::string::npos);
+
+    // Same-batch reset_world + cull_fraction must broadcast & record post-cull analytics (alive:20),
+    // not stale pre-cull reset stats (alive:40).
+    {
+        const size_t idx_before_batch1 = frames.size();
+        std::vector<uint8_t> batch = cc::ws_encode_text(
+            "{\"cmd\":\"reset_world\",\"seed\":123,\"initial_entities\":40,\"world_size\":512,\"grid_size\":32,\"topology\":\"toroidal\"}",
+            true
+        );
+        const auto c2 = cc::ws_encode_text("{\"cmd\":\"cull_fraction\",\"fraction\":0.5}", true);
+        batch.insert(batch.end(), c2.begin(), c2.end());
+        CC_CHECK(send_all(fd, batch.data(), batch.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_before_batch1; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                        s.find("\"tick\":0") != std::string::npos &&
+                        s.find("\"alive\":20") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+        const std::string hist_batch1 = fetch_welcome_analytics_history(port);
+        CC_CHECK_EQ(count_substring(hist_batch1, "\"type\":\"analytics\""), 1U);
+        CC_CHECK(hist_batch1.find("\"alive\":20") != std::string::npos);
+    }
+
+    // Same-batch reset_world + step(2) must broadcast & record tick-2 analytics, not stale tick-0.
+    {
+        const size_t idx_before_batch2 = frames.size();
+        std::vector<uint8_t> batch = cc::ws_encode_text(
+            "{\"cmd\":\"reset_world\",\"seed\":124,\"initial_entities\":30,\"world_size\":512,\"grid_size\":32,\"topology\":\"toroidal\"}",
+            true
+        );
+        const auto st2 = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":2}", true);
+        batch.insert(batch.end(), st2.begin(), st2.end());
+        CC_CHECK(send_all(fd, batch.data(), batch.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_before_batch2; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"analytics\"") != std::string::npos &&
+                        s.find("\"tick\":2") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+        CC_CHECK_EQ(server.current_tick(), 2ULL);
+        const std::string hist_batch2 = fetch_welcome_analytics_history(port);
+        const size_t n_samples = count_substring(hist_batch2, "\"type\":\"analytics\"");
+        CC_CHECK(n_samples >= 1U && n_samples <= 2U);
+        CC_CHECK(hist_batch2.find("\"tick\":2") != std::string::npos);
+    }
+
+    const auto close_fr = cc::ws_encode_frame(cc::WsOpcode::Close, nullptr, 0, true);
+    (void)send_all(fd, close_fr.data(), close_fr.size());
+    ::close(fd);
+
+    server.stop();
+    CC_CHECK_EQ(server.client_count(), 0U);
+}
+
+} // namespace
+
+int main() {
+    CC_RUN_TEST(test_http_static_and_persistence_endpoints);
+    CC_RUN_TEST(test_websocket_binary_stream_and_commands);
+    CC_RUN_TEST(test_paused_analytics_no_duplicate_spam);
+    return cc_test::summary("server_integration");
+}
