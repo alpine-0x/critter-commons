@@ -57,6 +57,12 @@ struct SimStats {
     uint32_t trophic_carnivores = 0;
     uint32_t trophic_parasites = 0;
     uint32_t trophic_scavengers = 0;
+    uint32_t habitat_aquatic = 0;
+    uint32_t habitat_amphibious = 0;
+    uint32_t habitat_terrestrial = 0;
+    double mean_oxygen = 0.0;
+    double mean_hydration = 0.0;
+    double mean_aquatic_terrestrial = 0.0;
     float global_sunlight = 0.0f;
     float global_temp_offset = 0.0f;
     float day_phase = 0.0f;
@@ -91,11 +97,14 @@ struct CellContact {
     uint8_t cell_b = 0;
     float nx = 0.0f;
     float ny = 0.0f;
+    float nz = 0.0f;
     float penetration = 0.0f;
     float rel_ax = 0.0f;
     float rel_ay = 0.0f;
+    float rel_az = 0.0f;
     float rel_bx = 0.0f;
     float rel_by = 0.0f;
+    float rel_bz = 0.0f;
 };
 
 enum class BirthKind : uint8_t {
@@ -112,12 +121,14 @@ struct PendingBirth {
 };
 
 // Deterministic multi-threaded simulation core using a two-phase step:
-//   Phase 1 (Parallel Read/Compute): field sensing, Eye directional vision, narrowphase hex-cell
-//            contact detection, Linear GP bytecode VM execution, Muscle CoM thrust/torque & flow forces.
-//   Phase 2 (Ordered Commit): pairwise rigid-body impulses, sexual crossover mating, cell combat
-//            (Spike/Mouth/Venom/Grip), cell severing & disconnection pruning, Grip latches, multi-cell
-//            rock/wall collisions, dormancy/toxins/photosynthesis/grazing/scavenging/pheromones/growth/
-//            asexual budding/spores, death sweep, phylogeny speciation commit & soft abiogenesis floor.
+//   Phase 1 (Parallel Read/Compute): 3D field sensing, Eye directional vision with ridge/rock LOS,
+//            3D capsule-vs-capsule segment narrowphase contact detection, Linear GP bytecode VM
+//            execution, CPG forward kinematics, articulated limb-impulse ground contact & hydrodynamics.
+//   Phase 2 (Ordered Commit): pairwise 3D rigid-body impulses, sexual crossover mating, segment combat
+//            (Spike/Mouth/Venom/Grip), segment severing & disconnection pruning, Grip latches,
+//            terrain/rock/wall collision resolution, respiration/hydration/dormancy/toxins/photosynthesis/
+//            grazing/scavenging/pheromones/growth/asexual budding/spores, death sweep, phylogeny speciation
+//            commit & soft abiogenesis floor.
 class Simulation {
 public:
     static constexpr uint32_t kMaxContactsPerEntity = 24;
@@ -146,6 +157,7 @@ public:
     [[nodiscard]] uint32_t pick_entity_at(float wx, float wy, float max_dist) const noexcept;
     [[nodiscard]] uint32_t find_species_member(uint32_t species_id) const noexcept;
     void apply_live_climate(const LiveClimateUpdate& upd);
+    uint32_t apply_terrain_sculpt_brush(float wx, float wy, float radius, float delta_height);
     uint32_t apply_rock_brush(float wx, float wy, float radius, bool add_rock);
     uint32_t cull_in_radius(float wx, float wy, float radius);
     uint32_t cull_fraction(float fraction, uint64_t seed_salt = 0);
@@ -182,18 +194,25 @@ private:
 
     void init_scratch_buffers();
     void spawn_initial_population();
-    [[nodiscard]] VisionReading compute_entity_vision(
-        uint32_t dense_idx,
+    void sync_entity_poses(uint32_t dense_idx) noexcept;
+    void apply_mutated_genome(uint32_t dense_idx, const Genome& g) noexcept;
+    [[nodiscard]] float compute_forward_slope(
+        float px,
+        float py,
         float cos_a,
         float sin_a,
-        const std::array<float, kMaxBodyCells>& cell_wx,
-        const std::array<float, kMaxBodyCells>& cell_wy
+        float look_ahead,
+        uint8_t touched_rock
+    ) const noexcept;
+    [[nodiscard]] VisionReading compute_entity_vision(
+        uint32_t dense_idx,
+        Vec3 root_pos,
+        Quat root_orient
     ) const noexcept;
     [[nodiscard]] std::array<float, kGpSensorCount> build_sensor_inputs(
         uint32_t dense_idx,
         float cos_a,
-        float sin_a,
-        float look_ahead
+        float sin_a
     ) const noexcept;
     void phase1_parallel_compute();
     void phase2_ordered_commit();
@@ -206,6 +225,7 @@ private:
         uint8_t def_cell,
         float nx_att_to_def,
         float ny_att_to_def,
+        float nz_att_to_def,
         float closing_speed,
         float dt
     ) noexcept;
@@ -224,6 +244,8 @@ private:
     std::vector<uint8_t> mated_this_tick_;
     std::vector<float> sep_dx_;
     std::vector<float> sep_dy_;
+    std::vector<float> sep_dz_;
+    std::vector<float> next_gait_phase_;
     std::vector<PendingBirth> pending_births_;
 
     uint64_t tick_ = 0;

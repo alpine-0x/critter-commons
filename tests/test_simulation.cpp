@@ -237,6 +237,70 @@ void test_empty_single_and_invalid_config() {
     CC_CHECK(tiny_cell_cfg.validate().has_value());
 }
 
+void test_3d_presets_origins_habitat_stats_and_determinism() {
+    const std::vector<cc::MapPreset> presets = {
+        cc::MapPreset::Archipelago,
+        cc::MapPreset::RiverDelta,
+        cc::MapPreset::VolcanicAtoll,
+        cc::MapPreset::AlpineLakes,
+        cc::MapPreset::CanyonOasis,
+    };
+
+    for (cc::MapPreset preset : presets) {
+        for (cc::StartOrigin origin : {cc::StartOrigin::MultiHabitat, cc::StartOrigin::AquaticOrigin}) {
+            cc::WorldConfig base{};
+            base.world_width = 768.0f;
+            base.world_height = 768.0f;
+            base.grid_width = 48;
+            base.grid_height = 48;
+            base.spatial_cell_size = 32.0f;
+            base.topology = cc::Topology::Bounded;
+            base.map_preset = preset;
+            base.start_origin = origin;
+            base.seed = 3000ULL + static_cast<uint64_t>(preset) * 37ULL + static_cast<uint64_t>(origin);
+            base.max_entities = 512;
+            base.initial_entities = 120;
+            base.dt = 1.0f / 60.0f;
+
+            base.num_threads = 1;
+            cc::Simulation ref(base);
+            const cc::SimStats s0 = ref.compute_stats();
+            CC_CHECK_EQ(s0.habitat_aquatic + s0.habitat_amphibious + s0.habitat_terrestrial, s0.alive_entities);
+            if (origin == cc::StartOrigin::AquaticOrigin) {
+                CC_CHECK_EQ(s0.habitat_aquatic, s0.alive_entities);
+                CC_CHECK_EQ(s0.habitat_terrestrial, 0U);
+            } else {
+                CC_CHECK(s0.habitat_aquatic > 0U);
+                CC_CHECK(s0.habitat_amphibious > 0U);
+                CC_CHECK(s0.habitat_terrestrial > 0U);
+            }
+
+            ref.step_n(45);
+            const uint64_t ref_hash = ref.compute_state_hash();
+            const cc::SimStats s1 = ref.compute_stats();
+            CC_CHECK_EQ(s1.habitat_aquatic + s1.habitat_amphibious + s1.habitat_terrestrial, s1.alive_entities);
+            CC_CHECK(std::abs(s1.total_matter - s0.total_matter) / std::max(s0.total_matter, 1.0) < 1e-4);
+
+            // Finite 3D state invariants for every living creature.
+            const auto& pool = ref.entities();
+            for (uint32_t i = 0; i < pool.count(); ++i) {
+                CC_CHECK(std::isfinite(pool.x[i]) && std::isfinite(pool.y[i]) && std::isfinite(pool.z[i]));
+                CC_CHECK(std::isfinite(pool.vx[i]) && std::isfinite(pool.vy[i]) && std::isfinite(pool.vz[i]));
+                CC_CHECK(std::isfinite(pool.pitch[i]) && std::isfinite(pool.roll[i]));
+                CC_CHECK(pool.oxygen[i] >= 0.0f && pool.oxygen[i] <= 1.0f);
+                CC_CHECK(pool.hydration[i] >= 0.0f && pool.hydration[i] <= 1.0f);
+            }
+
+            // Cross-thread bitwise determinism (1 vs 4 threads) on every preset & origin!
+            cc::WorldConfig mt_cfg = base;
+            mt_cfg.num_threads = 4;
+            cc::Simulation mt_sim(mt_cfg);
+            mt_sim.step_n(45);
+            CC_CHECK_EQ(mt_sim.compute_state_hash(), ref_hash);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -244,5 +308,6 @@ int main() {
     CC_RUN_TEST(test_determinism_across_threads_and_topologies);
     CC_RUN_TEST(test_closed_system_matter_conservation_and_containment);
     CC_RUN_TEST(test_empty_single_and_invalid_config);
+    CC_RUN_TEST(test_3d_presets_origins_habitat_stats_and_determinism);
     return cc_test::summary("test_simulation");
 }

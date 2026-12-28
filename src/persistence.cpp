@@ -213,7 +213,7 @@ bool unwrap_header(
     const uint8_t* bytes,
     size_t size,
     uint32_t expected_magic,
-    uint32_t max_version,
+    uint32_t expected_version,
     const uint8_t*& out_payload,
     size_t& out_payload_size,
     uint32_t& out_version,
@@ -236,7 +236,7 @@ bool unwrap_header(
     if (magic != expected_magic) {
         return fail("Invalid binary file magic");
     }
-    if (version == 0U || version > max_version) {
+    if (version != expected_version) {
         return fail("Unsupported binary format version");
     }
     if (payload_size != static_cast<uint64_t>(size - kHeaderSize)) {
@@ -418,6 +418,18 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
     w.write_u32(c.max_entities);
     w.write_u32(c.initial_entities);
 
+    w.write_u8(static_cast<uint8_t>(c.map_preset));
+    w.write_u8(static_cast<uint8_t>(c.start_origin));
+    w.write_f32(c.sea_level);
+    w.write_f32(c.terrain_height_scale);
+    w.write_u32(c.erosion_droplets);
+    w.write_f32(c.gravity);
+    w.write_f32(c.buoyancy_strength);
+    w.write_f32(c.water_drag);
+    w.write_f32(c.ground_friction);
+    w.write_f32(c.oxygen_drain_rate);
+    w.write_f32(c.desiccation_rate);
+
     w.write_f32(c.rock_threshold);
     w.write_f32(c.base_temperature);
     w.write_f32(c.temp_lat_gradient);
@@ -500,6 +512,8 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
 
 bool read_config(BinaryReader& r, WorldConfig& c) {
     uint8_t topo_raw = 0;
+    uint8_t preset_raw = 0;
+    uint8_t origin_raw = 0;
     bool ok =
         r.read_finite_f32(c.world_width) &&
         r.read_finite_f32(c.world_height) &&
@@ -512,6 +526,17 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_u32(c.num_threads) &&
         r.read_u32(c.max_entities) &&
         r.read_u32(c.initial_entities) &&
+        r.read_u8(preset_raw) && preset_raw <= static_cast<uint8_t>(MapPreset::CanyonOasis) &&
+        r.read_u8(origin_raw) && origin_raw <= static_cast<uint8_t>(StartOrigin::AquaticOrigin) &&
+        r.read_finite_f32(c.sea_level) &&
+        r.read_finite_f32(c.terrain_height_scale) &&
+        r.read_u32(c.erosion_droplets) &&
+        r.read_finite_f32(c.gravity) &&
+        r.read_finite_f32(c.buoyancy_strength) &&
+        r.read_finite_f32(c.water_drag) &&
+        r.read_finite_f32(c.ground_friction) &&
+        r.read_finite_f32(c.oxygen_drain_rate) &&
+        r.read_finite_f32(c.desiccation_rate) &&
         r.read_finite_f32(c.rock_threshold) &&
         r.read_finite_f32(c.base_temperature) &&
         r.read_finite_f32(c.temp_lat_gradient) &&
@@ -531,6 +556,8 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_finite_f32(c.flow_drag);
     if (!ok) return false;
     c.topology = static_cast<Topology>(topo_raw);
+    c.map_preset = static_cast<MapPreset>(preset_raw);
+    c.start_origin = static_cast<StartOrigin>(origin_raw);
 
     for (int ch = 0; ch < 3; ++ch) {
         if (!r.read_finite_f32(c.pheromone_diffusion[ch]) ||
@@ -597,8 +624,9 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
     return !c.validate().has_value();
 }
 
-void write_actuators(BinaryWriter& w, const ActuatorState& a) {
-    w.write_f32(a.gait_drive);
+void write_actuators(BinaryWriter& w, const ActuatorState& a, bool manual_ctrl) {
+    const float eff_drive = (std::abs(a.gait_drive) > 1e-6f || !manual_ctrl) ? a.gait_drive : a.thrust;
+    w.write_f32(eff_drive);
     w.write_f32(a.turn);
     w.write_f32(a.pitch_jump);
     w.write_f32(a.limb_action);
@@ -892,7 +920,7 @@ struct WorldPersistenceAccess {
             for (float m : p.brain_mem[i]) {
                 w.write_f32(m);
             }
-            write_actuators(w, p.actuators[i]);
+            write_actuators(w, p.actuators[i], (p.flags[i] & kEntityFlagManualControl) != 0U);
 
             w.write_u8(static_cast<uint8_t>(p.latch_type[i]));
             w.write_u32(p.latch_target[i].slot);
@@ -904,7 +932,7 @@ struct WorldPersistenceAccess {
             w.write_f32(p.latch_anchor_z[i]);
         }
 
-        // 4. FieldGrid state
+        // 4. FieldGrid 3D state
         const FieldGrid& fg = sim.fields_;
         w.write_u32(fg.width_);
         w.write_u32(fg.height_);
@@ -915,7 +943,14 @@ struct WorldPersistenceAccess {
         w.write_f32(fg.cycle_.global_temp_offset);
 
         w.write_bytes(fg.rock_.data(), fg.rock_.size());
+        w.write_bytes(fg.biome_.data(), fg.biome_.size());
         w.write_f32_vec(fg.elevation_);
+        w.write_f32_vec(fg.normal_x_);
+        w.write_f32_vec(fg.normal_y_);
+        w.write_f32_vec(fg.normal_z_);
+        w.write_f32_vec(fg.slope_);
+        w.write_f32_vec(fg.moisture_);
+        w.write_f32_vec(fg.river_flux_);
         w.write_f32_vec(fg.base_light_);
         w.write_f32_vec(fg.base_temperature_);
         w.write_f32_vec(fg.flow_vx_);
@@ -977,7 +1012,7 @@ struct WorldPersistenceAccess {
         // before allocating EntityPool, scratch buffers, or FieldGrid arrays.
         const uint64_t expected_grid_cells = static_cast<uint64_t>(cfg.grid_width) * static_cast<uint64_t>(cfg.grid_height);
         const uint64_t min_slot_bytes = static_cast<uint64_t>(cfg.max_entities) * 8ULL; // slot_generation + (dense|free)
-        const uint64_t min_grid_bytes = expected_grid_cells * 53ULL; // 1B rock + 13 * 4B float layers
+        const uint64_t min_grid_bytes = expected_grid_cells * 78ULL; // 1B rock + 1B biome + 19 * 4B float layers
         if (static_cast<uint64_t>(r.remaining()) < min_slot_bytes + min_grid_bytes) {
             return fail("Payload too small for declared WorldConfig capacity/grid dimensions");
         }
@@ -1061,9 +1096,9 @@ struct WorldPersistenceAccess {
                 r.read_u8(p.touched_entity[i]) && p.touched_entity[i] <= 1U &&
                 r.read_finite_f32(p.x[i]) && p.x[i] >= 0.0f && p.x[i] <= cfg.world_width &&
                 r.read_finite_f32(p.y[i]) && p.y[i] >= 0.0f && p.y[i] <= cfg.world_height &&
-                r.read_finite_f32(p.z[i]) &&
+                r.read_finite_f32(p.z[i]) && std::abs(p.z[i]) <= 1e6f &&
                 r.read_finite_f32(p.yaw[i]) &&
-                r.read_finite_f32(p.pitch[i]) &&
+                r.read_finite_f32(p.pitch[i]) && std::abs(p.pitch[i]) <= 1.55f &&
                 r.read_finite_f32(p.roll[i]) &&
                 r.read_finite_f32(p.vx[i]) &&
                 r.read_finite_f32(p.vy[i]) &&
@@ -1121,28 +1156,41 @@ struct WorldPersistenceAccess {
             if (p.body[i].type_counts != expected_counts) {
                 return fail("Corrupt entity body type_counts mismatch in .ccworld");
             }
-            // Re-evaluate deterministic rest-pose local geometry while preserving serialized physical scalars & 3D inertia.
+            // Re-evaluate deterministic rest-pose local geometry & segment_side while preserving
+            // all serialized physical scalars, 3D inertia, and per-segment HP (including custom 1-segment max_hp).
+            const Vec3 saved_com = p.body[i].com;
             const float saved_total_drag = p.body[i].total_drag;
             const float saved_mass = p.body[i].total_mass;
             const Vec3 saved_inertia_diag = p.body[i].inertia_diag;
             const float saved_inertia = p.body[i].total_inertia;
+            const float saved_fin_area = p.body[i].total_fin_area;
             const float saved_max_e = p.body[i].total_max_energy;
             const float saved_max_hp = p.body[i].total_max_hp;
             const float saved_hp = p.body[i].total_hp;
+            const float saved_upkeep = p.body[i].total_upkeep;
             const float saved_bound = p.body[i].bounding_radius;
             const float saved_bio = p.body[i].living_biomass;
             const float saved_max_bio = p.body[i].max_biomass;
+            const auto saved_seg_hp = p.body[i].segment_hp;
             (void)recompute_body_physics(p.body[i], p.blueprint[i], cfg.linear_drag);
+            p.body[i].com = saved_com;
             p.body[i].total_drag = saved_total_drag;
             p.body[i].total_mass = saved_mass;
             p.body[i].inertia_diag = saved_inertia_diag;
             p.body[i].total_inertia = saved_inertia;
+            p.body[i].total_fin_area = saved_fin_area;
             p.body[i].total_max_energy = saved_max_e;
             p.body[i].total_max_hp = saved_max_hp;
             p.body[i].total_hp = saved_hp;
+            p.body[i].total_upkeep = saved_upkeep;
             p.body[i].bounding_radius = saved_bound;
             p.body[i].living_biomass = saved_bio;
             p.body[i].max_biomass = saved_max_bio;
+            for (uint32_t k = 0; k < p.blueprint[i].count; ++k) {
+                if (p.body[i].is_segment_grown(k)) {
+                    p.body[i].segment_hp[k] = saved_seg_hp[k];
+                }
+            }
             p.inv_inertia_3d[i] = {
                 1.0f / std::max(p.body[i].inertia_diag.x, 1e-4f),
                 1.0f / std::max(p.body[i].inertia_diag.y, 1e-4f),
@@ -1242,7 +1290,23 @@ struct WorldPersistenceAccess {
             return fail("FieldGrid passable_cells count mismatch with rock mask in .ccworld");
         }
 
+        fg.biome_.resize(ncells);
+        if (!r.read_bytes(fg.biome_.data(), ncells)) {
+            return fail("Truncated FieldGrid biome layer in .ccworld");
+        }
+        for (uint8_t bm : fg.biome_) {
+            if (bm > static_cast<uint8_t>(BiomeType::Alpine)) {
+                return fail("Invalid FieldGrid biome ID in .ccworld");
+            }
+        }
+
         if (!r.read_finite_f32_vec(fg.elevation_, ncells) ||
+            !r.read_finite_f32_vec(fg.normal_x_, ncells) ||
+            !r.read_finite_f32_vec(fg.normal_y_, ncells) ||
+            !r.read_finite_f32_vec(fg.normal_z_, ncells) ||
+            !r.read_finite_f32_vec(fg.slope_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.moisture_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.river_flux_, ncells, true) ||
             !r.read_finite_f32_vec(fg.base_light_, ncells, true) ||
             !r.read_finite_f32_vec(fg.base_temperature_, ncells) ||
             !r.read_finite_f32_vec(fg.flow_vx_, ncells) ||
@@ -1254,6 +1318,11 @@ struct WorldPersistenceAccess {
             !r.read_finite_f32_vec(fg.detritus_, ncells, true)) {
             return fail("Truncated or invalid FieldGrid layer in .ccworld");
         }
+        for (size_t idx = 0; idx < ncells; ++idx) {
+            if (fg.slope_[idx] > 1.001f || fg.moisture_[idx] > 1.001f || fg.river_flux_[idx] > 1.001f) {
+                return fail("Out-of-range FieldGrid slope/moisture/river_flux value in .ccworld");
+            }
+        }
         fg.nutrient_back_.assign(ncells, 0.0f);
         fg.detritus_back_.assign(ncells, 0.0f);
 
@@ -1263,7 +1332,12 @@ struct WorldPersistenceAccess {
             }
             fg.pheromone_back_[ch].assign(ncells, 0.0f);
         }
-        fg.recompute_derived_layers_for_load();
+
+        // Reconstruct deterministic world-space 3D segment poses for every entity immediately on load
+        // (matching Simulation::sync_entity_poses bit-for-bit).
+        for (uint32_t i = 0; i < cnt; ++i) {
+            sim->sync_entity_poses(i);
+        }
 
         // 5. PhylogenyTracker state
         uint32_t next_sid = 1U;

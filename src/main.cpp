@@ -46,9 +46,39 @@ struct CliOptions {
     std::string web_dir;
 };
 
+const char* preset_name(cc::MapPreset preset) {
+    switch (preset) {
+        case cc::MapPreset::Archipelago: return "archipelago";
+        case cc::MapPreset::RiverDelta: return "river_delta";
+        case cc::MapPreset::VolcanicAtoll: return "volcanic_atoll";
+        case cc::MapPreset::AlpineLakes: return "alpine_lakes";
+        case cc::MapPreset::CanyonOasis: return "canyon_oasis";
+        default: return "archipelago";
+    }
+}
+
+const char* origin_name(cc::StartOrigin origin) {
+    return origin == cc::StartOrigin::AquaticOrigin ? "aquatic" : "multi";
+}
+
+bool parse_preset(const std::string& s, cc::MapPreset& out) {
+    if (s == "archipelago") { out = cc::MapPreset::Archipelago; return true; }
+    if (s == "river_delta") { out = cc::MapPreset::RiverDelta; return true; }
+    if (s == "volcanic_atoll") { out = cc::MapPreset::VolcanicAtoll; return true; }
+    if (s == "alpine_lakes") { out = cc::MapPreset::AlpineLakes; return true; }
+    if (s == "canyon_oasis") { out = cc::MapPreset::CanyonOasis; return true; }
+    return false;
+}
+
+bool parse_origin(const std::string& s, cc::StartOrigin& out) {
+    if (s == "multi" || s == "multi_habitat") { out = cc::StartOrigin::MultiHabitat; return true; }
+    if (s == "aquatic" || s == "aquatic_origin") { out = cc::StartOrigin::AquaticOrigin; return true; }
+    return false;
+}
+
 void print_usage(const char* prog) {
     std::cout
-        << "Critter Commons (Milestone 4 — Embedded Server & WebGL2 Frontend)\n"
+        << "Critter Commons 3D (Milestone 7 — 3D Articulated Limb-Impulse Physics & Ecology)\n"
         << "Usage: " << prog << " [options]\n\n"
         << "Interactive Server Options:\n"
         << "  --serve                     Run embedded HTTP + binary WebSocket server with WebGL2 UI\n"
@@ -58,18 +88,21 @@ void print_usage(const char* prog) {
         << "  --paused                    Start interactive server paused\n\n"
         << "Simulation & Headless Options:\n"
         << "  --ticks <N>                 Number of simulation ticks to run in headless mode (default: 500)\n"
-        << "  --entities <N>              Initial entity count (default: 4000, or 1500 in --serve)\n"
+        << "  --entities <N>              Initial entity count (default: 800)\n"
         << "  --max-entities <N>          Pre-allocated pool capacity (default: max(16384, entities))\n"
         << "  --threads <N>               Worker thread count, 0 = auto (default: 0)\n"
         << "  --seed <U64>                Deterministic RNG seed (default: 42)\n"
         << "  --world-size <F>            Square world width & height (default: 2048)\n"
         << "  --grid-size <N>             Environmental field grid width & height (default: 128)\n"
         << "  --cell-size <F>             Spatial hash target cell size (default: 32)\n"
-        << "  --topology <mode>           'toroidal' (default) or 'bounded'\n"
+        << "  --topology <mode>           'bounded' (default) or 'toroidal'\n"
+        << "  --preset <name>             Map preset: archipelago (default), river_delta, volcanic_atoll,\n"
+        << "                              alpine_lakes, canyon_oasis\n"
+        << "  --origin <mode>             Start origin: 'multi' (default) or 'aquatic'\n"
         << "  --abiogenesis-floor <N>     Soft abiogenesis population floor (default: 0 = disabled)\n"
-        << "  --save-world <path>         Save final world snapshot to .ccworld file\n"
-        << "  --load-world <path>         Load initial world snapshot from .ccworld file\n"
-        << "  --export-genome <path>      Export top living creature's genome to .ccgenome file\n"
+        << "  --save-world <path>         Save final world snapshot to .ccworld file (v2)\n"
+        << "  --load-world <path>         Load initial world snapshot from .ccworld file (v2)\n"
+        << "  --export-genome <path>      Export top living creature's genome to .ccgenome file (v2)\n"
         << "  --disassemble-top           Print disassembled Linear GP bytecode of top creature\n"
         << "  --report-every <N>          Print telemetry every N ticks (default: 0 = summary only)\n"
         << "  --verify-determinism        Compare 1-thread vs --threads final state hashes\n"
@@ -188,9 +221,11 @@ int run_benchmark(const CliOptions& opts) {
     }
     std::sort(thread_counts.begin(), thread_counts.end());
 
-    std::cout << "=== Critter Commons Headless Scaling Benchmark ===\n"
+    std::cout << "=== Critter Commons 3D Headless Scaling Benchmark ===\n"
               << "World: " << opts.config.world_width << "x" << opts.config.world_height
-              << " (" << (opts.config.topology == cc::Topology::Toroidal ? "toroidal" : "bounded") << ")"
+              << " (" << (opts.config.topology == cc::Topology::Toroidal ? "toroidal" : "bounded")
+              << ", preset=" << preset_name(opts.config.map_preset)
+              << ", origin=" << origin_name(opts.config.start_origin) << ")"
               << ", FieldGrid: " << opts.config.grid_width << "x" << opts.config.grid_height
               << ", Entities: " << opts.config.initial_entities
               << ", Ticks: " << opts.ticks
@@ -256,7 +291,6 @@ int run_benchmark(const CliOptions& opts) {
 
 int main(int argc, char** argv) {
     CliOptions opts{};
-    opts.config.initial_entities = 4000;
     bool entities_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -360,6 +394,18 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --topology value: " << mode << " (expected toroidal|bounded)\n";
                 return 2;
             }
+        } else if (arg == "--preset") {
+            const char* v = need_val("--preset");
+            if (!v || !parse_preset(v, opts.config.map_preset)) {
+                std::cerr << "Invalid --preset value (expected archipelago|river_delta|volcanic_atoll|alpine_lakes|canyon_oasis)\n";
+                return 2;
+            }
+        } else if (arg == "--origin") {
+            const char* v = need_val("--origin");
+            if (!v || !parse_origin(v, opts.config.start_origin)) {
+                std::cerr << "Invalid --origin value (expected multi|aquatic)\n";
+                return 2;
+            }
         } else if (arg == "--abiogenesis-floor") {
             const char* v = need_val("--abiogenesis-floor");
             if (!v || !parse_u32(v, opts.config.abiogenesis_floor)) {
@@ -398,7 +444,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.serve && !entities_explicit) {
-        opts.config.initial_entities = 1500;
+        opts.config.initial_entities = 800;
     }
 
     if (!opts.max_entities_explicit) {
@@ -489,17 +535,25 @@ int main(int argc, char** argv) {
     const double ms_per_tick = opts.ticks > 0 ? (res.elapsed_sec * 1000.0) / static_cast<double>(opts.ticks) : 0.0;
     const double matter_drift = res.final_stats.total_matter - res.initial_stats.total_matter;
 
-    std::cout << "Critter Commons Headless Run Complete\n"
+    std::cout << "Critter Commons 3D Headless Run Complete\n"
+              << "  World:          preset=" << preset_name(sim.config().map_preset)
+              << " origin=" << origin_name(sim.config().start_origin)
+              << " (" << (sim.config().topology == cc::Topology::Toroidal ? "toroidal" : "bounded") << ")\n"
               << "  Threads:        " << res.threads_used << "\n"
               << "  Ticks:          " << opts.ticks << " (world tick=" << res.final_stats.tick << ")\n"
               << "  Elapsed:        " << std::fixed << std::setprecision(4) << res.elapsed_sec << " s"
               << " (" << std::setprecision(1) << tps << " ticks/s, "
               << std::setprecision(3) << ms_per_tick << " ms/tick)\n"
               << "  Alive Entities: " << res.final_stats.alive_entities
-              << " (cells: " << res.final_stats.total_cells
+              << " (segments: " << res.final_stats.total_cells
               << ", spores: " << res.final_stats.spore_entities
               << ", latched: " << res.final_stats.latched_entities
               << ", dormant: " << res.final_stats.dormant_entities << ")\n"
+              << "  Habitats:       aquatic=" << res.final_stats.habitat_aquatic
+              << " amphibious=" << res.final_stats.habitat_amphibious
+              << " terrestrial=" << res.final_stats.habitat_terrestrial
+              << " meanO2=" << std::setprecision(2) << res.final_stats.mean_oxygen
+              << " meanHyd=" << std::setprecision(2) << res.final_stats.mean_hydration << "\n"
               << "  Phylogeny:      extant=" << res.final_stats.extant_species
               << " total_clades=" << res.final_stats.total_species
               << " extinct=" << res.final_stats.extinct_species

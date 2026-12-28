@@ -21,6 +21,8 @@ cc::WorldConfig make_open_calm_config() {
     cfg.max_entities = 256;
     cfg.initial_entities = 0;
     cfg.rock_threshold = 2.0f; // Open water (no rocks)
+    cfg.sea_level = 0.95f;
+    cfg.terrain_height_scale = 24.0f;
     cfg.current_strength = 0.0f;
     cfg.flow_drag = 0.0f;
     cfg.dt = 1.0f / 60.0f;
@@ -1474,6 +1476,7 @@ void test_high_density_32cell_pileup_latch_chains_and_edge_guards() {
         const auto h2 = sim.spawn_entity(d2);
         const uint32_t i2 = sim.entities().resolve_dense(h2);
         sim.entities_mut().x[i2] = (256.0f + min_lx) - (6.0f - 1.2f) - seg_lx(sim.entities().body[i2], 1);
+        sim.entities_mut().z[i2] = sim.entities().z[i0];
 
         const float hp0_before = sim.entities().hp[i0];
         const float x0_before = sim.entities().x[i0];
@@ -1486,6 +1489,1064 @@ void test_high_density_32cell_pileup_latch_chains_and_edge_guards() {
         CC_CHECK(sim.entities().hp[i0_after] < hp0_before - 1.0f);
         CC_CHECK(std::abs(sim.entities().x[i0_after] - x0_before) < 3.0f);
         CC_CHECK(std::abs(sim.entities().x[i1_after] - x1_before) < 3.0f);
+    }
+}
+
+// 17. 3D Articulated Legged Walking on Flat Terrain & Steep Cliff Resistance/Sliding vs Grip.
+void test_3d_legged_walking_and_steep_cliff_mechanics() {
+    // Part A: Flat dry terrain walking forward, idle, and reverse driven purely by CPG limb sweeps.
+    float flat_dist_fwd = 0.0f;
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 4242ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f; // Pure dry land
+        cfg.terrain_height_scale = 2.0f; // Nearly flat meadow
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        auto spawn_quad = [&](float x, float y) {
+            auto d = make_manual_desc(cc::make_quadruped_grazer_blueprint(), x, y, 0.0f, 0);
+            d.traits = cc::make_quadruped_grazer_traits();
+            d.initial_energy_ratio = 0.9f;
+            return sim.spawn_entity(d);
+        };
+
+        const auto h_fwd = spawn_quad(120.0f, 160.0f);
+        const auto h_idle = spawn_quad(120.0f, 260.0f);
+        const auto h_rev = spawn_quad(360.0f, 360.0f);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h_fwd)].gait_drive = 1.0f;
+        pool.actuators[pool.resolve_dense(h_idle)].gait_drive = 0.0f;
+        pool.actuators[pool.resolve_dense(h_rev)].gait_drive = -1.0f;
+
+        sim.step_n(120);
+
+        const uint32_t ifwd = pool.resolve_dense(h_fwd);
+        const uint32_t iidle = pool.resolve_dense(h_idle);
+        const uint32_t irev = pool.resolve_dense(h_rev);
+
+        flat_dist_fwd = pool.x[ifwd] - 120.0f;
+        const float idle_move = std::hypot(pool.x[iidle] - 120.0f, pool.y[iidle] - 260.0f);
+        const float rev_dx = pool.x[irev] - 360.0f;
+
+        CC_CHECK(flat_dist_fwd > 18.0f);
+        CC_CHECK(idle_move < 1.5f);
+        CC_CHECK(rev_dx < -10.0f);
+        CC_CHECK(pool.limb_contact_frac[ifwd] > 0.0f);
+        CC_CHECK(pool.z[ifwd] >= sim.fields().sample_height(pool.x[ifwd], pool.y[ifwd]));
+    }
+
+    // Part B: Steep sculpted cliff slows/slides non-Grip quadruped while Grip-tipped scavenger resists sliding.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 4242ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 160.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f; // No legacy rock wall — pure steep heightfield cliff!
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        // Sculpt a steep mountain plateau on the +X side to create a clean steep ramp facing -X.
+        CC_CHECK(sim.apply_terrain_sculpt_brush(320.0f, 256.0f, 96.0f, 120.0f) > 0U);
+
+        // Find a steep ramp point (slope > 0.55) where normal points toward -X (uphill is +X).
+        float cliff_x = 240.0f;
+        float cliff_y = 256.0f;
+        float best_score = -1.0f;
+        for (float x = 210.0f; x <= 290.0f; x += 4.0f) {
+            const float sl = sim.fields().sample_slope(x, 256.0f);
+            const cc::Vec3 n = sim.fields().sample_normal(x, 256.0f);
+            if (sl > 0.55f && n.x < -0.45f && sl > best_score) {
+                best_score = sl;
+                cliff_x = x;
+                cliff_y = 256.0f;
+            }
+        }
+        CC_CHECK(best_score > 0.55f);
+
+        // Quadruped trying to walk uphill (+X) on the steep cliff slows/slides vs flat terrain.
+        auto d_q_climb = make_manual_desc(cc::make_quadruped_grazer_blueprint(), cliff_x, cliff_y, 0.0f, 0);
+        d_q_climb.traits = cc::make_quadruped_grazer_traits();
+        d_q_climb.initial_energy_ratio = 0.9f;
+        const auto h_q_climb = sim.spawn_entity(d_q_climb);
+
+        // Idle quadruped vs idle Grip-equipped ArmoredScavenger on symmetric steep spots.
+        auto d_q_slide = make_manual_desc(cc::make_quadruped_grazer_blueprint(), cliff_x, cliff_y - 16.0f, 0.0f, 0);
+        d_q_slide.traits = cc::make_quadruped_grazer_traits();
+        d_q_slide.initial_energy_ratio = 0.9f;
+        const auto h_q_slide = sim.spawn_entity(d_q_slide);
+
+        auto d_grip = make_manual_desc(cc::make_armored_scavenger_blueprint(), cliff_x, cliff_y + 16.0f, 0.0f, 0);
+        d_grip.traits = cc::make_armored_scavenger_traits();
+        d_grip.initial_energy_ratio = 0.9f;
+        const auto h_grip = sim.spawn_entity(d_grip);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h_q_climb)].gait_drive = 1.0f;
+        pool.actuators[pool.resolve_dense(h_q_slide)].gait_drive = 0.0f;
+        pool.actuators[pool.resolve_dense(h_grip)].gait_drive = 0.0f;
+        pool.actuators[pool.resolve_dense(h_grip)].latch = 1.0f;
+
+        sim.step_n(90);
+
+        const float climb_dx = pool.x[pool.resolve_dense(h_q_climb)] - cliff_x;
+        const float quad_slide_dx = pool.x[pool.resolve_dense(h_q_slide)] - cliff_x;
+        const float grip_slide_dx = pool.x[pool.resolve_dense(h_grip)] - cliff_x;
+
+        CC_CHECK(climb_dx < flat_dist_fwd * 0.50f); // Steep cliff strongly resists uphill climbing
+        CC_CHECK(quad_slide_dx < -1.0f);            // Unanchored quadruped slides downhill (-X)
+        CC_CHECK(std::abs(grip_slide_dx) < std::abs(quad_slide_dx) * 0.45f); // Grip holds fast on cliff
+    }
+}
+
+// 18. 3D Finned Swimming Hydrodynamics & Damage-Coupled Asymmetric Limping.
+void test_3d_finned_swimming_and_severed_limb_limping() {
+    // Part A: Finned creatures physically swim forward underwater via CPG fin/tail sweeps,
+    // and cannot swim through dry air.
+    float swim_dist_water = 0.0f;
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.seed = 31415ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.98f;
+        cfg.terrain_height_scale = 120.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        auto d_swim = make_manual_desc(cc::make_aquatic_hunter_blueprint(), 120.0f, 200.0f, 0.0f, 0);
+        d_swim.traits = cc::make_aquatic_hunter_traits();
+        d_swim.z = sim.fields().sea_level_z() - 25.0f; // Mid-water, zero seabed contact
+        d_swim.initial_energy_ratio = 0.9f;
+        const auto h_swim = sim.spawn_entity(d_swim);
+
+        auto d_idle = d_swim;
+        d_idle.y = 320.0f;
+        const auto h_idle = sim.spawn_entity(d_idle);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h_swim)].gait_drive = 1.0f;
+        pool.actuators[pool.resolve_dense(h_idle)].gait_drive = 0.0f;
+
+        sim.step_n(120);
+
+        const uint32_t isw = pool.resolve_dense(h_swim);
+        const uint32_t iid = pool.resolve_dense(h_idle);
+        swim_dist_water = pool.x[isw] - 120.0f;
+        CC_CHECK(swim_dist_water > 25.0f);
+        CC_CHECK(std::abs(pool.x[iid] - 120.0f) < 1.0f);
+        CC_CHECK_NEAR(pool.limb_contact_frac[isw], 0.0f, 1e-4f); // Pure hydrodynamic propulsion!
+    }
+    {
+        // Stranded on dry land: fins cannot swim through air -> much less forward distance.
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 31415ULL;
+        cfg.num_threads = 1;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 2.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.oxygen_drain_rate = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        auto d_land = make_manual_desc(cc::make_aquatic_hunter_blueprint(), 120.0f, 200.0f, 0.0f, 0);
+        d_land.traits = cc::make_aquatic_hunter_traits();
+        d_land.initial_energy_ratio = 0.9f;
+        const auto h_land = sim.spawn_entity(d_land);
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h_land)].gait_drive = 1.0f;
+
+        sim.step_n(120);
+        const float land_dist = sim.entities().x[sim.entities().resolve_dense(h_land)] - 120.0f;
+        CC_CHECK(land_dist < swim_dist_water * 0.45f);
+    }
+
+    // Part B: Severing legs on one side of a symmetric quadruped visibly alters trajectory & heading!
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 9999ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 1.5f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.cell_growth_energy_cost = 10000.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        auto d_a = make_manual_desc(cc::make_quadruped_grazer_blueprint(), 120.0f, 180.0f, 0.0f, 0);
+        d_a.traits = cc::make_quadruped_grazer_traits();
+        d_a.initial_energy_ratio = 0.9f;
+        auto d_b = d_a;
+        d_b.y = 320.0f;
+
+        const auto ha = sim.spawn_entity(d_a);
+        const auto hb = sim.spawn_entity(d_b);
+
+        auto& pool = sim.entities_mut();
+        const uint32_t ia0 = pool.resolve_dense(ha);
+        const uint32_t ib0 = pool.resolve_dense(hb);
+        pool.actuators[ia0].gait_drive = 1.0f;
+        pool.actuators[ib0].gait_drive = 1.0f;
+
+        // Sever all right-side (-1) Muscle leg segments on Twin B.
+        const auto& bp_b = pool.blueprint[ib0];
+        auto& body_b = pool.body[ib0];
+        uint32_t severed_cnt = 0;
+        for (uint32_t k = 1; k < bp_b.count; ++k) {
+            if (body_b.segment_side[k] < 0 && bp_b.segments[k].type == cc::OrganType::Muscle) {
+                body_b.grown_mask &= ~(1U << k);
+                body_b.segment_hp[k] = 0.0f;
+                ++severed_cnt;
+            }
+        }
+        CC_CHECK(severed_cnt >= 2U);
+        float detached_bio = 0.0f;
+        (void)cc::prune_disconnected_segments(body_b, bp_b, detached_bio);
+        (void)cc::recompute_body_physics(body_b, bp_b, cfg.linear_drag);
+        pool.sync_body_scalars(ib0);
+
+        sim.step_n(150);
+
+        const uint32_t ia = pool.resolve_dense(ha);
+        const uint32_t ib = pool.resolve_dense(hb);
+
+        const float lat_a = std::abs(pool.y[ia] - 180.0f);
+        const float lat_b = std::abs(pool.y[ib] - 320.0f);
+        const float yaw_diff = std::abs(cc::wrap_angle(pool.yaw[ib] - pool.yaw[ia]));
+
+        CC_CHECK(pool.x[ia] - 120.0f > 20.0f);
+        CC_CHECK(lat_a < 10.0f);
+        CC_CHECK(yaw_diff > 0.20f || lat_b > lat_a + 6.0f);
+    }
+}
+
+// 19. Gill vs Lung vs Amphibious Oxygen & Hot/Dry Biome Hydration Mechanics.
+void test_3d_gill_lung_oxygen_and_hydration() {
+    // Part A: Underwater oxygen (Gill thrives, Amphibian thrives, Lung drains).
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.98f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.oxygen_drain_rate = 0.20f;
+        cfg.dt = 1.0f / 30.0f;
+        cc::Simulation sim(cfg);
+
+        auto spawn_hab = [&](float x, float at) {
+            cc::BodyBlueprint bp{};
+            bp.count = 1;
+            bp.segments[0] = mk_core();
+            auto d = make_manual_desc(bp, x, 256.0f);
+            d.z = sim.fields().sea_level_z() - 20.0f;
+            d.traits.aquatic_terrestrial = at;
+            d.oxygen = 0.85f;
+            return sim.spawn_entity(d);
+        };
+
+        const auto h_gill = spawn_hab(140.0f, 0.05f);
+        const auto h_amph = spawn_hab(240.0f, 0.50f);
+        const auto h_lung = spawn_hab(340.0f, 0.95f);
+
+        sim.step_n(90); // 3.0 seconds
+
+        const auto& pool = sim.entities();
+        CC_CHECK(pool.oxygen[pool.resolve_dense(h_gill)] > 0.95f);
+        CC_CHECK(pool.oxygen[pool.resolve_dense(h_amph)] > 0.90f);
+        CC_CHECK(pool.oxygen[pool.resolve_dense(h_lung)] < 0.45f);
+    }
+
+    // Part B: On dry land oxygen (Lung thrives, Amphibian thrives, Gill suffocates & loses Core HP).
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.0f; // Dry land
+        cfg.terrain_height_scale = 4.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.cell_regen_rate = 0.0f;
+        cfg.oxygen_drain_rate = 0.35f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 30.0f;
+        cc::Simulation sim(cfg);
+
+        auto spawn_hab = [&](float x, float at) {
+            cc::BodyBlueprint bp{};
+            bp.count = 1;
+            bp.segments[0] = mk_core();
+            auto d = make_manual_desc(bp, x, 256.0f);
+            d.traits.aquatic_terrestrial = at;
+            d.oxygen = 0.70f;
+            return sim.spawn_entity(d);
+        };
+
+        const auto h_gill = spawn_hab(140.0f, 0.05f);
+        const auto h_amph = spawn_hab(240.0f, 0.50f);
+        const auto h_lung = spawn_hab(340.0f, 0.95f);
+
+        const float gill_hp0 = sim.entities().hp[sim.entities().resolve_dense(h_gill)];
+        sim.step_n(120); // 4.0 seconds -> gill depletes O2 and takes hypoxia damage
+
+        const auto& pool = sim.entities();
+        CC_CHECK(pool.oxygen[pool.resolve_dense(h_lung)] > 0.95f);
+        CC_CHECK(pool.oxygen[pool.resolve_dense(h_amph)] > 0.80f);
+        CC_CHECK(pool.oxygen[pool.resolve_dense(h_gill)] < 0.05f);
+        CC_CHECK(pool.hp[pool.resolve_dense(h_gill)] < gill_hp0 - 0.5f);
+    }
+
+    // Part C: Hot dry desert drains hydration faster on low-adaptation creatures than terrestrial specialists.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.map_preset = cc::MapPreset::CanyonOasis;
+        cfg.seed = 2026ULL;
+        cfg.num_threads = 1;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.base_temperature = 38.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.oxygen_drain_rate = 0.0f;
+        cfg.desiccation_rate = 0.15f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.dt = 1.0f / 30.0f;
+        cc::Simulation sim(cfg);
+
+        // Locate a dry desert cell (above sea level with low moisture) and a wet underwater cell.
+        float dry_x = 128.0f, dry_y = 64.0f, min_m = 2.0f;
+        float wet_x = 256.0f, wet_y = 256.0f;
+        bool found_wet = false;
+        const auto& fg = sim.fields();
+        for (uint32_t gy = 2; gy < fg.height() - 2; ++gy) {
+            for (uint32_t gx = 2; gx < fg.width() - 2; ++gx) {
+                const float wx = (static_cast<float>(gx) + 0.5f) * fg.cell_width();
+                const float wy = (static_cast<float>(gy) + 0.5f) * fg.cell_height();
+                if (fg.sample_water_depth(wx, wy) < -2.0f) {
+                    const float m = fg.sample_moisture(wx, wy);
+                    if (m < min_m) {
+                        min_m = m;
+                        dry_x = wx;
+                        dry_y = wy;
+                    }
+                } else if (!found_wet && fg.sample_water_depth(wx, wy) > 8.0f) {
+                    wet_x = wx;
+                    wet_y = wy;
+                    found_wet = true;
+                }
+            }
+        }
+        CC_CHECK(min_m < 0.45f);
+
+        cc::BodyBlueprint bp{};
+        bp.count = 1;
+        bp.segments[0] = mk_core();
+
+        auto d_aq_dry = make_manual_desc(bp, dry_x, dry_y);
+        d_aq_dry.traits.aquatic_terrestrial = 0.10f;
+        d_aq_dry.hydration = 0.90f;
+
+        auto d_terr_dry = make_manual_desc(bp, dry_x + 12.0f, dry_y);
+        d_terr_dry.traits.aquatic_terrestrial = 0.95f;
+        d_terr_dry.hydration = 0.90f;
+
+        const auto h_aq_dry = sim.spawn_entity(d_aq_dry);
+        const auto h_terr_dry = sim.spawn_entity(d_terr_dry);
+
+        cc::EntityHandle h_wet = cc::kInvalidHandle;
+        if (found_wet) {
+            auto d_wet = make_manual_desc(bp, wet_x, wet_y);
+            d_wet.z = fg.sea_level_z() - 4.0f;
+            d_wet.traits.aquatic_terrestrial = 0.10f;
+            d_wet.hydration = 0.60f;
+            h_wet = sim.spawn_entity(d_wet);
+        }
+
+        sim.step_n(90);
+
+        const auto& pool = sim.entities();
+        const float hyd_aq = pool.hydration[pool.resolve_dense(h_aq_dry)];
+        const float hyd_terr = pool.hydration[pool.resolve_dense(h_terr_dry)];
+        CC_CHECK(hyd_aq < 0.72f);
+        CC_CHECK(hyd_aq < hyd_terr - 0.10f);
+        if (h_wet.is_valid()) {
+            CC_CHECK(pool.hydration[pool.resolve_dense(h_wet)] > 0.85f);
+        }
+    }
+}
+
+// 20. 3D Z-Separation Narrowphase Filtering & 3D Eye Pitch + Heightfield Ridge LOS Occlusion.
+void test_3d_z_separation_and_ridge_vision_occlusion() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.spatial_cell_size = 32.0f;
+    cfg.topology = cc::Topology::Bounded;
+    cfg.seed = 54321ULL;
+    cfg.num_threads = 2;
+    cfg.max_entities = 64;
+    cfg.initial_entities = 0;
+    cfg.sea_level = 0.95f;
+    cfg.terrain_height_scale = 120.0f;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 2.0f; // No rock cells: pure 3D heightfield!
+    cfg.current_strength = 0.0f;
+    cfg.flow_drag = 0.0f;
+    cfg.basal_energy_burn = 0.0f;
+    cfg.eye_vision_range = 120.0f;
+    cfg.eye_half_fov = 0.85f;
+    cfg.dt = 1.0f / 60.0f;
+    cc::Simulation sim(cfg);
+
+    // Part A: Entities at identical (x, y) separated in Z do NOT collide!
+    cc::BodyBlueprint bp_spk{};
+    bp_spk.count = 2;
+    bp_spk.segments[0] = mk_core(4.5f, 2.5f);
+    bp_spk.segments[1] = mk_seg(0, cc::OrganType::Spike, 1.0f, 0.0f, 0.0f, 4.5f, 2.5f);
+
+    const float base_h = sim.fields().sample_height(140.0f, 140.0f);
+    auto d_low = make_manual_desc(bp_spk, 140.0f, 140.0f, 0.0f, 0);
+    d_low.z = base_h + 15.0f;
+    auto d_high = make_manual_desc(bp_spk, 140.0f, 140.0f, cc::kPi, 0);
+    d_high.z = base_h + 45.0f; // 30 units above!
+
+    const auto h_low = sim.spawn_entity(d_low);
+    const auto h_high = sim.spawn_entity(d_high);
+    const float hp_low0 = sim.entities().hp[sim.entities().resolve_dense(h_low)];
+
+    // Part B: 3D Eye vertical pitch detection + heightfield ridge occlusion.
+    cc::BodyBlueprint bp_eye{};
+    bp_eye.count = 2;
+    bp_eye.segments[0] = mk_core();
+    bp_eye.segments[1] = mk_seg(0, cc::OrganType::Eye, 1.0f, 0.0f);
+
+    cc::BodyBlueprint bp_tgt{};
+    bp_tgt.count = 1;
+    bp_tgt.segments[0] = mk_core();
+
+    const float obs_base_h = sim.fields().sample_height(220.0f, 256.0f);
+    auto d_obs = make_manual_desc(bp_eye, 220.0f, 256.0f, 0.0f, 0);
+    d_obs.z = obs_base_h + 24.0f;
+    auto d_tgt = make_manual_desc(bp_tgt, 280.0f, 256.0f, 0.0f, 0);
+    d_tgt.z = obs_base_h + 44.0f; // 20 units higher -> positive pitch!
+    d_tgt.traits.base_r = 1.0f;
+    d_tgt.traits.base_g = 0.05f;
+    d_tgt.traits.base_b = 0.05f;
+
+    const auto h_obs = sim.spawn_entity(d_obs);
+    (void)sim.spawn_entity(d_tgt);
+
+    sim.step();
+
+    const auto& pool = sim.entities();
+    CC_CHECK_EQ(pool.touched_entity[pool.resolve_dense(h_low)], 0U);
+    CC_CHECK_EQ(pool.touched_entity[pool.resolve_dense(h_high)], 0U);
+    CC_CHECK_NEAR(pool.hp[pool.resolve_dense(h_low)], hp_low0, 1e-4f);
+
+    const cc::VisionReading v_open = pool.vision[pool.resolve_dense(h_obs)];
+    CC_CHECK(v_open.target_class == cc::VisionTargetClass::Creature);
+    CC_CHECK(v_open.rel_pitch > 0.20f);
+
+    // Now sculpt a tall heightfield ridge directly between observer (x=220) and target (x=280)!
+    CC_CHECK(sim.apply_terrain_sculpt_brush(250.0f, 256.0f, 26.0f, 110.0f) > 0U);
+    sim.step();
+
+    const cc::VisionReading v_blocked = sim.entities().vision[sim.entities().resolve_dense(h_obs)];
+    CC_CHECK(v_blocked.target_class != cc::VisionTargetClass::Creature);
+}
+
+// 21. All-Archetype 3D Steering Sign/Symmetry (Moving & In-Place Pivot), Hopping, and Hydrofoil Climb/Dive.
+void test_3d_all_archetype_steering_hopping_and_hydrofoil_dive() {
+    auto make_land_cfg = [](float dt = 1.0f / 60.0f) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 1234ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 0.05f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.oxygen_drain_rate = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = dt;
+        return cfg;
+    };
+
+    auto make_arch_desc = [](uint32_t arch, float x, float y, float z) {
+        cc::EntitySpawnDesc d{};
+        d.x = x;
+        d.y = y;
+        d.z = z;
+        d.yaw = 0.0f;
+        d.use_blueprint = true;
+        d.blueprint = cc::make_archetype_blueprint(arch);
+        d.traits = cc::make_archetype_traits(arch);
+        d.initial_grown_segments = 0U;
+        d.initial_energy_ratio = 0.9f;
+        d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        return d;
+    };
+
+    // Part A: All 4 legged archetypes walk straight at turn=0, turn LEFT (+yaw) at turn=+1,
+    // turn RIGHT (-yaw) at turn=-1, AND pivot cleanly in place when drive=0!
+    for (uint32_t arch : {3U, 5U, 6U, 7U}) {
+        cc::Simulation s_straight(make_land_cfg());
+        cc::Simulation s_left(make_land_cfg());
+        cc::Simulation s_right(make_land_cfg());
+        cc::Simulation s_pivot_l(make_land_cfg());
+        cc::Simulation s_pivot_r(make_land_cfg());
+
+        const auto h0 = s_straight.spawn_entity(make_arch_desc(arch, 150.0f, 256.0f, 0.0f));
+        const auto hl = s_left.spawn_entity(make_arch_desc(arch, 150.0f, 256.0f, 0.0f));
+        const auto hr = s_right.spawn_entity(make_arch_desc(arch, 150.0f, 256.0f, 0.0f));
+        const auto hpl = s_pivot_l.spawn_entity(make_arch_desc(arch, 256.0f, 256.0f, 0.0f));
+        const auto hpr = s_pivot_r.spawn_entity(make_arch_desc(arch, 256.0f, 256.0f, 0.0f));
+
+        s_straight.entities_mut().actuators[s_straight.entities().resolve_dense(h0)].gait_drive = 1.0f;
+        {
+            auto& a = s_left.entities_mut().actuators[s_left.entities().resolve_dense(hl)];
+            a.gait_drive = 1.0f;
+            a.turn = 1.0f;
+        }
+        {
+            auto& a = s_right.entities_mut().actuators[s_right.entities().resolve_dense(hr)];
+            a.gait_drive = 1.0f;
+            a.turn = -1.0f;
+        }
+        s_pivot_l.entities_mut().actuators[s_pivot_l.entities().resolve_dense(hpl)].turn = 1.0f;
+        s_pivot_r.entities_mut().actuators[s_pivot_r.entities().resolve_dense(hpr)].turn = -1.0f;
+
+        // 120 ticks crosses 2*pi gait phase to also guard against non-integer cpg_freq_mult wrap spikes!
+        s_straight.step_n(120);
+        s_left.step_n(120);
+        s_right.step_n(120);
+        s_pivot_l.step_n(90);
+        s_pivot_r.step_n(90);
+
+        const uint32_t i0 = s_straight.entities().resolve_dense(h0);
+        CC_CHECK(s_straight.entities().x[i0] - 150.0f > 10.0f);
+        CC_CHECK(std::abs(s_straight.entities().yaw[i0]) < 0.20f);
+        CC_CHECK(s_left.entities().yaw[s_left.entities().resolve_dense(hl)] > 0.25f);
+        CC_CHECK(s_right.entities().yaw[s_right.entities().resolve_dense(hr)] < -0.25f);
+        CC_CHECK(s_pivot_l.entities().yaw[s_pivot_l.entities().resolve_dense(hpl)] > 0.20f);
+        CC_CHECK(s_pivot_r.entities().yaw[s_pivot_r.entities().resolve_dense(hpr)] < -0.20f);
+    }
+
+    // Part B: Hopping / pouncing (gp_channel == 1, pitch_jump = +1.0) launches grounded land legs upward!
+    for (uint32_t arch : {3U, 5U, 6U}) {
+        cc::Simulation s0(make_land_cfg());
+        cc::Simulation sj(make_land_cfg());
+        const auto h0 = s0.spawn_entity(make_arch_desc(arch, 150.0f, 256.0f, 0.0f));
+        const auto hj = sj.spawn_entity(make_arch_desc(arch, 150.0f, 256.0f, 0.0f));
+        s0.step_n(20);
+        sj.step_n(20);
+
+        s0.entities_mut().actuators[s0.entities().resolve_dense(h0)].gait_drive = 1.0f;
+        auto& aj = sj.entities_mut().actuators[sj.entities().resolve_dense(hj)];
+        aj.gait_drive = 1.0f;
+        aj.pitch_jump = 1.0f;
+
+        float max_vz0 = 0.0f;
+        float max_vzj = 0.0f;
+        for (int t = 0; t < 60; ++t) {
+            s0.step();
+            sj.step();
+            max_vz0 = std::max(max_vz0, s0.entities().vz[s0.entities().resolve_dense(h0)]);
+            max_vzj = std::max(max_vzj, sj.entities().vz[sj.entities().resolve_dense(hj)]);
+        }
+        CC_CHECK(max_vzj > max_vz0 + 8.0f);
+        CC_CHECK(max_vzj > 12.0f);
+    }
+
+    // Part C: Deep-water hydrofoil climb/dive (pitch_jump = +1 vs -1) & responsive aquatic turning (moving & in-place).
+    {
+        cc::WorldConfig wcfg = make_land_cfg();
+        wcfg.topology = cc::Topology::Toroidal;
+        wcfg.sea_level = 0.99f;
+        wcfg.terrain_height_scale = 200.0f;
+        cc::Simulation probe(wcfg);
+        float deep_x = 128.0f, deep_y = 128.0f, best_depth = 0.0f;
+        for (float y = 32.0f; y < 480.0f; y += 32.0f) {
+            for (float x = 32.0f; x < 480.0f; x += 32.0f) {
+                const float d = probe.fields().sample_water_depth(x, y);
+                if (d > best_depth) {
+                    best_depth = d;
+                    deep_x = x;
+                    deep_y = y;
+                }
+            }
+        }
+        const float mid_z = probe.fields().sample_height(deep_x, deep_y) + 0.5f * best_depth;
+
+        for (uint32_t arch : {0U, 1U}) {
+            cc::Simulation su(wcfg), sd(wcfg), sl(wcfg), sr(wcfg), spl(wcfg);
+            const auto hu = su.spawn_entity(make_arch_desc(arch, deep_x, deep_y, mid_z));
+            const auto hd = sd.spawn_entity(make_arch_desc(arch, deep_x, deep_y, mid_z));
+            const auto hl = sl.spawn_entity(make_arch_desc(arch, deep_x, deep_y, mid_z));
+            const auto hr = sr.spawn_entity(make_arch_desc(arch, deep_x, deep_y, mid_z));
+            const auto hpl = spl.spawn_entity(make_arch_desc(arch, deep_x, deep_y, mid_z));
+
+            const float z0 = su.entities().z[su.entities().resolve_dense(hu)];
+            {
+                auto& a = su.entities_mut().actuators[su.entities().resolve_dense(hu)];
+                a.gait_drive = 1.0f;
+                a.pitch_jump = 1.0f;
+            }
+            {
+                auto& a = sd.entities_mut().actuators[sd.entities().resolve_dense(hd)];
+                a.gait_drive = 1.0f;
+                a.pitch_jump = -1.0f;
+            }
+            {
+                auto& a = sl.entities_mut().actuators[sl.entities().resolve_dense(hl)];
+                a.gait_drive = 1.0f;
+                a.turn = 1.0f;
+            }
+            {
+                auto& a = sr.entities_mut().actuators[sr.entities().resolve_dense(hr)];
+                a.gait_drive = 1.0f;
+                a.turn = -1.0f;
+            }
+            spl.entities_mut().actuators[spl.entities().resolve_dense(hpl)].turn = 1.0f;
+
+            su.step_n(90);
+            sd.step_n(90);
+            sl.step_n(90);
+            sr.step_n(90);
+            spl.step_n(90);
+
+            const uint32_t iu = su.entities().resolve_dense(hu);
+            const uint32_t id = sd.entities().resolve_dense(hd);
+            CC_CHECK(su.entities().z[iu] > z0 + 8.0f);
+            CC_CHECK(su.entities().pitch[iu] > 0.25f);
+            CC_CHECK(sd.entities().z[id] < z0 - 8.0f);
+            CC_CHECK(sd.entities().pitch[id] < -0.25f);
+            CC_CHECK(sl.entities().yaw[sl.entities().resolve_dense(hl)] > 0.60f);
+            CC_CHECK(sr.entities().yaw[sr.entities().resolve_dense(hr)] < -0.60f);
+            CC_CHECK(spl.entities().yaw[spl.entities().resolve_dense(hpl)] > 0.40f);
+        }
+    }
+}
+
+// 22. Extreme dt Stability, Localized Sculpt Anchor Preservation, and Corner Cliff Host-Parasite Containment.
+void test_3d_dt_invariance_sculpt_anchor_locality_and_corner_latch() {
+    // Part A: Consistent locomotion across dt = 1/30, 1/60, 1/120 over 2 simulated seconds.
+    float dists[3] = {};
+    const float dts[3] = {1.0f / 30.0f, 1.0f / 60.0f, 1.0f / 120.0f};
+    for (int k = 0; k < 3; ++k) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 7777ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 32;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 1.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = dts[k];
+        cc::Simulation sim(cfg);
+
+        auto d = make_manual_desc(cc::make_quadruped_grazer_blueprint(), 120.0f, 256.0f, 0.0f, 0);
+        d.traits = cc::make_quadruped_grazer_traits();
+        d.initial_energy_ratio = 0.9f;
+        const auto h = sim.spawn_entity(d);
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h)].gait_drive = 1.0f;
+
+        const uint64_t steps = static_cast<uint64_t>(std::round(2.0f / dts[k]));
+        sim.step_n(steps);
+        const uint32_t idx = sim.entities().resolve_dense(h);
+        dists[k] = sim.entities().x[idx] - 120.0f;
+        CC_CHECK(std::isfinite(sim.entities().z[idx]) && std::abs(sim.entities().roll[idx]) < 0.25f);
+    }
+    CC_CHECK(dists[0] > 20.0f && dists[1] > 20.0f && dists[2] > 20.0f);
+    CC_CHECK(std::abs(dists[0] - dists[1]) < 6.0f);
+    CC_CHECK(std::abs(dists[2] - dists[1]) < 6.0f);
+
+    // Part B: Lowering terrain far away must NOT unlatch seafloor-anchored KelpAutotroph,
+    // while excavating directly beneath it releases the holdfast cleanly.
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.98f;
+        cfg.terrain_height_scale = 120.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cc::Simulation sim(cfg);
+
+        const float kx = 100.0f, ky = 100.0f;
+        auto dk = make_manual_desc(cc::make_kelp_autotroph_blueprint(), kx, ky, 0.0f, 0);
+        dk.traits = cc::make_kelp_autotroph_traits();
+        dk.z = sim.fields().sample_height(kx, ky) + 1.0f;
+        const auto hk = sim.spawn_entity(dk);
+        sim.entities_mut().actuators[sim.entities().resolve_dense(hk)].latch = 1.0f;
+        sim.step_n(20);
+        CC_CHECK(sim.entities().latch_type[sim.entities().resolve_dense(hk)] == cc::LatchType::Rock);
+
+        // Far-away lower sculpt must leave Kelp holdfast completely untouched!
+        CC_CHECK(sim.apply_terrain_sculpt_brush(400.0f, 400.0f, 32.0f, -15.0f) > 0U);
+        CC_CHECK(sim.entities().latch_type[sim.entities().resolve_dense(hk)] == cc::LatchType::Rock);
+
+        // Excavating deeply right underneath the anchor releases it cleanly (no floating anchor).
+        CC_CHECK(sim.apply_terrain_sculpt_brush(kx, ky, 40.0f, -80.0f) > 0U);
+        CC_CHECK(sim.entities().latch_type[sim.entities().resolve_dense(hk)] == cc::LatchType::None);
+    }
+
+    // Part C: Bounded corner steep cliff with latched host-parasite pair remains finite & contained.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 4242ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 200.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        CC_CHECK(sim.apply_terrain_sculpt_brush(480.0f, 480.0f, 96.0f, 160.0f) > 0U);
+
+        auto d_host = make_manual_desc(cc::make_quadruped_grazer_blueprint(), 465.0f, 465.0f, 0.78f, 0);
+        d_host.traits = cc::make_quadruped_grazer_traits();
+        d_host.initial_energy_ratio = 0.9f;
+        const auto hh = sim.spawn_entity(d_host);
+
+        auto d_para = make_manual_desc(cc::make_coastal_parasite_blueprint(), 456.0f, 456.0f, 0.78f, 0);
+        d_para.traits = cc::make_coastal_parasite_traits();
+        d_para.initial_energy_ratio = 0.9f;
+        const auto hp = sim.spawn_entity(d_para);
+
+        auto& pool = sim.entities_mut();
+        pool.z[pool.resolve_dense(hp)] = pool.z[pool.resolve_dense(hh)];
+        pool.actuators[pool.resolve_dense(hh)].gait_drive = 1.0f;
+        pool.actuators[pool.resolve_dense(hp)].gait_drive = 1.0f;
+        pool.actuators[pool.resolve_dense(hp)].latch = 1.0f;
+
+        const double m0 = sim.compute_stats().total_matter;
+        sim.step_n(90);
+        const double m1 = sim.compute_stats().total_matter;
+        CC_CHECK(std::abs(m1 - m0) / std::max(m0, 1.0) < 1e-4);
+
+        for (uint32_t i = 0; i < pool.count(); ++i) {
+            CC_CHECK(std::isfinite(pool.x[i]) && pool.x[i] >= 0.0f && pool.x[i] <= cfg.world_width);
+            CC_CHECK(std::isfinite(pool.y[i]) && pool.y[i] >= 0.0f && pool.y[i] <= cfg.world_height);
+            CC_CHECK(std::isfinite(pool.z[i]) && pool.z[i] >= sim.fields().sample_height(pool.x[i], pool.y[i]));
+            CC_CHECK(std::isfinite(pool.vx[i]) && std::isfinite(pool.vy[i]) && std::isfinite(pool.vz[i]));
+        }
+    }
+}
+
+void test_3d_spore_sac_pitched_launch_and_terrain_clearance() {
+    // 1. Upward-pitched SporeSac launches spore higher in Z and with strong positive vz.
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.85f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.spore_launch_speed = 30.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp{};
+        bp.count = 2;
+        bp.segments[0] = mk_core(4.5f, 2.0f);
+        bp.segments[1] = mk_seg(0, cc::OrganType::SporeSac, 0.8f, 0.0f, 0.0f, 4.0f, 1.5f);
+        bp.segments[1].attach_pitch = 1.0f;
+        bp = cc::sanitize_blueprint(bp);
+
+        auto d = make_manual_desc(bp, 256.0f, 256.0f, 0.0f, 0);
+        d.z = sim.fields().sample_height(256.0f, 256.0f) + 25.0f;
+        d.pitch = 0.30f;
+        d.initial_energy_ratio = 0.95f;
+        d.traits.spore_energy_ratio = 0.40f;
+        const auto hp = sim.spawn_entity(d);
+
+        auto& pool = sim.entities_mut();
+        const uint32_t pi0 = pool.resolve_dense(hp);
+        const float parent_z0 = pool.z[pi0];
+        pool.actuators[pi0].want_spore = true;
+
+        sim.step();
+
+        CC_CHECK_EQ(pool.count(), 2U);
+        CC_CHECK_EQ(sim.compute_stats().total_spores_launched, 1ULL);
+        const uint32_t si = (pool.resolve_dense(hp) == 0U) ? 1U : 0U;
+        CC_CHECK(pool.z[si] > parent_z0 + 3.0f);
+        CC_CHECK(pool.vz[si] > 18.0f);
+    }
+
+    // 2. Downward-pointing SporeSac near terrain still spawns spore safely above terrain_z + clearance!
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 20.0f;
+        cfg.spore_launch_speed = 25.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp{};
+        bp.count = 2;
+        bp.segments[0] = mk_core(4.5f, 2.0f);
+        bp.segments[1] = mk_seg(0, cc::OrganType::SporeSac, 0.5f, 0.0f, 0.0f, 4.0f, 1.5f);
+        bp.segments[1].attach_pitch = -1.2f;
+        bp = cc::sanitize_blueprint(bp);
+
+        auto d = make_manual_desc(bp, 256.0f, 256.0f, 0.0f, 0);
+        d.initial_energy_ratio = 0.95f;
+        d.traits.spore_energy_ratio = 0.40f;
+        const auto hp = sim.spawn_entity(d);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(hp)].want_spore = true;
+
+        sim.step();
+
+        CC_CHECK_EQ(pool.count(), 2U);
+        const uint32_t si = (pool.resolve_dense(hp) == 0U) ? 1U : 0U;
+        const float tz = sim.fields().sample_height(pool.x[si], pool.y[si]);
+        const float core_rz = std::max(0.5f, pool.blueprint[si].segments[0].radius_y);
+        CC_CHECK(std::isfinite(pool.z[si]));
+        CC_CHECK(pool.z[si] >= tz + core_rz - 1e-4f);
+    }
+
+    // 3. Strongly rolled creature (+1.05 rad vs -1.05 rad) with lateral SporeSac:
+    //    positive roll tilts left (+Y) SporeSac upward (+Z), negative roll tilts it downward (-Z, terrain-clamped).
+    {
+        auto run_rolled_case = [](float roll_rad, float& out_dz, float& out_vz) {
+            cc::WorldConfig cfg = make_open_calm_config();
+            cfg.sea_level = 0.90f;
+            cfg.terrain_height_scale = 80.0f;
+            cfg.spore_launch_speed = 32.0f;
+            cfg.basal_energy_burn = 0.0f;
+            cc::Simulation sim(cfg);
+
+            cc::BodyBlueprint bp{};
+            bp.bilateral_symmetry = false;
+            bp.count = 2;
+            bp.segments[0] = mk_core(4.5f, 2.0f);
+            bp.segments[1] = mk_seg(0, cc::OrganType::SporeSac, 0.5f, cc::kPi * 0.5f, 0.0f, 4.0f, 1.5f);
+            bp = cc::sanitize_blueprint(bp);
+
+            auto d = make_manual_desc(bp, 256.0f, 256.0f, 0.0f, 0);
+            d.z = sim.fields().sample_height(256.0f, 256.0f) + 30.0f;
+            d.roll = roll_rad;
+            d.initial_energy_ratio = 0.95f;
+            d.traits.spore_energy_ratio = 0.40f;
+            const auto hp = sim.spawn_entity(d);
+
+            auto& pool = sim.entities_mut();
+            const uint32_t pi0 = pool.resolve_dense(hp);
+            const float pz0 = pool.z[pi0];
+            pool.actuators[pi0].want_spore = true;
+
+            sim.step();
+
+            CC_CHECK_EQ(pool.count(), 2U);
+            const uint32_t si = (pool.resolve_dense(hp) == 0U) ? 1U : 0U;
+            out_dz = pool.z[si] - pz0;
+            out_vz = pool.vz[si];
+        };
+
+        float dz_up = 0.0f, vz_up = 0.0f;
+        float dz_dn = 0.0f, vz_dn = 0.0f;
+        run_rolled_case(1.05f, dz_up, vz_up);
+        run_rolled_case(-1.05f, dz_dn, vz_dn);
+        CC_CHECK(dz_up > 3.5f);
+        CC_CHECK(vz_up > 20.0f);
+        CC_CHECK(dz_dn < -3.5f);
+        CC_CHECK(vz_dn < -15.0f);
+    }
+
+    // 4. Strongly rolled creature near Bounded world edge aiming SporeSac out-of-bounds:
+    //    must reject launch cleanly with zero energy/biomass/matter loss, and keep all state finite.
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.topology = cc::Topology::Bounded;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 20.0f;
+        cfg.spore_launch_speed = 30.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp{};
+        bp.bilateral_symmetry = false;
+        bp.count = 2;
+        bp.segments[0] = mk_core(4.5f, 2.0f);
+        bp.segments[1] = mk_seg(0, cc::OrganType::SporeSac, 1.0f, 0.0f, 0.0f, 4.0f, 3.2f);
+        bp = cc::sanitize_blueprint(bp);
+
+        auto d = make_manual_desc(bp, cfg.world_width - 5.0f, cfg.world_height - 5.0f, 0.0f, 0);
+        d.roll = 1.0f;
+        d.pitch = -0.30f;
+        d.initial_energy_ratio = 0.95f;
+        d.traits.spore_energy_ratio = 0.40f;
+        const auto hp = sim.spawn_entity(d);
+
+        auto& pool = sim.entities_mut();
+        const uint32_t pi0 = pool.resolve_dense(hp);
+        const float e0 = pool.energy[pi0];
+        const double m0 = sim.compute_stats().total_matter;
+        pool.actuators[pi0].want_spore = true;
+
+        sim.step();
+
+        CC_CHECK_EQ(pool.count(), 1U);
+        CC_CHECK_EQ(sim.compute_stats().total_spores_launched, 0ULL);
+        CC_CHECK_NEAR(pool.energy[pool.resolve_dense(hp)], e0, 1e-4f);
+        const double m1 = sim.compute_stats().total_matter;
+        CC_CHECK(std::abs(m1 - m0) / std::max(m0, 1.0) < 1e-4);
+    }
+
+    // 5. SporeSac aimed directly into an adjacent rock tile must reject launch cleanly,
+    //    and a strongly downward-aimed SporeSac over flat terrain must remain finite & above terrain for 30 ticks.
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.topology = cc::Topology::Bounded;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 30.0f;
+        cfg.rock_threshold = 0.55f;
+        cfg.spore_launch_speed = 28.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cc::Simulation sim(cfg);
+
+        const auto& fg = sim.fields();
+        int open_gx = -1, open_gy = -1;
+        for (int gy = 2; gy < static_cast<int>(fg.height()) - 2 && open_gx < 0; ++gy) {
+            for (int gx = 2; gx < static_cast<int>(fg.width()) - 2; ++gx) {
+                if (!fg.is_rock_cell(gx, gy) && !fg.is_rock_cell(gx - 1, gy) && fg.is_rock_cell(gx + 1, gy)) {
+                    open_gx = gx;
+                    open_gy = gy;
+                    break;
+                }
+            }
+        }
+        CC_CHECK(open_gx >= 0);
+        if (open_gx >= 0) {
+            cc::BodyBlueprint bp{};
+            bp.bilateral_symmetry = false;
+            bp.count = 2;
+            bp.segments[0] = mk_core(4.5f, 2.0f);
+            bp.segments[1] = mk_seg(0, cc::OrganType::SporeSac, 1.0f, 0.0f, 0.0f, 4.5f, 1.8f);
+            bp = cc::sanitize_blueprint(bp);
+
+            const float px = (static_cast<float>(open_gx) + 0.65f) * fg.cell_width();
+            const float py = (static_cast<float>(open_gy) + 0.50f) * fg.cell_height();
+            auto d = make_manual_desc(bp, px, py, 0.0f, 0);
+            d.initial_energy_ratio = 0.95f;
+            d.traits.spore_energy_ratio = 0.40f;
+            const auto hp = sim.spawn_entity(d);
+
+            auto& pool = sim.entities_mut();
+            const double m0 = sim.compute_stats().total_matter;
+            pool.actuators[pool.resolve_dense(hp)].want_spore = true;
+            sim.step();
+
+            CC_CHECK_EQ(sim.compute_stats().total_spores_launched, 0ULL);
+            const double m1 = sim.compute_stats().total_matter;
+            CC_CHECK(std::abs(m1 - m0) / std::max(m0, 1.0) < 1e-4);
+        }
     }
 }
 
@@ -1508,5 +2569,12 @@ int main() {
     CC_RUN_TEST(test_multicell_rock_corridor_rotation_and_interior_grip);
     CC_RUN_TEST(test_pending_death_no_postmortem_actions_and_dormancy_consistency);
     CC_RUN_TEST(test_high_density_32cell_pileup_latch_chains_and_edge_guards);
+    CC_RUN_TEST(test_3d_legged_walking_and_steep_cliff_mechanics);
+    CC_RUN_TEST(test_3d_finned_swimming_and_severed_limb_limping);
+    CC_RUN_TEST(test_3d_gill_lung_oxygen_and_hydration);
+    CC_RUN_TEST(test_3d_z_separation_and_ridge_vision_occlusion);
+    CC_RUN_TEST(test_3d_all_archetype_steering_hopping_and_hydrofoil_dive);
+    CC_RUN_TEST(test_3d_dt_invariance_sculpt_anchor_locality_and_corner_latch);
+    CC_RUN_TEST(test_3d_spore_sac_pitched_launch_and_terrain_clearance);
     return cc_test::summary("test_cells_and_physics");
 }

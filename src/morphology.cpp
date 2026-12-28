@@ -902,22 +902,28 @@ void evaluate_segment_poses(
             const int8_t side = body.segment_side[k];
             const float env_scale = 1.0f + wb * (seg.cpg_water_scale - 1.0f);
 
-            // Differential left/right amplitude modulation for turning + centerline tail rudder bias.
-            float steer_scale = 1.0f;
+            // Differential left/right tank-drive modulation for turning (including in-place pivot
+            // when drive == 0 and turn != 0) + centerline tail rudder bias.
+            // Keep per-side drive within [-1, 1] so the outer limb never over-swings past normal gait bounds.
+            float seg_drive = drive;
             float rudder_yaw = 0.0f;
             if (side > 0) {
-                steer_scale = std::clamp(1.0f - 0.55f * turn_cmd, 0.15f, 1.50f);
+                seg_drive = std::clamp(drive - 0.85f * turn_cmd, -1.0f, 1.0f);
             } else if (side < 0) {
-                steer_scale = std::clamp(1.0f + 0.55f * turn_cmd, 0.15f, 1.50f);
+                seg_drive = std::clamp(drive + 0.85f * turn_cmd, -1.0f, 1.0f);
             } else if (std::cos(seg.attach_yaw) < -0.5f) {
                 rudder_yaw = 0.35f * turn_cmd;
             }
 
             // Quadrature CPG oscillator: sin(theta) yaw sweep + cos(theta) pitch lift/plant
             // yields elliptical walking footpaths and wave-like swimming undulation.
+            // Keep lift_amp decoupled from differential turn boost so outer legs never over-curl.
             const float theta = safe_phase * seg.cpg_freq_mult + seg.cpg_phase;
-            const float drive_amp = drive * env_scale * steer_scale;
-            const float lift_amp = std::abs(drive) * env_scale * steer_scale;
+            const float drive_amp = seg_drive * env_scale;
+            const float lift_base = (side != 0)
+                ? std::min(1.0f, std::max(std::abs(drive), 0.70f * std::abs(turn_cmd)))
+                : std::abs(drive);
+            const float lift_amp = lift_base * env_scale;
             const float yaw_osc = -seg.cpg_amp_yaw * std::sin(theta) * drive_amp;
             const float pitch_osc = seg.cpg_amp_pitch * std::cos(theta) * lift_amp;
 

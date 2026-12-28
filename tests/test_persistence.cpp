@@ -270,6 +270,7 @@ void test_world_persistence_preserves_handles_latches_and_empty_world() {
             const float grip_wx = pl.x[ip0] + pl.body[ip0].poses[1].local_mid().x;
             const float host_mouth_lx_rot = -pl.body[ih0].poses[1].local_mid().x;
             pl.x[ih0] = grip_wx + 1.5f - host_mouth_lx_rot;
+            pl.z[ih0] = pl.z[ip0];
         }
         sim.entities_mut().actuators[sim.entities().resolve_dense(hp)].latch = 1.0f;
 
@@ -545,6 +546,463 @@ void test_corrupt_and_adversarial_inputs_rejected() {
     }
 }
 
+void test_persistence_v2_3d_fields_config_and_sculpt_continuation() {
+    CC_CHECK_EQ(cc::kGenomeFormatVersion, 2U);
+    CC_CHECK_EQ(cc::kWorldFormatVersion, 2U);
+
+    // Reject obsolete version 1 headers for both .ccgenome and .ccworld.
+    {
+        cc::GenomeFileData gd{};
+        gd.name = "v2_check";
+        gd.genome = cc::make_archetype_genome(5);
+        auto gbytes = cc::serialize_genome(gd);
+        CC_CHECK_EQ(gbytes[4], 2U);
+        gbytes[4] = 1U; // Forge v1 header
+        cc::GenomeFileData out{};
+        std::string err;
+        CC_CHECK(!cc::deserialize_genome(gbytes.data(), gbytes.size(), out, &err));
+    }
+
+    // Roundtrip 3D multi-preset worlds with custom 3D physics params + live terrain sculpting.
+    const std::vector<std::pair<cc::MapPreset, cc::StartOrigin>> cases = {
+        {cc::MapPreset::RiverDelta, cc::StartOrigin::MultiHabitat},
+        {cc::MapPreset::CanyonOasis, cc::StartOrigin::AquaticOrigin},
+        {cc::MapPreset::VolcanicAtoll, cc::StartOrigin::MultiHabitat},
+        {cc::MapPreset::AlpineLakes, cc::StartOrigin::MultiHabitat},
+    };
+
+    for (const auto& [preset, origin] : cases) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 768.0f;
+        cfg.world_height = 768.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.map_preset = preset;
+        cfg.start_origin = origin;
+        cfg.sea_level = 0.44f;
+        cfg.terrain_height_scale = 140.0f;
+        cfg.erosion_droplets = 4000;
+        cfg.gravity = 88.0f;
+        cfg.buoyancy_strength = 112.0f;
+        cfg.water_drag = 1.75f;
+        cfg.ground_friction = 4.2f;
+        cfg.oxygen_drain_rate = 0.11f;
+        cfg.desiccation_rate = 0.06f;
+        cfg.seed = 8080ULL + static_cast<uint64_t>(preset);
+        cfg.num_threads = 4;
+        cfg.max_entities = 256;
+        cfg.initial_entities = 64;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation orig(cfg);
+        orig.step_n(30);
+        // Sculpt terrain live before saving to verify exact 3D sculpted terrain + biome + normal persistence!
+        CC_CHECK(orig.apply_terrain_sculpt_brush(384.0f, 384.0f, 80.0f, 35.0f) > 0U);
+        orig.step_n(15);
+
+        const auto bytes = cc::serialize_world(orig);
+        CC_CHECK_EQ(bytes[4], 2U);
+
+        // Verify v1 header is rejected on world buffer too.
+        {
+            auto v1_buf = bytes;
+            v1_buf[4] = 1U;
+            std::string v1_err;
+            CC_CHECK(cc::deserialize_world(v1_buf.data(), v1_buf.size(), &v1_err) == nullptr);
+        }
+
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (!loaded) {
+            continue;
+        }
+
+        CC_CHECK(loaded->config().map_preset == preset);
+        CC_CHECK(loaded->config().start_origin == origin);
+        CC_CHECK_NEAR(loaded->config().sea_level, cfg.sea_level, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().terrain_height_scale, cfg.terrain_height_scale, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().gravity, cfg.gravity, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().buoyancy_strength, cfg.buoyancy_strength, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().water_drag, cfg.water_drag, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().ground_friction, cfg.ground_friction, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().oxygen_drain_rate, cfg.oxygen_drain_rate, 1e-6f);
+        CC_CHECK_NEAR(loaded->config().desiccation_rate, cfg.desiccation_rate, 1e-6f);
+        CC_CHECK_EQ(loaded->compute_state_hash(), orig.compute_state_hash());
+
+        // Exact bitwise continuation for 75 more ticks!
+        orig.step_n(75);
+        loaded->step_n(75);
+        CC_CHECK_EQ(loaded->compute_state_hash(), orig.compute_state_hash());
+    }
+
+    // Verify manual legacy actuators.thrust, live mutate_entity_by_id, and immediate post-sculpt
+    // save/load (zero ticks between mutation/sculpt and save) preserve exact bitwise continuation.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 4242ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 20.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        cc::EntitySpawnDesc d1{};
+        d1.x = 150.0f;
+        d1.y = 256.0f;
+        d1.use_blueprint = true;
+        d1.blueprint = cc::make_quadruped_grazer_blueprint();
+        d1.traits = cc::make_quadruped_grazer_traits();
+        d1.initial_energy_ratio = 0.9f;
+        d1.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        const auto h1 = sim.spawn_entity(d1);
+
+        cc::EntitySpawnDesc d2 = d1;
+        d2.x = 256.0f;
+        d2.y = 256.0f;
+        const auto h2 = sim.spawn_entity(d2);
+
+        // Set legacy actuators.thrust without setting gait_drive on h1.
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h1)].thrust = 1.0f;
+        pool.actuators[pool.resolve_dense(h1)].gait_drive = 0.0f;
+
+        sim.step_n(10);
+        const uint64_t eid2 = sim.entities().id[sim.entities().resolve_dense(h2)];
+        CC_CHECK(sim.mutate_entity_by_id(eid2, 2.5f, 77ULL));
+        CC_CHECK(sim.apply_terrain_sculpt_brush(256.0f, 256.0f, 48.0f, 25.0f) > 0U);
+
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (loaded) {
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+            sim.step_n(40);
+            loaded->step_n(40);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+            CC_CHECK(loaded->entities().x[loaded->entities().resolve_dense(h1)] > 155.0f);
+        }
+    }
+}
+
+void test_mutate_active_entity_near_neighbor_save_load_determinism() {
+    for (int mode = 0; mode < 2; ++mode) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 9191ULL + static_cast<uint64_t>(mode) * 13ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 16.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        // Entity A: active limbed predator with strong non-zero actuators & CPG phase.
+        cc::EntitySpawnDesc da{};
+        da.x = 256.0f;
+        da.y = 256.0f;
+        da.yaw = 0.25f;
+        da.gait_phase = 1.15f;
+        da.use_blueprint = true;
+        da.blueprint = cc::make_raptorial_predator_blueprint();
+        da.traits = cc::make_raptorial_predator_traits();
+        da.use_program = true;
+        da.program = cc::make_archetype_genome(6).program;
+        da.initial_energy_ratio = 0.9f;
+        da.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        const auto ha = sim.spawn_entity(da);
+
+        // Entity B: GP-controlled sighted neighbor positioned right next to A (narrowphase + 3D Eye LOS).
+        cc::EntitySpawnDesc db{};
+        db.x = 266.0f;
+        db.y = 256.5f;
+        db.yaw = cc::kPi;
+        db.gait_phase = 0.40f;
+        db.use_blueprint = true;
+        db.blueprint = cc::make_quadruped_grazer_blueprint();
+        db.traits = cc::make_quadruped_grazer_traits();
+        db.use_program = true;
+        db.program = cc::make_archetype_genome(5).program;
+        db.initial_energy_ratio = 0.9f;
+        db.flags = cc::kEntityFlagAlive;
+        const auto hb = sim.spawn_entity(db);
+
+        {
+            auto& pool = sim.entities_mut();
+            const uint32_t ia = pool.resolve_dense(ha);
+            pool.actuators[ia].gait_drive = 1.0f;
+            pool.actuators[ia].turn = 0.85f;
+            pool.actuators[ia].pitch_jump = 0.80f;
+            pool.actuators[ia].limb_action = 1.0f;
+        }
+
+        // Advance a few ticks so both have live 3D kinematics, non-zero actuators, and proximity.
+        sim.step_n(6);
+        const uint32_t ia_pre = sim.entities().resolve_dense(ha);
+        const uint32_t ib_pre = sim.entities().resolve_dense(hb);
+        CC_CHECK(ia_pre != cc::EntityHandle::kInvalidSlot);
+        CC_CHECK(ib_pre != cc::EntityHandle::kInvalidSlot);
+
+        // Ensure A stays right next to B before mutation so Pass 1A narrowphase & vision immediately
+        // depend on A's post-mutation articulated segment poses.
+        {
+            auto& pool = sim.entities_mut();
+            pool.x[ia_pre] = pool.x[ib_pre] - 9.0f;
+            pool.y[ia_pre] = pool.y[ib_pre];
+            pool.z[ia_pre] = pool.z[ib_pre];
+            pool.actuators[ia_pre].gait_drive = 1.0f;
+            pool.actuators[ia_pre].turn = -0.75f;
+            pool.actuators[ia_pre].pitch_jump = 0.85f;
+            pool.actuators[ia_pre].limb_action = 1.0f;
+        }
+
+        if (mode == 0) {
+            CC_CHECK(sim.mutate_entity_by_id(sim.entities().id[ia_pre], 2.5f, 123ULL));
+        } else {
+            CC_CHECK(sim.mutate_in_radius(sim.entities().x[ia_pre], sim.entities().y[ia_pre], 4.0f, 2.5f, 456ULL) >= 1U);
+        }
+
+        // Save and reload IMMEDIATELY (zero ticks after mutation).
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (!loaded) {
+            continue;
+        }
+
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+
+        // Verify exact bitwise segment pose parity between live and reloaded entity A immediately on load!
+        const uint32_t ia_live = sim.entities().resolve_dense(ha);
+        const uint32_t ia_load = loaded->entities().resolve_dense(ha);
+        CC_CHECK_EQ(ia_live, ia_load);
+        const auto& bp_a = sim.entities().blueprint[ia_live];
+        const auto& body_live = sim.entities().body[ia_live];
+        const auto& body_load = loaded->entities().body[ia_load];
+        for (uint32_t k = 0; k < bp_a.count; ++k) {
+            if (!body_live.is_segment_grown(k)) {
+                continue;
+            }
+            CC_CHECK_EQ(body_load.poses[k].joint_pos.x, body_live.poses[k].joint_pos.x);
+            CC_CHECK_EQ(body_load.poses[k].joint_pos.y, body_live.poses[k].joint_pos.y);
+            CC_CHECK_EQ(body_load.poses[k].joint_pos.z, body_live.poses[k].joint_pos.z);
+            CC_CHECK_EQ(body_load.poses[k].tip_pos.x, body_live.poses[k].tip_pos.x);
+            CC_CHECK_EQ(body_load.poses[k].tip_pos.y, body_live.poses[k].tip_pos.y);
+            CC_CHECK_EQ(body_load.poses[k].tip_pos.z, body_live.poses[k].tip_pos.z);
+            CC_CHECK_EQ(body_load.poses[k].local_orient.w, body_live.poses[k].local_orient.w);
+            CC_CHECK_EQ(body_load.poses[k].local_orient.x, body_live.poses[k].local_orient.x);
+            CC_CHECK_EQ(body_load.poses[k].local_orient.y, body_live.poses[k].local_orient.y);
+            CC_CHECK_EQ(body_load.poses[k].local_orient.z, body_live.poses[k].local_orient.z);
+        }
+
+        // Verify live GP debugger (3D Eye vision + sensors) matches immediately after reload.
+        const uint32_t ib_live = sim.entities().resolve_dense(hb);
+        const uint32_t ib_load = loaded->entities().resolve_dense(hb);
+        cc::GpVmDebugState dbg_live{};
+        cc::GpVmDebugState dbg_load{};
+        CC_CHECK(sim.evaluate_entity_gp_debug(ib_live, dbg_live));
+        CC_CHECK(loaded->evaluate_entity_gp_debug(ib_load, dbg_load));
+        for (size_t r = 0; r < cc::kGpTotalRegs; ++r) {
+            CC_CHECK_EQ(dbg_load.regs[r], dbg_live.regs[r]);
+        }
+
+        // Verify exact bitwise continuation across the critical first tick and 35 subsequent ticks!
+        sim.step();
+        loaded->step();
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+
+        sim.step_n(35);
+        loaded->step_n(35);
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+    }
+}
+
+void test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persistence() {
+    // Part A: Mutating a living host (via mutate_entity_by_id or mutate_in_radius) while a parasite
+    // is latched onto a distal segment must detach incoming host latches so immediate .ccworld
+    // serialization/deserialization never fails with out-of-bounds latch_host_cell and continues bitwise-identically.
+    for (int mode = 0; mode < 2; ++mode) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 6161ULL + static_cast<uint64_t>(mode);
+        cfg.num_threads = 2;
+        cfg.max_entities = 32;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 12.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.0f;
+        cfg.desiccation_rate = 0.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        cc::EntitySpawnDesc dh{};
+        dh.x = 256.0f;
+        dh.y = 256.0f;
+        dh.use_blueprint = true;
+        dh.blueprint = cc::make_quadruped_grazer_blueprint();
+        dh.traits = cc::make_quadruped_grazer_traits();
+        dh.initial_energy_ratio = 0.9f;
+        dh.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        const auto hh = sim.spawn_entity(dh);
+
+        cc::EntitySpawnDesc dp{};
+        dp.x = 262.0f;
+        dp.y = 256.0f;
+        dp.yaw = cc::kPi;
+        dp.use_blueprint = true;
+        dp.blueprint = cc::make_coastal_parasite_blueprint();
+        dp.traits = cc::make_coastal_parasite_traits();
+        dp.initial_energy_ratio = 0.9f;
+        dp.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        const auto hp = sim.spawn_entity(dp);
+
+        // Explicitly bind parasite onto the host's last segment (worst-case for blueprint pruning).
+        {
+            auto& pool = sim.entities_mut();
+            const uint32_t ih = pool.resolve_dense(hh);
+            const uint32_t ip = pool.resolve_dense(hp);
+            uint8_t grip_seg = 0;
+            for (uint32_t k = 0; k < pool.blueprint[ip].count; ++k) {
+                if (pool.blueprint[ip].segments[k].type == cc::OrganType::Grip) {
+                    grip_seg = static_cast<uint8_t>(k);
+                    break;
+                }
+            }
+            CC_CHECK(grip_seg > 0U);
+            pool.actuators[ip].latch = 1.0f;
+            pool.latch_type[ip] = cc::LatchType::Host;
+            pool.latch_target[ip] = hh;
+            pool.latch_local_cell[ip] = grip_seg;
+            pool.latch_host_cell[ip] = static_cast<uint8_t>(pool.blueprint[ih].count - 1U);
+        }
+
+        // Apply aggressive mutations until the host's blueprint count shrinks strictly below original last index.
+        const uint32_t ih0 = sim.entities().resolve_dense(hh);
+        const uint8_t orig_last = static_cast<uint8_t>(sim.entities().blueprint[ih0].count - 1U);
+        const cc::Genome orig_host_g = sim.extract_genome(ih0);
+        bool shrunk = false;
+        for (uint64_t salt = 1; salt <= 200; ++salt) {
+            if (mode == 0) {
+                CC_CHECK(sim.mutate_entity_by_id(sim.entities().id[ih0], 6.0f, salt));
+            } else {
+                CC_CHECK(sim.mutate_in_radius(sim.entities().x[ih0], sim.entities().y[ih0], 2.0f, 6.0f, salt) >= 1U);
+            }
+            // Incoming parasite latch must already be detached immediately on the first mutation.
+            CC_CHECK(sim.entities().latch_type[sim.entities().resolve_dense(hp)] == cc::LatchType::None);
+            if (sim.entities().blueprint[sim.entities().resolve_dense(hh)].count <= orig_last) {
+                shrunk = true;
+                break;
+            }
+            // If a random mutation grew the blueprint instead of pruning, restore baseline count
+            // for the next trial salt so we deterministically exercise the blueprint-shrinking path.
+            if (sim.entities().blueprint[sim.entities().resolve_dense(hh)].count > orig_host_g.blueprint.count) {
+                auto& pool = sim.entities_mut();
+                const uint32_t ih_cur = pool.resolve_dense(hh);
+                pool.blueprint[ih_cur] = orig_host_g.blueprint;
+                cc::init_body_state(pool.body[ih_cur], orig_host_g.blueprint, orig_host_g.blueprint.count, cfg.linear_drag);
+                pool.sync_body_scalars(ih_cur);
+            }
+        }
+        CC_CHECK(shrunk);
+
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (loaded) {
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+            sim.step_n(20);
+            loaded->step_n(20);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+        }
+    }
+
+    // Part B: Single-segment entity spawned with custom max_hp/hp (> default Core segment_max_hp)
+    // must roundtrip segment_hp[0] and state hash bit-for-bit without silent clamping.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 16;
+        cfg.grid_height = 16;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 7272ULL;
+        cfg.num_threads = 1;
+        cfg.max_entities = 16;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 12.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.dt = 1.0f / 60.0f;
+        cc::Simulation sim(cfg);
+
+        cc::EntitySpawnDesc d{};
+        d.x = 256.0f;
+        d.y = 256.0f;
+        d.use_blueprint = false;
+        d.max_hp = 100.0f;
+        d.hp = 100.0f;
+        d.max_energy = 150.0f;
+        d.energy = 120.0f;
+        d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        const auto h = sim.spawn_entity(d);
+
+        const uint32_t i_live = sim.entities().resolve_dense(h);
+        CC_CHECK_NEAR(sim.entities().body[i_live].segment_hp[0], 100.0f, 1e-6f);
+
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (loaded) {
+            const uint32_t i_load = loaded->entities().resolve_dense(h);
+            CC_CHECK_EQ(loaded->entities().body[i_load].segment_hp[0], sim.entities().body[i_live].segment_hp[0]);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+            sim.step_n(20);
+            loaded->step_n(20);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+            CC_CHECK(loaded->entities().hp[loaded->entities().resolve_dense(h)] > 95.0f);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -552,5 +1010,8 @@ int main() {
     CC_RUN_TEST(test_world_roundtrip_and_bitwise_continuation);
     CC_RUN_TEST(test_world_persistence_preserves_handles_latches_and_empty_world);
     CC_RUN_TEST(test_corrupt_and_adversarial_inputs_rejected);
+    CC_RUN_TEST(test_persistence_v2_3d_fields_config_and_sculpt_continuation);
+    CC_RUN_TEST(test_mutate_active_entity_near_neighbor_save_load_determinism);
+    CC_RUN_TEST(test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persistence);
     return cc_test::summary("test_persistence");
 }
