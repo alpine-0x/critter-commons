@@ -156,9 +156,9 @@ struct PhysiologyTraits {
     float base_r = 0.3f;                  // Genetic base RGB [0, 1]
     float base_g = 0.8f;
     float base_b = 0.4f;
-    float growth_energy_ratio = 0.65f;    // Fraction of max_energy required to grow next segment
-    float spore_energy_ratio = 0.75f;     // Fraction of max_energy required to launch a spore
-    float repro_energy_ratio = 0.78f;     // Fraction of max_energy required for asexual/sexual reproduction
+    float growth_energy_ratio = 0.55f;    // Fraction of max_energy required to grow next segment
+    float spore_energy_ratio = 0.68f;     // Fraction of max_energy required to launch a spore
+    float repro_energy_ratio = 0.70f;     // Fraction of max_energy required for asexual/sexual reproduction
     float offspring_energy_share = 0.42f; // Fraction of parent energy invested in offspring
     float mating_preference = 0.50f;      // [0, 1]: 0=asexual bias, 1=sexual bias
     float mutation_rate = 0.08f;          // [0.005, 0.45]: evolvable mutation rate

@@ -450,7 +450,13 @@ int main(int argc, char** argv) {
     }
 
     if (!opts.max_entities_explicit) {
-        opts.config.max_entities = std::max(16384U, opts.config.initial_entities);
+        const double area_ratio = (static_cast<double>(opts.config.world_width) *
+                                   static_cast<double>(opts.config.world_height)) /
+                                  (2048.0 * 2048.0);
+        const uint32_t area_cap = static_cast<uint32_t>(
+            std::clamp(16384.0 * std::max(1.0, area_ratio), 16384.0, 65536.0)
+        );
+        opts.config.max_entities = std::max(area_cap, opts.config.initial_entities);
     }
 
     if (auto err = opts.config.validate(); err.has_value()) {

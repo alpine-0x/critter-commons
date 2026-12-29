@@ -301,6 +301,78 @@ void test_3d_presets_origins_habitat_stats_and_determinism() {
     }
 }
 
+void test_ecosystem_sustains_population_and_reproduction() {
+    // High-density MultiHabitat world (equivalent to ~1,600 entities on 2048x2048) over 2 full day/night cycles.
+    cc::WorldConfig cfg{};
+    cfg.world_width = 1024.0f;
+    cfg.world_height = 1024.0f;
+    cfg.grid_width = 64;
+    cfg.grid_height = 64;
+    cfg.spatial_cell_size = 32.0f;
+    cfg.topology = cc::Topology::Bounded;
+    cfg.map_preset = cc::MapPreset::Archipelago;
+    cfg.start_origin = cc::StartOrigin::MultiHabitat;
+    cfg.seed = 4242ULL;
+    cfg.num_threads = 4;
+    cfg.max_entities = 4096;
+    cfg.initial_entities = 400;
+    cfg.dt = 1.0f / 60.0f;
+
+    cc::Simulation sim(cfg);
+    const cc::SimStats s0 = sim.compute_stats();
+    sim.step_n(3600);
+    const cc::SimStats s1 = sim.compute_stats();
+
+    CC_CHECK(s1.alive_entities >= 150U);
+    const uint64_t total_births = s1.total_asexual_births + s1.total_sexual_births + s1.total_spores_launched;
+    CC_CHECK(total_births >= 50U);
+    CC_CHECK(s1.max_generation >= 2U);
+    CC_CHECK(s1.extant_species >= 3U);
+
+    // Dissolved nutrients must remain recycled and available (no plant-only lock-up).
+    const double mean_nutr = s1.dissolved_nutrient / static_cast<double>(cfg.grid_width * cfg.grid_height);
+    CC_CHECK(mean_nutr > 0.25);
+
+    // Strict closed-system matter conservation.
+    const double rel_err = std::abs(s1.total_matter - s0.total_matter) / std::max(s0.total_matter, 1.0);
+    CC_CHECK(rel_err < 1e-4);
+
+    // Verify world-area carrying-capacity scaling: 4x world area yields ~4x initial matter & plant stocks
+    // both when grid resolution scales with world size and when grid_width/height stays fixed.
+    cc::WorldConfig small_cfg{};
+    small_cfg.world_width = 1024.0f;
+    small_cfg.world_height = 1024.0f;
+    small_cfg.grid_width = 64;
+    small_cfg.grid_height = 64;
+    small_cfg.initial_entities = 0;
+
+    cc::WorldConfig big_fine = small_cfg;
+    big_fine.world_width = 2048.0f;
+    big_fine.world_height = 2048.0f;
+    big_fine.grid_width = 128;
+    big_fine.grid_height = 128;
+
+    cc::WorldConfig big_coarse = small_cfg;
+    big_coarse.world_width = 2048.0f;
+    big_coarse.world_height = 2048.0f;
+    big_coarse.grid_width = 64;
+    big_coarse.grid_height = 64;
+
+    cc::FieldGrid g_small, g_big_fine, g_big_coarse;
+    g_small.init(small_cfg);
+    g_big_fine.init(big_fine);
+    g_big_coarse.init(big_coarse);
+
+    const auto m_small = g_small.compute_matter_summary();
+    const auto m_big_fine = g_big_fine.compute_matter_summary();
+    const auto m_big_coarse = g_big_coarse.compute_matter_summary();
+
+    CC_CHECK_NEAR(m_big_fine.dissolved_nutrient / m_small.dissolved_nutrient, 4.0, 1e-3);
+    CC_CHECK_NEAR(m_big_coarse.dissolved_nutrient / m_small.dissolved_nutrient, 4.0, 1e-3);
+    CC_CHECK(m_big_fine.plant_biomass > m_small.plant_biomass * 3.5);
+    CC_CHECK(m_big_coarse.plant_biomass > m_small.plant_biomass * 3.5);
+}
+
 } // namespace
 
 int main() {
@@ -309,5 +381,6 @@ int main() {
     CC_RUN_TEST(test_closed_system_matter_conservation_and_containment);
     CC_RUN_TEST(test_empty_single_and_invalid_config);
     CC_RUN_TEST(test_3d_presets_origins_habitat_stats_and_determinism);
+    CC_RUN_TEST(test_ecosystem_sustains_population_and_reproduction);
     return cc_test::summary("test_simulation");
 }

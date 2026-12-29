@@ -465,14 +465,10 @@ void hash_program(const GpProgram& prog, StateHasher& hasher) noexcept {
 GpProgram make_aquatic_grazer_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
-    // Dormancy when starving on barren seabed
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M0, S_ENERGY, 0.14f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_PLANT, 0.05f));
-    b.emit(gp_inst_binary(GpOpcode::Mul, O_DORMANT, M0, M1));
-    // Slow down on rich plant patches
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.25f));
-    b.emit(gp_inst_imm(M3, 0.35f));
-    b.emit(gp_inst_imm(M4, 0.85f));
+    // Slow down on rich plant patches to graze efficiently; cruise actively when searching
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.20f));
+    b.emit(gp_inst_imm(M3, 0.22f));
+    b.emit(gp_inst_imm(M4, 0.65f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M2, M3, M4));
     // Detect shore / steep slope / low oxygen hazard
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M5, S_WATER_DEPTH, 0.06f));
@@ -491,8 +487,8 @@ GpProgram make_aquatic_grazer_program() noexcept {
     // Food trail pheromone on rich patches
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO0, M2, 0.50f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.58f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.78f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -529,8 +525,8 @@ GpProgram make_aquatic_hunter_program() noexcept {
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_COLOR_RGB, M0, 0.55f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_GLOW, M0, 0.35f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.60f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.80f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -547,9 +543,9 @@ GpProgram make_kelp_autotroph_program() noexcept {
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_ENERGY, 0.18f));
     b.emit(gp_inst_binary(GpOpcode::Mul, O_DORMANT, M0, M1));
     // Launch spores & reproduce when surplus energy
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SPORE, S_ENERGY, 0.72f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.84f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.62f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SPORE, S_ENERGY, 0.65f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.72f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.54f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -560,14 +556,11 @@ GpProgram make_amphibious_crawler_program() noexcept {
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
     // Total local food = S_PLANT + S_DETRITUS
     b.emit(gp_inst_binary(GpOpcode::Add, M0, S_PLANT, S_DETRITUS));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_ENERGY, 0.14f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M2, M0, 0.05f));
-    b.emit(gp_inst_binary(GpOpcode::Mul, O_DORMANT, M1, M2));
-    // Slow down on food unless dehydrated
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M3, M0, 0.25f));
+    // Slow down on food unless dehydrated; keep foraging if barren
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M3, M0, 0.20f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M4, S_HYDRATION, 0.35f));
-    b.emit(gp_inst_imm(M5, 0.35f));
-    b.emit(gp_inst_imm(M6, 0.85f));
+    b.emit(gp_inst_imm(M5, 0.22f));
+    b.emit(gp_inst_imm(M6, 0.65f));
     b.emit(gp_inst_ternary(GpOpcode::Select, M7, M3, M5, M6));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M4, M6, M7));
     // Turn away from very steep cliffs (> 0.55) or when dehydrated and heading uphill
@@ -581,8 +574,8 @@ GpProgram make_amphibious_crawler_program() noexcept {
     // Hop slightly over rough terrain when limbs in contact
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PITCH_JUMP, S_PITCH, -0.4f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.58f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.78f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -610,8 +603,8 @@ GpProgram make_coastal_parasite_program() noexcept {
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PITCH_JUMP, S_VIS_PITCH, 1.8f));
     b.emit(gp_inst_imm(O_GAIT_DRIVE, 0.90f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.60f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.78f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -620,14 +613,10 @@ GpProgram make_coastal_parasite_program() noexcept {
 GpProgram make_quadruped_grazer_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
-    // Dormancy if low energy and no plants
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M0, S_ENERGY, 0.14f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_PLANT, 0.05f));
-    b.emit(gp_inst_binary(GpOpcode::Mul, O_DORMANT, M0, M1));
-    // Slow down to graze lush meadows
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.25f));
-    b.emit(gp_inst_imm(M3, 0.30f));
-    b.emit(gp_inst_imm(M4, 0.85f));
+    // Slow down to graze lush meadows; cruise actively when searching
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.20f));
+    b.emit(gp_inst_imm(M3, 0.22f));
+    b.emit(gp_inst_imm(M4, 0.65f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M2, M3, M4));
     // Water / low-oxygen / steep-cliff avoidance
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M5, S_WATER_DEPTH, 0.04f));
@@ -646,8 +635,8 @@ GpProgram make_quadruped_grazer_program() noexcept {
     // Emit food pheromone on rich vegetation
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO0, M2, 0.50f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.58f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.78f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -683,8 +672,8 @@ GpProgram make_raptorial_predator_program() noexcept {
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_COLOR_RGB, M0, 0.65f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_GLOW, M0, 0.30f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.60f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.80f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -693,14 +682,10 @@ GpProgram make_raptorial_predator_program() noexcept {
 GpProgram make_armored_scavenger_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
-    // Hibernate if low energy and no detritus
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M0, S_ENERGY, 0.15f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_DETRITUS, 0.05f));
-    b.emit(gp_inst_binary(GpOpcode::Mul, O_DORMANT, M0, M1));
-    // Slow down on detritus
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_DETRITUS, 0.15f));
-    b.emit(gp_inst_imm(M3, 0.30f));
-    b.emit(gp_inst_imm(M4, 0.75f));
+    // Slow down on detritus; keep foraging when barren
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_DETRITUS, 0.12f));
+    b.emit(gp_inst_imm(M3, 0.22f));
+    b.emit(gp_inst_imm(M4, 0.65f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M2, M3, M4));
     // Engage Grip climbing anchor on steep terrain (> 0.40)
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_LATCH, S_SLOPE_FWD, 0.40f));
@@ -715,8 +700,8 @@ GpProgram make_armored_scavenger_program() noexcept {
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M8, S_HP, 0.70f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO1, M8, 0.65f));
     // Reproduction
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.60f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.80f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
     sanitize_program(b.p);
     return b.p;
 }
@@ -731,8 +716,8 @@ GpProgram make_aquatic_origin_seed_program() noexcept {
     b.emit(gp_inst_imm(M2, 0.85f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M1, M2, M0));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PITCH_JUMP, M1, -0.35f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.76f));
-    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.58f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
     sanitize_program(b.p);
     return b.p;
 }

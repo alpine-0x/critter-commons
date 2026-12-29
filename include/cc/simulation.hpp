@@ -248,6 +248,7 @@ private:
     std::vector<float> sep_dy_;
     std::vector<float> sep_dz_;
     std::vector<float> next_gait_phase_;
+    std::vector<uint16_t> cell_occupancy_;
     std::vector<PendingBirth> pending_births_;
 
     uint64_t tick_ = 0;

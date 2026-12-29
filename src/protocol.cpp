@@ -615,23 +615,26 @@ std::vector<uint8_t> encode_field_snapshot(const Simulation& sim, uint8_t layer_
     w.u32(gh);
     w.u64(sim.tick());
 
+    const float area_scale = fg.cell_area_scale();
     if ((layer_mask & kFieldLayerPlant) != 0U) {
-        const float cap = std::max(0.25f, cfg.plant_carrying_capacity);
+        const float cap = std::max(0.25f, cfg.plant_carrying_capacity * area_scale);
         const auto& arr = fg.plant_biomass();
         for (size_t i = 0; i < n; ++i) {
             w.u8(quant_u8(arr[i], 0.0f, cap));
         }
     }
     if ((layer_mask & kFieldLayerNutrient) != 0U) {
+        const float max_n = 3.0f * area_scale;
         const auto& arr = fg.dissolved_nutrient();
         for (size_t i = 0; i < n; ++i) {
-            w.u8(quant_u8(arr[i], 0.0f, 3.0f));
+            w.u8(quant_u8(arr[i], 0.0f, max_n));
         }
     }
     if ((layer_mask & kFieldLayerDetritus) != 0U) {
+        const float max_d = 2.5f * area_scale;
         const auto& arr = fg.detritus();
         for (size_t i = 0; i < n; ++i) {
-            w.u8(quant_u8(arr[i], 0.0f, 2.5f));
+            w.u8(quant_u8(arr[i], 0.0f, max_d));
         }
     }
     if ((layer_mask & kFieldLayerTemperature) != 0U) {

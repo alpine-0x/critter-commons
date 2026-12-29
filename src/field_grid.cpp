@@ -316,12 +316,15 @@ void FieldGrid::init(const WorldConfig& config) {
     update_cycle(0);
 
     // Initialize dynamic sunlight, temperature, nutrients, and biome-matched plant biomass.
+    // Scale per-cell stocks & capacities by cell_area_scale() so ecosystem carrying capacity
+    // scales proportionally with world area (world_width * world_height) regardless of grid resolution.
     const float sea_z = sea_level_z();
-    const float cap = config_.plant_carrying_capacity;
+    const float area_scale = cell_area_scale();
+    const float cap = config_.plant_carrying_capacity * area_scale;
     for (size_t i = 0; i < n; ++i) {
         sunlight_[i] = base_light_[i] * cycle_.global_sunlight;
         temperature_[i] = base_temperature_[i] + cycle_.global_temp_offset;
-        dissolved_nutrient_[i] = config_.initial_dissolved_nutrient;
+        dissolved_nutrient_[i] = config_.initial_dissolved_nutrient * area_scale;
         detritus_[i] = 0.0f;
 
         const BiomeType b = static_cast<BiomeType>(biome_[i]);
@@ -331,7 +334,10 @@ void FieldGrid::init(const WorldConfig& config) {
             ? (base_light_[i] * temp_suit * biome_fertility_scale(b))
             : (moisture_[i] * base_light_[i] * temp_suit * std::clamp(1.0f - 0.65f * slope_[i], 0.15f, 1.0f) *
                biome_fertility_scale(b));
-        plant_biomass_[i] = std::min(local_cap, config_.initial_plant_biomass * std::clamp(eco_factor, 0.05f, 1.25f));
+        plant_biomass_[i] = std::min(
+            local_cap,
+            config_.initial_plant_biomass * area_scale * std::clamp(eco_factor, 0.05f, 1.25f)
+        );
     }
 }
 
@@ -1597,10 +1603,13 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
                     n += decayed;
                 }
 
-                // Exact conservative dissolved nutrient -> plant biomass growth wired to biomes.
+                // Exact conservative dissolved nutrient -> plant biomass growth wired to biomes,
+                // with Michaelis-Menten nutrient uptake, logistic carrying-capacity taper, and
+                // cell-area scaling so areal productivity scales cleanly with world size.
                 const BiomeType b = static_cast<BiomeType>(biome_[idx]);
-                const float local_cap = cap * biome_carrying_capacity_scale(b);
-                if (n > 0.0f && p < local_cap && growth_dt > 0.0f && local_sun > 0.0f) {
+                const float area_scale = cell_area_scale();
+                const float local_cap = cap * biome_carrying_capacity_scale(b) * area_scale;
+                if (n > 0.0f && p < local_cap && growth_dt > 0.0f && local_sun > 0.0f && local_cap > 1e-4f) {
                     const float temp_suit = temperature_suitability(local_temp);
                     const float fert = biome_fertility_scale(b);
                     float eco_mult = 0.0f;
@@ -1612,13 +1621,30 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
                         const float slope_ok = std::clamp(1.0f - 0.65f * slope_[idx], 0.15f, 1.0f);
                         eco_mult = local_moist * local_sun * temp_suit * slope_ok * fert;
                     }
-                    const float potential = growth_dt * eco_mult * (0.1f + p);
+                    const float nutr_lim = n / (n + 0.35f * area_scale);
+                    const float cap_lim = std::max(0.0f, 1.0f - p / local_cap);
+                    const float potential = growth_dt * eco_mult * nutr_lim * cap_lim * (0.22f * area_scale + p);
                     const float room = local_cap - p;
                     const float grown = std::min({n, room, potential});
                     if (grown > 0.0f) {
                         n -= grown;
                         p += grown;
                     }
+                }
+
+                // Strictly conservative natural plant senescence / turnover:
+                // 85% mineralizes directly back to dissolved nutrients (preventing nutrient lock-up
+                // without turning all vegetation into a carnivore detritus buffet) and 15% sheds as detritus.
+                // Gated on active growth & decay so frozen-field unit tests remain undisturbed.
+                if (p > 0.0f && growth_dt > 0.0f && decay_frac > 0.0f && local_cap > 1e-4f) {
+                    const float crowd = std::clamp(p / local_cap, 0.0f, 1.5f);
+                    const float sen_rate = (0.0025f + 0.0085f * crowd) * dt;
+                    const float shed = std::min(p, p * std::clamp(sen_rate, 0.0f, 0.25f));
+                    const float to_detr = shed * 0.25f;
+                    const float to_nutr = shed - to_detr;
+                    p -= shed;
+                    d += to_detr;
+                    n += to_nutr;
                 }
 
                 dissolved_nutrient_[idx] = std::max(0.0f, n);
@@ -2002,6 +2028,18 @@ bool FieldGrid::deposit_detritus(float wx, float wy, float amount) noexcept {
     world_to_grid(wx, wy, gx, gy);
     const size_t idx = static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx);
     detritus_[idx] += amount;
+    return true;
+}
+
+bool FieldGrid::deposit_nutrient(float wx, float wy, float amount) noexcept {
+    if (!(amount > 0.0f) || !std::isfinite(amount) || width_ == 0 || height_ == 0) {
+        return false;
+    }
+    int gx = 0;
+    int gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    const size_t idx = static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx);
+    dissolved_nutrient_[idx] += amount;
     return true;
 }
 

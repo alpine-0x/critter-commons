@@ -625,9 +625,9 @@ PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept {
     t.base_r = sanitize_clamp(raw.base_r, 0.0f, 1.0f, 0.3f);
     t.base_g = sanitize_clamp(raw.base_g, 0.0f, 1.0f, 0.8f);
     t.base_b = sanitize_clamp(raw.base_b, 0.0f, 1.0f, 0.4f);
-    t.growth_energy_ratio = sanitize_clamp(raw.growth_energy_ratio, 0.15f, 0.98f, 0.65f);
-    t.spore_energy_ratio = sanitize_clamp(raw.spore_energy_ratio, 0.25f, 0.98f, 0.75f);
-    t.repro_energy_ratio = sanitize_clamp(raw.repro_energy_ratio, 0.35f, 0.98f, 0.78f);
+    t.growth_energy_ratio = sanitize_clamp(raw.growth_energy_ratio, 0.15f, 0.98f, 0.55f);
+    t.spore_energy_ratio = sanitize_clamp(raw.spore_energy_ratio, 0.25f, 0.98f, 0.68f);
+    t.repro_energy_ratio = sanitize_clamp(raw.repro_energy_ratio, 0.35f, 0.98f, 0.70f);
     t.offspring_energy_share = sanitize_clamp(raw.offspring_energy_share, 0.20f, 0.65f, 0.42f);
     t.mating_preference = sanitize_clamp(raw.mating_preference, 0.0f, 1.0f, 0.50f);
     t.mutation_rate = sanitize_clamp(raw.mutation_rate, 0.005f, 0.45f, 0.08f);

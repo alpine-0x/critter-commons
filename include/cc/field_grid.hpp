@@ -45,6 +45,7 @@ struct CycleState {
 class FieldGrid {
 public:
     static constexpr uint32_t kPheromoneChannels = 3;
+    static constexpr float kReferenceCellArea = 256.0f; // 16 x 16 reference cell area (2048 / 128)
 
     FieldGrid() = default;
 
@@ -59,6 +60,10 @@ public:
     [[nodiscard]] uint32_t cell_count() const noexcept { return width_ * height_; }
     [[nodiscard]] float cell_width() const noexcept { return cell_w_; }
     [[nodiscard]] float cell_height() const noexcept { return cell_h_; }
+    // Area scale relative to a 16x16 reference cell so carrying capacity scales naturally with world area.
+    [[nodiscard]] float cell_area_scale() const noexcept {
+        return std::max(1e-4f, (cell_w_ * cell_h_) / kReferenceCellArea);
+    }
     [[nodiscard]] Topology topology() const noexcept { return config_.topology; }
     [[nodiscard]] MapPreset map_preset() const noexcept { return config_.map_preset; }
     [[nodiscard]] float sea_level_z() const noexcept { return config_.sea_level * config_.terrain_height_scale; }
@@ -104,6 +109,8 @@ public:
     [[nodiscard]] float nutrient_at(float wx, float wy) const noexcept;
     // Deposits detritus into cell (strictly conserving matter); returns true if deposited.
     bool deposit_detritus(float wx, float wy, float amount) noexcept;
+    // Deposits mineralized metabolic waste into dissolved nutrient (strictly conserving matter).
+    bool deposit_nutrient(float wx, float wy, float amount) noexcept;
     // Emits pheromone into the grid cell.
     void emit_pheromone(uint32_t channel, float wx, float wy, float amount) noexcept;
 

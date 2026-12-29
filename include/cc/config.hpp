@@ -46,10 +46,10 @@ struct WorldConfig {
     uint64_t season_length_ticks = 14400; // 8 days per year
 
     // Nutrient, plant & detritus cycle
-    float initial_dissolved_nutrient = 1.0f; // Per passable cell
-    float initial_plant_biomass = 0.35f;     // Per passable sunlit cell
+    float initial_dissolved_nutrient = 1.4f; // Per 16x16 reference cell area (auto-scaled by cell area)
+    float initial_plant_biomass = 0.70f;     // Per 16x16 reference cell area (auto-scaled by cell area)
     float plant_carrying_capacity = 2.5f;
-    float plant_growth_rate = 0.08f;         // Units/sec scaled by sunlight & nutrient
+    float plant_growth_rate = 0.28f;         // Units/sec scaled by sunlight & nutrient
     float detritus_decay_rate = 0.05f;       // Fraction/sec decaying into dissolved nutrient
     float nutrient_diffusion = 0.12f;        // Conservative diffusion rate (clamped <= 0.2 per step)
     float nutrient_advection = 0.35f;        // Conservative flow advection coupling for dissolved nutrients
@@ -74,34 +74,34 @@ struct WorldConfig {
     float linear_drag = 1.4f;
     float angular_drag = 3.0f;
     float restitution = 0.25f;               // Rigid-body collision bounciness [0, 1]
-    float basal_energy_burn = 0.15f;         // Baseline metabolic rate scale (Energy/sec per Core equiv)
+    float basal_energy_burn = 0.08f;         // Baseline metabolic rate scale (Energy/sec per Core equiv)
     float dormancy_upkeep_scale = 0.15f;     // Fraction of basal upkeep burned while dormant
-    float temp_penalty_rate = 0.015f;        // Extra metabolic burn per degC beyond comfort band
-    float graze_rate = 0.25f;                // Plant / detritus biomass ingested per second per Mouth
-    float energy_per_plant = 12.0f;          // ATP energy extracted per unit plant biomass
-    float energy_per_detritus = 11.0f;       // ATP energy extracted per unit meat/detritus biomass
-    float photosynthesis_rate = 1.8f;        // ATP/sec per Photosynthesizer cell at full sunlight
+    float temp_penalty_rate = 0.008f;        // Extra metabolic burn per degC beyond comfort band
+    float graze_rate = 0.45f;                // Plant / detritus biomass ingested per second per Mouth
+    float energy_per_plant = 15.0f;          // ATP energy extracted per unit plant biomass
+    float energy_per_detritus = 14.0f;       // ATP energy extracted per unit meat/detritus biomass
+    float photosynthesis_rate = 3.2f;        // ATP/sec per Photosynthesizer cell at full sunlight
     float muscle_thrust_force = 42.0f;       // Thrust force per Muscle cell at full drive
     float muscle_steer_torque = 200.0f;      // Steering torque per Muscle cell at full turn
-    float muscle_energy_cost = 0.25f;        // Energy/sec per fully driven Muscle cell
+    float muscle_energy_cost = 0.05f;        // Energy/sec per fully driven Muscle cell
     float spike_base_damage = 1.8f;          // Base Spike puncture damage per impact
     float spike_velocity_damage = 0.09f;     // Extra Spike damage per unit closing speed
     float mouth_bite_rate = 3.5f;            // HP damage/sec per biting Mouth cell
-    float mouth_bite_energy_gain = 1.6f;     // ATP energy gained per HP bitten from prey
+    float mouth_bite_energy_gain = 0.55f;    // ATP energy gained per HP bitten from prey (< cell_regen_energy_cost)
     float venom_base_dose = 4.5f;            // Toxin dose injected on Venom contact
     float toxin_hp_damage_rate = 0.35f;      // HP/sec lost per unit toxin load
     float toxin_energy_drain_rate = 0.20f;   // Energy/sec drained per unit toxin load
     float toxin_decay_rate = 0.35f;          // Natural toxin clearance rate (1/sec)
     float pheromone_emit_cost = 0.18f;       // Energy cost per unit pheromone emitted
     float color_mod_energy_cost = 0.08f;     // Energy/sec for active coloration / glow
-    float parasite_siphon_rate = 2.8f;       // Energy/sec siphoned by Grip host latch
+    float parasite_siphon_rate = 1.8f;       // Energy/sec siphoned by Grip host latch
     float rock_anchor_drag = 18.0f;          // Extra holding drag when Grip is anchored to rock
     float cell_regen_rate = 1.2f;            // HP/sec regenerated per damaged cell
-    float cell_regen_energy_cost = 0.45f;    // Energy spent per HP regenerated
-    float cell_growth_energy_cost = 5.5f;    // Energy spent to bud one new cell along blueprint
-    float spore_launch_energy = 7.5f;        // Parent energy cost to launch a spore
+    float cell_regen_energy_cost = 1.10f;    // Energy spent per HP regenerated (> mouth_bite_energy_gain)
+    float cell_growth_energy_cost = 4.5f;    // Energy spent to bud one new cell along blueprint
+    float spore_launch_energy = 8.5f;        // Parent energy cost to launch a spore
     float spore_launch_speed = 18.0f;        // Initial drift impulse of launched spore
-    uint32_t spore_cooldown_ticks = 180;     // Cooldown between spore launches
+    uint32_t spore_cooldown_ticks = 360;     // Cooldown between spore launches
     uint32_t spore_min_drift_ticks = 60;     // Min drift ticks before spore can germinate
     uint32_t spore_max_drift_ticks = 480;    // Max drift ticks before forced germination
     bool enable_ecology = true;              // Grazing, photosynthesis, combat, growth, spores, death
@@ -109,11 +109,11 @@ struct WorldConfig {
     // Milestone 3 genetics, reproduction, speciation & abiogenesis parameters
     float mutation_rate_scale = 1.0f;        // Global multiplier on creature evolvable mutation_rate
     float sexual_energy_cost_scale = 0.65f;  // Per-parent energy multiplier for sexual mating (< 1.0 favors sex)
-    float repro_min_energy = 6.0f;           // Minimum absolute energy required to reproduce
+    float repro_min_energy = 9.0f;           // Minimum absolute energy required to reproduce
     float mating_distance_threshold = 0.35f; // Max genetic distance for two creatures to mate sexually
     float speciation_threshold = 0.28f;      // Genetic distance from species representative to branch a new clade
-    uint32_t repro_cooldown_ticks = 180;     // Cooldown ticks between reproduction events
-    uint32_t repro_min_age_ticks = 120;      // Minimum age ticks before reproduction
+    uint32_t repro_cooldown_ticks = 240;     // Cooldown ticks between reproduction events
+    uint32_t repro_min_age_ticks = 150;      // Minimum age ticks before reproduction
     uint32_t abiogenesis_floor = 0;          // 0 = disabled; >0 = spawn primordial seeds when alive < floor
     uint32_t abiogenesis_interval_ticks = 60;// Ticks between abiogenesis floor checks
     uint32_t abiogenesis_batch = 2;          // Max primordial seeds spawned per abiogenesis check

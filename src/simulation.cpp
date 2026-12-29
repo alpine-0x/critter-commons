@@ -185,6 +185,10 @@ void Simulation::init_scratch_buffers() {
     sep_dy_.assign(config_.max_entities, 0.0f);
     sep_dz_.assign(config_.max_entities, 0.0f);
     next_gait_phase_.assign(config_.max_entities, 0.0f);
+    cell_occupancy_.assign(
+        static_cast<size_t>(config_.grid_width) * static_cast<size_t>(config_.grid_height),
+        0U
+    );
     pending_births_.reserve(config_.max_entities);
 }
 
@@ -203,9 +207,12 @@ void Simulation::spawn_initial_population() {
     const auto& rocks = fields_.rock_mask();
     const auto& elev = fields_.elevation();
     const auto& slopes = fields_.slope();
+    const auto& biomes = fields_.biome();
+    const auto& base_lights = fields_.base_light();
 
     std::vector<uint32_t> passable_indices;
     std::vector<uint32_t> water_indices;
+    std::vector<uint32_t> shallows_indices;
     std::vector<uint32_t> shore_indices;
     std::vector<uint32_t> land_indices;
     passable_indices.reserve(fields_.passable_cell_count());
@@ -227,6 +234,10 @@ void Simulation::spawn_initial_population() {
         const float z = elev[idx];
         if (z < sea_z - 1.0f) {
             water_indices.push_back(idx);
+            if (static_cast<BiomeType>(biomes[idx]) == BiomeType::ShallowsReef ||
+                base_lights[idx] >= 0.45f) {
+                shallows_indices.push_back(idx);
+            }
         }
         if (std::abs(z - sea_z) <= shore_band) {
             shore_indices.push_back(idx);
@@ -284,23 +295,25 @@ void Simulation::spawn_initial_population() {
     for (uint32_t i = 0; i < config_.initial_entities; ++i) {
         uint32_t arch_idx = 0;
         if (!is_aquatic_origin) {
+            // Bottom-heavy ecological trophic pyramid:
+            // 75% producers / grazers / omnivores, 10% scavengers, 15% predators & parasites.
             const uint32_t roll = rng.range_u32(20U);
-            if (roll < 3U) {
+            if (roll < 4U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticGrazer);
-            } else if (roll < 5U) {
-                arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticHunter);
             } else if (roll < 8U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::KelpAutotroph);
-            } else if (roll < 11U) {
-                arch_idx = static_cast<uint32_t>(ArchetypeKind::AmphibiousCrawler);
-            } else if (roll < 13U) {
-                arch_idx = static_cast<uint32_t>(ArchetypeKind::CoastalParasite);
-            } else if (roll < 16U) {
+            } else if (roll < 12U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::QuadrupedGrazer);
-            } else if (roll < 18U) {
+            } else if (roll < 15U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AmphibiousCrawler);
+            } else if (roll < 17U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::ArmoredScavenger);
+            } else if (roll == 17U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticHunter);
+            } else if (roll == 18U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::RaptorialPredator);
             } else {
-                arch_idx = static_cast<uint32_t>(ArchetypeKind::ArmoredScavenger);
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::CoastalParasite);
             }
         }
 
@@ -309,8 +322,15 @@ void Simulation::spawn_initial_population() {
 
         float px = rng.uniform_f32(margin, config_.world_width - margin);
         float py = rng.uniform_f32(margin, config_.world_height - margin);
-        if (is_aquatic_origin || at < 0.30f) {
-            (void)pick_from_bucket(water_indices, px, py);
+        const auto& sunlit_water = !shallows_indices.empty() ? shallows_indices : water_indices;
+        if (is_aquatic_origin) {
+            (void)pick_from_bucket(rng.chance(0.75f) ? sunlit_water : water_indices, px, py);
+        } else if (arch_idx == static_cast<uint32_t>(ArchetypeKind::KelpAutotroph)) {
+            (void)pick_from_bucket(sunlit_water, px, py);
+        } else if (arch_idx == static_cast<uint32_t>(ArchetypeKind::AquaticGrazer)) {
+            (void)pick_from_bucket(rng.chance(0.75f) ? sunlit_water : water_indices, px, py);
+        } else if (at < 0.30f) {
+            (void)pick_from_bucket(rng.chance(0.50f) ? sunlit_water : water_indices, px, py);
         } else if (at <= 0.65f) {
             (void)pick_from_bucket(shore_indices, px, py);
         } else {
@@ -353,11 +373,11 @@ void Simulation::spawn_initial_population() {
         );
         desc.drag_scale = config_.linear_drag;
         desc.use_traits_color = true;
-        desc.initial_energy_ratio = rng.uniform_f32(0.32f, 0.74f);
+        desc.initial_energy_ratio = rng.uniform_f32(0.48f, 0.82f);
         desc.biomass = 0.0f;
 
         PhysiologyTraits tr = chosen_g.traits;
-        tr.temp_preference = config_.base_temperature + rng.uniform_f32(-6.0f, 6.0f);
+        tr.temp_preference = fields_.sample_temperature(px, py) + rng.uniform_f32(-3.0f, 3.0f);
         tr.mating_preference = rng.uniform_f32(0.35f, 0.75f);
         tr.mutation_rate = rng.uniform_f32(0.05f, 0.12f);
         tr.base_r = std::clamp(tr.base_r + rng.uniform_f32(-0.08f, 0.08f), 0.0f, 1.0f);
@@ -796,9 +816,10 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     sensors[S_TOXIN] = std::min(5.0f, pool_.toxin_load[dense_idx] * 0.05f);
     sensors[S_SUN] = fields_.sample_sunlight(px, py);
     sensors[S_TEMP_DIFF] = (fields_.sample_temperature(px, py) - tr.temp_preference) * 0.05f;
-    sensors[S_NUTRIENT] = fields_.sample_nutrient(px, py);
-    sensors[S_PLANT] = fields_.sample_plant(px, py);
-    sensors[S_DETRITUS] = fields_.sample_detritus(px, py);
+    const float inv_area = 1.0f / fields_.cell_area_scale();
+    sensors[S_NUTRIENT] = fields_.sample_nutrient(px, py) * inv_area;
+    sensors[S_PLANT] = fields_.sample_plant(px, py) * inv_area;
+    sensors[S_DETRITUS] = fields_.sample_detritus(px, py) * inv_area;
 
     const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
     sensors[S_WATER_DEPTH] = std::clamp(fields_.sample_water_depth(px, py) / depth_scale, -2.0f, 2.0f);
@@ -893,12 +914,13 @@ void Simulation::phase1_parallel_compute() {
             const BodyBlueprint& bp_i = pool_.blueprint[i];
             const BodyState& body_i = pool_.body[i];
 
-            // 1. Sample 3D environmental fields (read-only).
+            // 1. Sample 3D environmental fields (read-only), normalized to areal density per 16x16 patch.
+            const float inv_area = 1.0f / fields_.cell_area_scale();
             const float sun = fields_.sample_sunlight(px, py);
             const float temp = fields_.sample_temperature(px, py);
-            const float nutr = fields_.sample_nutrient(px, py);
-            const float plant = fields_.sample_plant(px, py);
-            const float detr = fields_.sample_detritus(px, py);
+            const float nutr = fields_.sample_nutrient(px, py) * inv_area;
+            const float plant = fields_.sample_plant(px, py) * inv_area;
+            const float detr = fields_.sample_detritus(px, py) * inv_area;
             const float wdepth = fields_.sample_water_depth(px, py);
             const Vec2 flow = fields_.sample_flow(px, py);
             const float p0 = fields_.sample_pheromone(0, px, py);
@@ -1830,7 +1852,11 @@ void Simulation::phase2_ordered_commit() {
                                             pb.desc.traits = child_g.traits;
                                             pb.desc.use_traits_color = true;
                                             pb.desc.parent_id = primary_is_i ? pool_.id[i] : pool_.id[j];
-                                            pb.desc.energy = (share_i + share_j) * 0.92f;
+                                            const bool parent_auto =
+                                                (pool_.body[i].type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U) ||
+                                                (pool_.body[j].type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U);
+                                            const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
+                                            pb.desc.energy = std::max(2.0f, (share_i + share_j) * 0.78f - fix_cost);
                                             pb.desc.biomass = child_bio;
                                             pending_births_.push_back(pb);
                                         } else if (from_grid > 0.0f) {
@@ -2060,7 +2086,8 @@ void Simulation::phase2_ordered_commit() {
         const bool is_dormant = (pool_.flags[i] & kEntityFlagDormant) != 0U;
         const bool want_latch = clamp_finite(pool_.actuators[i].latch, 0.0f, 1.0f) > 0.5f;
         const uint8_t lcell = pool_.latch_local_cell[i];
-        const bool grip_valid = !is_dead && !is_dormant && want_latch &&
+        const bool dormant_breaks_latch = is_dormant && (lt == LatchType::Host);
+        const bool grip_valid = !is_dead && !dormant_breaks_latch && want_latch &&
                                 pool_.body[i].is_segment_grown(lcell) &&
                                 pool_.blueprint[i].segments[lcell].type == OrganType::Grip;
 
@@ -2170,6 +2197,28 @@ void Simulation::phase2_ordered_commit() {
     const float tile_h = fields_.cell_height();
     const float inv_tile_w = 1.0f / tile_w;
     const float inv_tile_h = 1.0f / tile_h;
+    const float inv_area_scale = 1.0f / fields_.cell_area_scale();
+
+    // Precompute per-cell living creature occupancy for physical canopy self-shading of autotrophs.
+    const size_t fg_cells = static_cast<size_t>(fields_.cell_count());
+    if (cell_occupancy_.size() != fg_cells) {
+        cell_occupancy_.assign(fg_cells, 0U);
+    } else {
+        std::fill(cell_occupancy_.begin(), cell_occupancy_.end(), 0U);
+    }
+    if (config_.enable_ecology && fg_cells > 0U) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if ((pool_.flags[i] & (kEntityFlagPendingDeath | kEntityFlagSpore)) != 0U) {
+                continue;
+            }
+            int cgx = 0, cgy = 0;
+            fields_.world_to_grid(pool_.x[i], pool_.y[i], cgx, cgy);
+            const size_t cidx = static_cast<size_t>(cgy) * static_cast<size_t>(grid_w) + static_cast<size_t>(cgx);
+            if (cell_occupancy_[cidx] < 65535U) {
+                ++cell_occupancy_[cidx];
+            }
+        }
+    }
 
     // Exact circle-vs-rock-tile-AABB overlap evaluator for multi-segment bodies (handles both
     // interior rock tiles and Bounded world walls in unwrapped coordinates without seam artifacts).
@@ -2646,8 +2695,8 @@ void Simulation::phase2_ordered_commit() {
                 const uint32_t ch = static_cast<uint32_t>(bp.segments[k].param % 3U);
                 const float req = clamp_finite(act.pheromone_emit[ch], 0.0f, 1.0f);
                 if (req > 0.01f) {
-                    const float emit_amt = req * 0.25f;
-                    const float cost = emit_amt * config_.pheromone_emit_cost;
+                    const float emit_amt = req * 15.0f * dt;
+                    const float cost = req * config_.pheromone_emit_cost * dt;
                     if (!config_.enable_ecology || pool_.energy[i] > cost + 0.25f) {
                         const Vec3 off = q_new.rotate_vec(b.poses[k].local_mid());
                         fields_.emit_pheromone(ch, nx + off.x, ny + off.y, emit_amt);
@@ -2675,8 +2724,10 @@ void Simulation::phase2_ordered_commit() {
                 }
             }
         } else {
-            // Basal upkeep scaled by segment composition + dormancy + thermoregulation + coloration + muscles.
-            const float upkeep_scale = b.total_upkeep / core_base_upkeep;
+            // Basal upkeep with Kleiber's Law allometric scaling (upkeep^0.75) so complex multi-limbed
+            // land/amphibious animals are not disproportionately penalized relative to tiny organisms.
+            const float raw_upkeep_ratio = std::max(0.1f, b.total_upkeep / core_base_upkeep);
+            const float upkeep_scale = std::pow(raw_upkeep_ratio, 0.75f);
             float basal = config_.basal_energy_burn * upkeep_scale;
             if (dormant) {
                 basal *= config_.dormancy_upkeep_scale;
@@ -2756,27 +2807,72 @@ void Simulation::phase2_ordered_commit() {
                 }
             }
 
-            // Photosynthesizer solar energy generation (scaled by local sunlight; 20% trickle when dormant).
+            // Photosynthesizer solar energy generation (scaled by local sunlight, 3x3 canopy self-shading,
+            // autotroph-carnivore diet trade-off, and local nutrient availability; 20% trickle when dormant)
+            // plus gradual strictly-conserved dissolved-nutrient uptake into biomass reserves.
             if (b.type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U) {
                 const float dorm_scale = dormant ? 0.20f : 1.0f;
+                const float photo_diet_eff = 1.0f - 0.75f * tr.diet;
                 for (uint32_t k = 0; k < bp.count; ++k) {
                     if (!b.is_segment_grown(k) || bp.segments[k].type != OrganType::Photosynthesizer) {
                         continue;
                     }
                     const Vec3 off = q_new.rotate_vec(b.poses[k].local_mid());
-                    const float cell_sun = fields_.sample_sunlight(nx + off.x, ny + off.y);
+                    const float px_seg = nx + off.x;
+                    const float py_seg = ny + off.y;
+                    const float cell_sun = fields_.sample_sunlight(px_seg, py_seg);
+                    int sgx = 0, sgy = 0;
+                    fields_.world_to_grid(px_seg, py_seg, sgx, sgy);
+                    uint32_t occ_3x3 = 0U;
+                    if (!cell_occupancy_.empty()) {
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ny_g = sgy + dy;
+                            if (bounded && (ny_g < 0 || ny_g >= grid_h)) {
+                                continue;
+                            }
+                            const int wy_g = bounded ? ny_g : ((ny_g % grid_h + grid_h) % grid_h);
+                            const size_t row_off = static_cast<size_t>(wy_g) * static_cast<size_t>(grid_w);
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int nx_g = sgx + dx;
+                                if (bounded && (nx_g < 0 || nx_g >= grid_w)) {
+                                    continue;
+                                }
+                                const int wx_g = bounded ? nx_g : ((nx_g % grid_w + grid_w) % grid_w);
+                                occ_3x3 += cell_occupancy_[row_off + static_cast<size_t>(wx_g)];
+                            }
+                        }
+                    }
+                    const float crowd_density = static_cast<float>(occ_3x3) * inv_area_scale;
+                    const float plant_density = fields_.sample_plant(px_seg, py_seg) * inv_area_scale;
+                    const float nutr_density = fields_.sample_nutrient(px_seg, py_seg) * inv_area_scale;
+                    const float canopy_shade = 1.0f / (
+                        1.0f + 0.65f * std::max(0.0f, crowd_density - 1.0f) + 0.35f * plant_density
+                    );
+                    const float nutr_boost = 0.25f + 0.75f * (nutr_density / (nutr_density + 0.25f));
+                    const float eff_sun = cell_sun * canopy_shade * nutr_boost * photo_diet_eff;
                     pool_.energy[i] = std::min(
                         pool_.max_energy[i],
-                        pool_.energy[i] + cell_sun * config_.photosynthesis_rate * dorm_scale * dt
+                        pool_.energy[i] + eff_sun * config_.photosynthesis_rate * dorm_scale * dt
                     );
+                    if (!dormant && cell_sun > 0.05f && pool_.biomass[i] < b.max_biomass) {
+                        const float room_bio = b.max_biomass - pool_.biomass[i];
+                        if (room_bio > 1e-6f) {
+                            const float uptake = fields_.consume_nutrient(
+                                px_seg, py_seg, std::min(room_bio, 0.06f * eff_sun * dt)
+                            );
+                            pool_.biomass[i] += uptake;
+                        }
+                    }
                 }
             }
 
             // Mouth grazing & scavenging (at Mouth world positions, tuned by diet trait).
             const float ingest_cmd = clamp_finite(act.ingest, 0.0f, 1.0f);
             if (!dormant && b.type_counts[static_cast<uint8_t>(OrganType::Mouth)] > 0U && ingest_cmd > 0.05f) {
-                const float herb_eff = 1.0f - 0.75f * tr.diet;
-                const float scav_eff = 0.25f + 0.75f * tr.diet;
+                const float herb_eff = 1.0f - 0.80f * tr.diet;
+                const float scav_eff = 0.20f + 0.80f * tr.diet;
+                const float herb_intake = 0.20f + 0.80f * herb_eff;
+                const float scav_intake = 0.20f + 0.80f * scav_eff;
                 for (uint32_t k = 0; k < bp.count; ++k) {
                     if (!b.is_segment_grown(k) || bp.segments[k].type != OrganType::Mouth) {
                         continue;
@@ -2788,33 +2884,59 @@ void Simulation::phase2_ordered_commit() {
                     const float mx = nx + off.x;
                     const float my = ny + off.y;
 
-                    const float eaten_p = fields_.graze_plant(mx, my, config_.graze_rate * ingest_cmd * herb_eff * dt);
-                    const float eaten_d = fields_.consume_detritus(mx, my, config_.graze_rate * ingest_cmd * scav_eff * dt);
+                    const float eaten_p = fields_.graze_plant(mx, my, config_.graze_rate * ingest_cmd * herb_intake * dt);
+                    const float eaten_d = fields_.consume_detritus(mx, my, config_.graze_rate * ingest_cmd * scav_intake * dt);
                     const float total_eaten = eaten_p + eaten_d;
                     if (total_eaten > 0.0f) {
                         const float gained_e = eaten_p * config_.energy_per_plant * herb_eff +
                                                eaten_d * config_.energy_per_detritus * scav_eff;
                         pool_.energy[i] = std::min(pool_.max_energy[i], pool_.energy[i] + gained_e);
-                        pool_.biomass[i] += total_eaten;
+                        // Assimilate 45% into body biomass; respire/mineralize 55% back to dissolved nutrients.
+                        const float assimilated = total_eaten * 0.45f;
+                        const float respired = total_eaten - assimilated;
+                        pool_.biomass[i] += assimilated;
+                        if (respired > 0.0f) {
+                            (void)fields_.deposit_nutrient(mx, my, respired);
+                        }
                     }
                 }
-            } else if (!dormant && b.grown_count == 1U &&
+            } else if (!dormant && (b.grown_count == 1U || b.grown_count < bp.count) &&
                        b.type_counts[static_cast<uint8_t>(OrganType::Mouth)] == 0U &&
                        b.type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] == 0U) {
-                // Newly germinated 1-segment zygote (or single-segment Core): minimal baseline grazing.
+                // Newly germinated zygote or immature juvenile that has not yet grown a Mouth/Photosynthesizer:
+                // diet-weighted baseline absorption so non-feeding early segments (Spike/Grip) do not starve
+                // without giving carnivore zygotes runaway free herbivory.
                 if (pool_.energy[i] < pool_.max_energy[i] || pool_.biomass[i] < b.max_biomass) {
-                    const float eaten = fields_.graze_plant(nx, ny, config_.graze_rate * dt);
-                    if (eaten > 0.0f) {
-                        pool_.energy[i] = std::min(pool_.max_energy[i], pool_.energy[i] + eaten * config_.energy_per_plant);
-                        pool_.biomass[i] += eaten;
+                    const float herb_eff = 1.0f - 0.85f * tr.diet;
+                    const float scav_eff = 0.15f + 0.85f * tr.diet;
+                    const float p_scale = (b.grown_count == 1U)
+                        ? (0.75f * herb_eff + 0.25f)
+                        : (0.40f * herb_eff + 0.10f);
+                    const float d_scale = (b.grown_count == 1U)
+                        ? (0.60f * scav_eff + 0.15f)
+                        : (0.50f * scav_eff + 0.10f);
+                    const float eaten_p = fields_.graze_plant(nx, ny, config_.graze_rate * p_scale * dt);
+                    const float eaten_d = fields_.consume_detritus(nx, ny, config_.graze_rate * d_scale * dt);
+                    const float total_eaten = eaten_p + eaten_d;
+                    if (total_eaten > 0.0f) {
+                        const float gained_e = eaten_p * config_.energy_per_plant * std::max(0.25f, herb_eff) +
+                                               eaten_d * config_.energy_per_detritus * std::max(0.25f, scav_eff);
+                        pool_.energy[i] = std::min(pool_.max_energy[i], pool_.energy[i] + gained_e);
+                        const float assimilated = total_eaten * 0.45f;
+                        const float respired = total_eaten - assimilated;
+                        pool_.biomass[i] += assimilated;
+                        if (respired > 0.0f) {
+                            (void)fields_.deposit_nutrient(nx, ny, respired);
+                        }
                     }
                 }
             }
 
-            // Strictly conservative excretion of excess biomass above body storage capacity.
+            // Strictly conservative mineralized excretion of excess biomass above body storage capacity
+            // returns to dissolved nutrients (never back to edible detritus, preventing coprophagy loops).
             if (pool_.biomass[i] > b.max_biomass) {
                 const float waste = pool_.biomass[i] - b.max_biomass;
-                if (fields_.deposit_detritus(nx, ny, waste)) {
+                if (fields_.deposit_nutrient(nx, ny, waste)) {
                     pool_.biomass[i] = b.max_biomass;
                 }
             }
@@ -2841,9 +2963,16 @@ void Simulation::phase2_ordered_commit() {
             pool_.hp[i] = std::clamp(total_hp_sum, 0.0f, pool_.max_hp[i]);
 
             // Segment-by-segment growth along genetic blueprint when surplus energy & matter are available.
+            // Lower threshold & energy cost for early juvenile buds (<= 2 segments) so newborns mature reliably.
+            const float eff_growth_ratio = (b.grown_count <= 2U)
+                ? std::min(tr.growth_energy_ratio, 0.45f)
+                : tr.growth_energy_ratio;
+            const float eff_growth_cost = (b.grown_count <= 2U)
+                ? (0.75f * config_.cell_growth_energy_cost)
+                : config_.cell_growth_energy_cost;
             if (!dormant && b.grown_count < bp.count &&
-                pool_.energy[i] >= pool_.max_energy[i] * tr.growth_energy_ratio &&
-                pool_.energy[i] > config_.cell_growth_energy_cost + 2.0f) {
+                pool_.energy[i] >= pool_.max_energy[i] * eff_growth_ratio &&
+                pool_.energy[i] > eff_growth_cost + 2.0f) {
                 const uint32_t next_k = find_next_growth_segment(b, bp);
                 if (next_k < kMaxBodySegments) {
                     const SegmentGene& ng = bp.segments[next_k];
@@ -2872,7 +3001,7 @@ void Simulation::phase2_ordered_commit() {
                                 const float got = fields_.consume_nutrient(nx, ny, deficit);
                                 pool_.biomass[i] += got;
                             }
-                            pool_.energy[i] -= config_.cell_growth_energy_cost;
+                            pool_.energy[i] -= eff_growth_cost;
                             b.grown_mask |= (1U << next_k);
                             b.segment_hp[next_k] = 0.5f * segment_max_hp(ng);
 
@@ -2985,7 +3114,10 @@ void Simulation::phase2_ordered_commit() {
                             pb.desc.traits = child_g.traits;
                             pb.desc.use_traits_color = true;
                             pb.desc.parent_id = pool_.id[i];
-                            pb.desc.energy = invested * 0.90f;
+                            const bool parent_auto =
+                                (b.type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U);
+                            const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
+                            pb.desc.energy = std::max(2.0f, invested * 0.72f - fix_cost);
                             pb.desc.biomass = child_bio;
                             pending_births_.push_back(pb);
                         } else if (from_grid > 0.0f) {
@@ -3075,7 +3207,7 @@ void Simulation::phase2_ordered_commit() {
                                 pb.desc.traits = spore_g.traits;
                                 pb.desc.use_traits_color = true;
                                 pb.desc.parent_id = pool_.id[i];
-                                pb.desc.energy = config_.spore_launch_energy * 0.85f;
+                                pb.desc.energy = config_.spore_launch_energy * 0.70f;
                                 pb.desc.biomass = total_spore_bio;
                                 pending_births_.push_back(pb);
                             } else if (from_grid > 0.0f) {
@@ -3128,6 +3260,12 @@ void Simulation::phase2_ordered_commit() {
             total_mutations_ += pb.mutation_events;
             const uint32_t idx = pool_.resolve_dense(sh);
             if (idx != EntityHandle::kInvalidSlot) {
+                // Newborn zygotes/spores start at 50% Core HP (matching newly grown segments) so
+                // offspring tissue energy strictly obeys thermodynamic conservation against biting.
+                pool_.body[idx].segment_hp[0] *= 0.50f;
+                pool_.body[idx].total_hp = pool_.body[idx].segment_hp[0];
+                pool_.hp[idx] = pool_.body[idx].total_hp;
+
                 const float terr_z = fields_.sample_height(pool_.x[idx], pool_.y[idx]);
                 const float clearance = compute_standing_clearance(pool_.blueprint[idx], pool_.body[idx]);
                 if (pool_.z[idx] < terr_z + clearance) {
@@ -3181,6 +3319,8 @@ void Simulation::run_abiogenesis_floor() {
     const auto& rocks = fields_.rock_mask();
     const auto& sun_arr = fields_.sunlight();
     const auto& nutr_arr = fields_.dissolved_nutrient();
+    const auto& detr_arr = fields_.detritus();
+    const auto& plant_arr = fields_.plant_biomass();
     const uint32_t gw = fields_.width();
     const uint32_t cell_cnt = fields_.cell_count();
     if (cell_cnt == 0U) {
@@ -3207,15 +3347,21 @@ void Simulation::run_abiogenesis_floor() {
 
         const float seed_bio = organ_spec(OrganType::Core).biomass_cost;
 
-        // Sample candidate grid cells to pick a sunlit, nutrient-rich passable zone.
+        // Sample candidate grid cells to pick a sunlit, matter-rich passable zone.
+        // Prefer dissolved nutrient, falling back to detritus + plant_biomass so mature worlds never deadlock.
         uint32_t best_cell = cell_cnt;
         float best_score = -1.0f;
         for (int attempt = 0; attempt < 32; ++attempt) {
             const uint32_t idx = abio_rng.range_u32(cell_cnt);
-            if (rocks[idx] != 0U || nutr_arr[idx] < seed_bio) {
+            if (rocks[idx] != 0U) {
                 continue;
             }
-            const float score = (0.15f + sun_arr[idx]) * nutr_arr[idx];
+            const float avail = nutr_arr[idx] + detr_arr[idx] + plant_arr[idx];
+            if (avail < seed_bio) {
+                continue;
+            }
+            const float weighted = nutr_arr[idx] + 0.5f * detr_arr[idx] + 0.25f * plant_arr[idx];
+            const float score = (0.15f + sun_arr[idx]) * weighted;
             if (score > best_score) {
                 best_score = score;
                 best_cell = idx;
@@ -3233,8 +3379,14 @@ void Simulation::run_abiogenesis_floor() {
             continue;
         }
 
-        // Strictly conserve matter: draw seed biomass directly from local dissolved nutrient.
-        const float drawn_bio = fields_.consume_nutrient(px, py, seed_bio);
+        // Strictly conserve matter: draw seed biomass from dissolved nutrient, then detritus, then plant.
+        float drawn_bio = fields_.consume_nutrient(px, py, seed_bio);
+        if (drawn_bio < seed_bio - 1e-6f) {
+            drawn_bio += fields_.consume_detritus(px, py, seed_bio - drawn_bio);
+        }
+        if (drawn_bio < seed_bio - 1e-6f) {
+            drawn_bio += fields_.graze_plant(px, py, seed_bio - drawn_bio);
+        }
         if (drawn_bio <= 1e-6f) {
             continue;
         }
