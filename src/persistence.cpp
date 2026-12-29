@@ -342,6 +342,9 @@ void write_traits(BinaryWriter& w, const PhysiologyTraits& t) {
     w.write_f32(t.parental_care);
     w.write_f32(t.pack_coordination);
     w.write_f32(t.sexual_dimorphism);
+    w.write_u8(t.pattern_type);
+    w.write_f32(t.pattern_scale);
+    w.write_f32(t.pattern_contrast);
 }
 
 bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
@@ -363,7 +366,10 @@ bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
            r.read_finite_f32(t.dominance_drive) &&
            r.read_finite_f32(t.parental_care) &&
            r.read_finite_f32(t.pack_coordination) &&
-           r.read_finite_f32(t.sexual_dimorphism);
+           r.read_finite_f32(t.sexual_dimorphism) &&
+           r.read_u8(t.pattern_type) && t.pattern_type < kSkinPatternTypeCount &&
+           r.read_finite_f32(t.pattern_scale) &&
+           r.read_finite_f32(t.pattern_contrast);
 }
 
 void write_brain(BinaryWriter& w, const BrainGenome& b) {
@@ -914,7 +920,10 @@ bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
            in_range(t.dominance_drive, 0.0f, 1.0f) &&
            in_range(t.parental_care, 0.0f, 1.0f) &&
            in_range(t.pack_coordination, 0.0f, 1.0f) &&
-           in_range(t.sexual_dimorphism, 0.0f, 1.0f);
+           in_range(t.sexual_dimorphism, 0.0f, 1.0f) &&
+           t.pattern_type < kSkinPatternTypeCount &&
+           in_range(t.pattern_scale, 0.15f, 1.0f) &&
+           in_range(t.pattern_contrast, 0.0f, 1.0f);
 }
 
 bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
@@ -1114,6 +1123,15 @@ struct WorldPersistenceAccess {
             w.write_u8(p.social_activity_flags[i]);
             w.write_u32(p.spar_partner[i].slot);
             w.write_u32(p.spar_partner[i].generation);
+
+            w.write_u16(p.stun_ticks[i]);
+            w.write_u16(p.web_ticks[i]);
+            w.write_f32(p.web_anchor_x[i]);
+            w.write_f32(p.web_anchor_y[i]);
+            w.write_f32(p.web_anchor_z[i]);
+            w.write_u16(p.vocal_cooldown[i]);
+            w.write_u16(p.launch_cooldown[i]);
+            w.write_u16(p.shock_cooldown[i]);
         }
 
         // 4. FieldGrid 3D state
@@ -1202,6 +1220,32 @@ struct WorldPersistenceAccess {
             w.write_u32(ev.family_id);
             w.write_u8(static_cast<uint8_t>(ev.kind));
             w.write_u8(ev.is_underwater);
+        }
+
+        // 8. WorldEffectPool state
+        const WorldEffectPool& we = sim.world_effects_;
+        w.write_u32(we.count_);
+        for (uint32_t i = 0; i < we.count_; ++i) {
+            w.write_u8(we.kind[i]);
+            w.write_u64(we.source_id[i]);
+            w.write_u32(we.source_species[i]);
+            w.write_u32(we.target_handle[i].slot);
+            w.write_u32(we.target_handle[i].generation);
+            w.write_f32(we.x[i]);
+            w.write_f32(we.y[i]);
+            w.write_f32(we.z[i]);
+            w.write_f32(we.vx[i]);
+            w.write_f32(we.vy[i]);
+            w.write_f32(we.vz[i]);
+            w.write_f32(we.radius[i]);
+            w.write_f32(we.max_radius[i]);
+            w.write_f32(we.color_r[i]);
+            w.write_f32(we.color_g[i]);
+            w.write_f32(we.color_b[i]);
+            w.write_f32(we.payload[i]);
+            w.write_u16(we.age_ticks[i]);
+            w.write_u16(we.max_age_ticks[i]);
+            w.write_u8(we.flags[i]);
         }
 
         return wrap_with_header(kWorldMagic, kWorldFormatVersion, w.buffer());
@@ -1483,6 +1527,16 @@ struct WorldPersistenceAccess {
                 !r.read_u32(p.spar_partner[i].generation)) {
                 return fail("Invalid entity social state in .ccworld");
             }
+            if (!r.read_u16(p.stun_ticks[i]) ||
+                !r.read_u16(p.web_ticks[i]) ||
+                !r.read_finite_f32(p.web_anchor_x[i]) ||
+                !r.read_finite_f32(p.web_anchor_y[i]) ||
+                !r.read_finite_f32(p.web_anchor_z[i]) ||
+                !r.read_u16(p.vocal_cooldown[i]) ||
+                !r.read_u16(p.launch_cooldown[i]) ||
+                !r.read_u16(p.shock_cooldown[i])) {
+                return fail("Invalid entity effect status/cooldown state in .ccworld");
+            }
             p.sex[i] = static_cast<BiologicalSex>(sex_raw);
             p.social_role[i] = static_cast<SocialRole>(role_raw);
         }
@@ -1709,6 +1763,43 @@ struct WorldPersistenceAccess {
             ac.events_[ac.count_++] = ev;
         }
         ac.rebuild_spatial_grid(cfg);
+
+        // 8. WorldEffectPool state
+        WorldEffectPool& we = sim->world_effects_;
+        we.clear();
+        uint32_t we_cnt = 0U;
+        if (!r.read_u32(we_cnt) || we_cnt > we.capacity_) {
+            return fail("Invalid WorldEffectPool count in .ccworld");
+        }
+        if (static_cast<uint64_t>(we_cnt) * 74ULL > static_cast<uint64_t>(r.remaining())) {
+            return fail("Truncated WorldEffectPool payload in .ccworld");
+        }
+        we.count_ = we_cnt;
+        for (uint32_t i = 0; i < we_cnt; ++i) {
+            if (!r.read_u8(we.kind[i]) || we.kind[i] >= kWorldEffectKindCount ||
+                !r.read_u64(we.source_id[i]) ||
+                !r.read_u32(we.source_species[i]) ||
+                !r.read_u32(we.target_handle[i].slot) ||
+                !r.read_u32(we.target_handle[i].generation) ||
+                !r.read_finite_f32(we.x[i]) ||
+                !r.read_finite_f32(we.y[i]) ||
+                !r.read_finite_f32(we.z[i]) ||
+                !r.read_finite_f32(we.vx[i]) ||
+                !r.read_finite_f32(we.vy[i]) ||
+                !r.read_finite_f32(we.vz[i]) ||
+                !r.read_finite_f32(we.radius[i]) || we.radius[i] <= 0.0f || we.radius[i] > 512.0f ||
+                !r.read_finite_f32(we.max_radius[i]) || we.max_radius[i] <= 0.0f || we.max_radius[i] > 512.0f ||
+                !r.read_finite_f32(we.color_r[i]) || we.color_r[i] < 0.0f || we.color_r[i] > 1.0f ||
+                !r.read_finite_f32(we.color_g[i]) || we.color_g[i] < 0.0f || we.color_g[i] > 1.0f ||
+                !r.read_finite_f32(we.color_b[i]) || we.color_b[i] < 0.0f || we.color_b[i] > 1.0f ||
+                !r.read_finite_f32(we.payload[i]) ||
+                !r.read_u16(we.age_ticks[i]) ||
+                !r.read_u16(we.max_age_ticks[i]) || we.max_age_ticks[i] == 0U ||
+                !r.read_u8(we.flags[i])) {
+                return fail("Invalid WorldEffect entry in .ccworld");
+            }
+        }
+        we.rebuild_ink_index();
 
         if (r.remaining() != 0U) {
             return fail("Unexpected trailing bytes in .ccworld payload");

@@ -148,6 +148,24 @@ void remove_segments_masked(BodyBlueprint& bp, uint32_t remove_mask) noexcept {
         g.cpg_phase = rng.uniform_f32(-kPi, kPi);
         g.cpg_mirror_phase = 0.0f;
         g.cpg_water_scale = rng.uniform_f32(0.25f, 0.55f);
+    } else if (g.type == OrganType::Crest) {
+        g.length = rng.uniform_f32(2.0f, 3.8f);
+        g.radius_x = rng.uniform_f32(1.1f, 2.0f);
+        g.radius_y = rng.uniform_f32(0.35f, 0.55f);
+        g.cpg_mirror_phase = kPi;
+        g.cpg_water_scale = 1.0f;
+    } else if (g.type == OrganType::VocalSac) {
+        g.length = rng.uniform_f32(1.6f, 2.6f);
+        g.radius_x = rng.uniform_f32(0.85f, 1.35f);
+        g.radius_y = rng.uniform_f32(0.80f, 1.25f);
+        g.cpg_mirror_phase = kPi;
+        g.cpg_water_scale = 1.0f;
+    } else if (g.type == OrganType::Ear) {
+        g.length = rng.uniform_f32(1.5f, 2.4f);
+        g.radius_x = rng.uniform_f32(0.45f, 0.85f);
+        g.radius_y = rng.uniform_f32(0.40f, 0.85f);
+        g.cpg_mirror_phase = kPi;
+        g.cpg_water_scale = 1.0f;
     } else if (g.type == OrganType::Muscle || rng.chance(0.35f)) {
         g.cpg_amp_pitch = rng.uniform_f32(0.0f, 0.55f);
         g.cpg_amp_yaw = rng.uniform_f32(-0.65f, 0.65f);
@@ -328,6 +346,9 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     hasher.mix_f32(t.parental_care);
     hasher.mix_f32(t.pack_coordination);
     hasher.mix_f32(t.sexual_dimorphism);
+    hasher.mix_u8(t.pattern_type);
+    hasher.mix_f32(t.pattern_scale);
+    hasher.mix_f32(t.pattern_contrast);
 
     hash_brain(genome.brain, hasher);
 }
@@ -614,6 +635,12 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     perturb(tr.parental_care, 0.07f);
     perturb(tr.pack_coordination, 0.07f);
     perturb(tr.sexual_dimorphism, 0.07f);
+    perturb(tr.pattern_scale, 0.08f);
+    perturb(tr.pattern_contrast, 0.09f);
+    if (rng.chance(std::min(0.65f, r * 0.55f))) {
+        tr.pattern_type = static_cast<uint8_t>(rng.range_u32(kSkinPatternTypeCount));
+        ++mutations;
+    }
 
     if (rng.chance(std::min(0.80f, r * 1.0f))) {
         tr.mutation_rate *= std::exp(rng.normal_f32() * 0.22f);
@@ -912,6 +939,9 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
     c.parental_care = mix(sa.parental_care, sb.parental_care);
     c.pack_coordination = mix(sa.pack_coordination, sb.pack_coordination);
     c.sexual_dimorphism = mix(sa.sexual_dimorphism, sb.sexual_dimorphism);
+    c.pattern_type = rng.chance(0.5f) ? sa.pattern_type : sb.pattern_type;
+    c.pattern_scale = mix(sa.pattern_scale, sb.pattern_scale);
+    c.pattern_contrast = mix(sa.pattern_contrast, sb.pattern_contrast);
     return sanitize_traits(c);
 }
 
@@ -1124,14 +1154,17 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
     const float d_care = std::abs(a.parental_care - b.parental_care);
     const float d_pack = std::abs(a.pack_coordination - b.pack_coordination);
     const float d_dim = std::abs(a.sexual_dimorphism - b.sexual_dimorphism);
+    const float d_pat = (a.pattern_type != b.pattern_type ? 0.55f : 0.0f) +
+                        0.25f * std::abs(a.pattern_contrast - b.pattern_contrast) +
+                        0.20f * std::abs(a.pattern_scale - b.pattern_scale);
 
     const float weighted =
-        0.17f * d_diet +
+        0.16f * d_diet +
         0.08f * d_tox +
         0.10f * d_temp +
-        0.17f * d_hab +
+        0.16f * d_hab +
         0.05f * d_buoy +
-        0.10f * d_col +
+        0.09f * d_col +
         0.03f * d_grow +
         0.05f * d_repro +
         0.03f * d_share +
@@ -1140,7 +1173,8 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
         0.04f * d_dom +
         0.03f * d_care +
         0.03f * d_pack +
-        0.03f * d_dim;
+        0.03f * d_dim +
+        0.03f * d_pat;
     return std::clamp(weighted, 0.0f, 1.5f);
 }
 

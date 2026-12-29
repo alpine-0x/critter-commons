@@ -40,7 +40,7 @@ cc::WorldConfig make_flat_land_cfg(uint32_t threads = 1) {
 }
 
 void test_wing_organ_and_shape_metrics() {
-    CC_CHECK_EQ(cc::kOrganTypeCount, 13U);
+    CC_CHECK_EQ(cc::kOrganTypeCount, 18U);
     CC_CHECK_EQ(cc::kArchetypeCount, 14U);
 
     const auto& wing_spec = cc::organ_spec(cc::OrganType::Wing);

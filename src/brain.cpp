@@ -879,6 +879,7 @@ BrainGenome make_aquatic_grazer_brain() noexcept {
     b.gate_syn(H2, O_PITCH_JUMP, -1.6f); // Dive back into deeper water if too shallow
     b.gate_syn(H0, O_SOCIAL_SIGNAL, 2.0f);
     b.gate_syn(H0, O_PHERO1, 1.8f);
+    b.gate_syn(H0, O_LAUNCH, 2.2f); // Cuttlefish escape ink cloud on fear/alarm
     b.gate_syn(H1, O_PHERO0, 1.4f);
 
     b.out_bias(O_SHARE_CARE, -0.6f);
@@ -1032,6 +1033,7 @@ BrainGenome make_amphibious_crawler_brain() noexcept {
     b.syn(H4, O_TURN, 1.1f);
     b.gate_syn(H2, O_TURN, 2.0f);
     b.syn(S_PITCH, O_PITCH_JUMP, -0.55f);
+    b.gate_syn(H3, O_VOCAL, 2.0f);
     b.gate_syn(H5, O_SHARE_CARE, 2.0f);
     b.add_standard_repro(-0.85f, -1.30f);
     return b.finish();
@@ -1078,6 +1080,7 @@ BrainGenome make_coastal_parasite_brain() noexcept {
     b.gate_syn(H2, O_LATCH, 2.4f);
     b.out_bias(O_LIMB_ACTION, -0.20f);
     b.gate_syn(H2, O_LIMB_ACTION, 2.0f);
+    b.gate_syn(H0, O_LAUNCH, 2.0f); // Silk/web snare to slow fleeing hosts
     b.syn(H4, O_TURN, 1.6f);
     b.gate_syn(H3, O_TURN, 2.0f);
     b.syn(S_THREAT_PITCH, O_PITCH_JUMP, 2.0f);
@@ -1141,6 +1144,7 @@ BrainGenome make_quadruped_grazer_brain() noexcept {
 
     b.gate_syn(H2, O_PITCH_JUMP, 1.6f); // Hop up out of water
     b.gate_syn(H0, O_SOCIAL_SIGNAL, 2.0f);
+    b.gate_syn(H0, O_VOCAL, 2.2f); // Herd alarm vocalization
     b.gate_syn(H0, O_PHERO1, 1.8f);
     b.gate_syn(H1, O_PHERO0, 1.4f);
     b.out_bias(O_SHARE_CARE, -0.6f);
@@ -1201,6 +1205,7 @@ BrainGenome make_raptorial_predator_brain() noexcept {
     b.syn(S_TOUCH_ENT, O_VENOM, 3.2f);
     b.out_bias(O_LIMB_ACTION, -0.25f);
     b.gate_syn(H4, O_LIMB_ACTION, 2.0f);
+    b.gate_syn(H4, O_LAUNCH, 2.2f); // Spit venom at close-range prey
     b.out_bias(O_PITCH_JUMP, -0.25f);
     b.gate_syn(H4, O_PITCH_JUMP, 1.8f); // Pounce only on close prey!
 
@@ -1309,6 +1314,11 @@ BrainGenome make_sky_glider_brain() noexcept {
 
     b.syn(H3, O_TURN, 1.5f);
     b.gate_syn(H2, O_PHERO0, 1.2f);
+    b.out_bias(O_DISPLAY, -0.35f);
+    b.syn(D_MATING, O_DISPLAY, 1.6f);
+    b.out_bias(O_VOCAL, -0.55f);
+    b.syn(D_MATING, O_VOCAL, 1.4f);
+    b.syn(D_SOCIAL, O_VOCAL, 1.1f);
     b.out_bias(O_SHARE_CARE, -0.6f);
     b.syn(S_ENERGY, O_SHARE_CARE, 2.2f);
     b.add_standard_repro(-0.85f, -1.25f);
@@ -1416,6 +1426,8 @@ BrainGenome make_hover_insect_brain() noexcept {
     b.gate_syn(H4, O_TURN, 2.2f);
     b.gate_syn(H0, O_SOCIAL_SIGNAL, 1.8f);
     b.gate_syn(H1, O_PHERO0, 1.4f);
+    b.out_bias(O_DISPLAY, -0.35f);
+    b.syn(D_MATING, O_DISPLAY, 1.6f);
     b.add_standard_repro(-0.75f, -0.95f);
     return b.finish();
 }
@@ -1472,6 +1484,7 @@ BrainGenome make_abyssal_serpent_brain() noexcept {
     b.gate_syn(H2, O_PITCH_JUMP, -1.6f);
     b.gate_syn(H4, O_GLOW, 1.4f);
     b.gate_syn(H4, O_DISPLAY, 1.2f);
+    b.gate_syn(H5, O_SHOCK, 2.4f); // Bio-electric stun pulse on close strike
     b.add_standard_repro(-0.90f, -1.35f);
     return b.finish();
 }
@@ -1518,6 +1531,9 @@ BrainGenome make_saltatorial_hopper_brain() noexcept {
     b.gate_syn(H0, O_PITCH_JUMP, 2.0f); // Synchronized leap only on prey/alarm!
     b.syn(H3, O_TURN, 1.5f);
     b.gate_syn(H2, O_TURN, 2.2f);
+    b.out_bias(O_VOCAL, -0.55f);
+    b.syn(D_MATING, O_VOCAL, 1.8f);
+    b.gate_syn(H0, O_VOCAL, 1.6f);
     b.add_standard_repro(-0.85f, -1.25f);
     return b.finish();
 }

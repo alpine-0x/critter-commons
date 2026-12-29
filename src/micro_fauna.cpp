@@ -293,7 +293,9 @@ void MicroFaunaPool::phase1_parallel_compute(
     const FieldGrid& fields,
     const WorldConfig& config,
     uint64_t tick,
-    ThreadPool* thread_pool
+    ThreadPool* thread_pool,
+    const MicroLure* lures,
+    uint32_t lure_count
 ) noexcept {
     if (count_ == 0U || !config.enable_micro_fauna) {
         return;
@@ -407,6 +409,32 @@ void MicroFaunaPool::phase1_parallel_compute(
                     steer_y += (h_yp - h_ym) * 2.5f;
                 }
 
+                // Bioluminescent Crest lure attraction in dim light
+                if (lures != nullptr && lure_count > 0U) {
+                    float best_lure_d2 = 1e30f;
+                    float ldx_best = 0.0f, ldy_best = 0.0f, lstr = 0.0f;
+                    for (uint32_t li = 0; li < lure_count; ++li) {
+                        const MicroLure& lu = lures[li];
+                        if (lu.underwater != 0U) {
+                            continue;
+                        }
+                        const float ldx = shortest_delta(px, lu.x, config.world_width, config.topology);
+                        const float ldy = shortest_delta(py, lu.y, config.world_height, config.topology);
+                        const float d2 = ldx * ldx + ldy * ldy;
+                        if (d2 > 1.0f && d2 < lu.radius * lu.radius && d2 < best_lure_d2) {
+                            best_lure_d2 = d2;
+                            ldx_best = ldx;
+                            ldy_best = ldy;
+                            lstr = lu.strength;
+                        }
+                    }
+                    if (lstr > 0.0f) {
+                        const float inv_ld = 1.0f / std::sqrt(best_lure_d2);
+                        steer_x += ldx_best * inv_ld * (14.0f * lstr);
+                        steer_y += ldy_best * inv_ld * (14.0f * lstr);
+                    }
+                }
+
                 const float cruise_spd = 18.0f;
                 const float fwd_x = std::cos(cur_yaw + jitter_ang * 0.25f);
                 const float fwd_y = std::sin(cur_yaw + jitter_ang * 0.25f);
@@ -487,6 +515,36 @@ void MicroFaunaPool::phase1_parallel_compute(
                     steer_y -= (h_yp - h_ym) * 3.0f;
                 }
 
+                // Deep-sea / dark-water bioluminescent Crest lure attraction for Zooplankton
+                float lure_z_bias = 0.0f;
+                if (lures != nullptr && lure_count > 0U) {
+                    float best_lure_d2 = 1e30f;
+                    float ldx_best = 0.0f, ldy_best = 0.0f, ldz_best = 0.0f, lstr = 0.0f;
+                    for (uint32_t li = 0; li < lure_count; ++li) {
+                        const MicroLure& lu = lures[li];
+                        if (lu.underwater == 0U) {
+                            continue;
+                        }
+                        const float ldx = shortest_delta(px, lu.x, config.world_width, config.topology);
+                        const float ldy = shortest_delta(py, lu.y, config.world_height, config.topology);
+                        const float ldz = lu.z - pz;
+                        const float d2 = ldx * ldx + ldy * ldy + ldz * ldz;
+                        if (d2 > 1.0f && d2 < lu.radius * lu.radius && d2 < best_lure_d2) {
+                            best_lure_d2 = d2;
+                            ldx_best = ldx;
+                            ldy_best = ldy;
+                            ldz_best = ldz;
+                            lstr = lu.strength;
+                        }
+                    }
+                    if (lstr > 0.0f) {
+                        const float inv_ld = 1.0f / std::sqrt(best_lure_d2);
+                        steer_x += ldx_best * inv_ld * (16.0f * lstr);
+                        steer_y += ldy_best * inv_ld * (16.0f * lstr);
+                        lure_z_bias = ldz_best * inv_ld * (9.0f * lstr);
+                    }
+                }
+
                 const float fwd_x = std::cos(cur_yaw + jitter_ang * 0.25f);
                 const float fwd_y = std::sin(cur_yaw + jitter_ang * 0.25f);
                 float tx = flow.x * 0.85f + fwd_x * 6.0f + steer_x;
@@ -506,7 +564,7 @@ void MicroFaunaPool::phase1_parallel_compute(
                 const float z_hi = std::max(z_lo + 0.5f, sea_z - 1.5f);
                 const float mig_frac = std::clamp(0.25f + 0.60f * sun + 0.10f * std::sin(ph), 0.10f, 0.92f);
                 const float target_z = z_lo + (z_hi - z_lo) * mig_frac;
-                nvz = std::clamp((target_z - pz) * 1.8f, -12.0f, 12.0f);
+                nvz = std::clamp((target_z - pz) * 1.8f + lure_z_bias, -12.0f, 12.0f);
                 if (nvx * nvx + nvy * nvy > 0.25f) {
                     nyaw = wrap_angle(std::atan2(nvy, nvx));
                 }

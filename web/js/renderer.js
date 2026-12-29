@@ -24,11 +24,19 @@ import {
 } from './math3d.js';
 import {
   createArmorPlateMesh,
+  createCrestFrillMesh,
+  createEarFinMesh,
+  createEffectRingMesh,
+  createElectrogenMesh,
   createEyeMesh,
   createFinFrondMesh,
   createKelpMesh,
   createMicroSwarmMesh,
+  createMouthJawMesh,
+  createNozzleMesh,
+  createPincerGripMesh,
   createRockMesh,
+  createSacBulbMesh,
   createShadowDiscMesh,
   createShrubMesh,
   createSphere,
@@ -37,7 +45,7 @@ import {
   createTreeMesh,
   createWingMesh,
 } from './meshes3d.js';
-import { FIELD_LAYER } from './protocol.js';
+import { FIELD_LAYER, WORLD_EFFECT_KIND } from './protocol.js';
 
 const QUALITY_PRESETS = {
   high:     { dprCap: 2.0, floraDensity: 1.00, waterGrid: 96, waterDetail: 1.0, showJoints: true,  showShadows: true,  floraDist: 2600 },
@@ -60,6 +68,11 @@ const ORGAN_TINT = [
   [0.90, 0.48, 0.92, 0.34], // 10 Grip
   [0.68, 0.94, 0.24, 0.42], // 11 SporeSac
   [0.78, 0.90, 0.98, 0.28], // 12 Wing
+  [0.96, 0.45, 0.72, 0.42], // 13 VocalSac
+  [0.98, 0.76, 0.20, 0.30], // 14 Ear
+  [0.66, 0.34, 0.96, 0.46], // 15 BioLauncher
+  [0.14, 0.88, 0.96, 0.50], // 16 Electrogen
+  [0.98, 0.44, 0.54, 0.44], // 17 Crest
 ];
 
 // ============================================================================
@@ -435,16 +448,18 @@ layout(location = 2) in vec2 a_uv;
 layout(location = 3) in vec4 a_instPosLen; // jx, jy, jz, length
 layout(location = 4) in vec4 a_instQuat;   // qx, qy, qz, qw
 layout(location = 5) in vec4 a_instRadHP;  // rx, ry, hpFrac, glow
-layout(location = 6) in vec4 a_instColor;  // r, g, b, flagsPacked
+layout(location = 6) in vec4 a_instColor;  // r, g, b, flagsPatternAnimPacked
 
 uniform mat4 u_viewProj;
+uniform float u_time;
+uniform int u_meshKind;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
 out vec2 v_uv;
 out vec3 v_color;
 out vec2 v_hpGlow; // hpFrac, glow
-flat out int v_flags;
+flat out int v_packed;
 
 vec3 qrot(vec4 q, vec3 v) {
   vec3 t = 2.0 * cross(q.xyz, v);
@@ -452,11 +467,57 @@ vec3 qrot(vec4 q, vec3 v) {
 }
 
 void main() {
+  int packed = int(a_instColor.a + 0.5);
+  float anim = float((packed >> 15) & 31) / 31.0;
+
+  vec3 pos = a_pos;
+  vec3 norm = a_normal;
+
+  // Bespoke shader-driven organ animations in unit local space before scaling
+  if (u_meshKind == 7) {
+    // Mouth mandible pair: upper (uv.y < 0.5) & lower (uv.y >= 0.5) hinge open & snap
+    float sideSign = a_uv.y < 0.5 ? 1.0 : -1.0;
+    float snapWave = 0.55 + 0.45 * sin(u_time * 11.0 + a_instPosLen.x * 0.2);
+    float jawAng = sideSign * (0.04 + 0.46 * anim * snapWave);
+    float ca = cos(jawAng), sa = sin(jawAng);
+    float px = pos.x - 0.05;
+    pos.x = 0.05 + px * ca - pos.z * sa;
+    pos.z = px * sa + pos.z * ca;
+    norm = vec3(norm.x * ca - norm.z * sa, norm.y, norm.x * sa + norm.z * ca);
+  } else if (u_meshKind == 8) {
+    // Grip pincers: left (uv.y < 0.4) & right (uv.y > 0.6) claws clamp shut when latched/acting
+    if (a_uv.y < 0.4 || a_uv.y > 0.6) {
+      float clawSign = a_uv.y < 0.5 ? 1.0 : -1.0;
+      float yawAng = clawSign * (0.28 * (1.0 - anim) - 0.26 * anim);
+      float ca = cos(yawAng), sa = sin(yawAng);
+      float px = pos.x - 0.16;
+      pos.x = 0.16 + px * ca - pos.y * sa;
+      pos.y = px * sa + pos.y * ca;
+      norm = vec3(norm.x * ca - norm.y * sa, norm.x * sa + norm.y * ca, norm.z);
+    }
+  } else if (u_meshKind == 9) {
+    // Organ sac bulb (Venom / SporeSac / Pheromone / VocalSac): radial breathing & vocal inflation
+    float breath = 0.06 * sin(u_time * 3.8 + a_instPosLen.y * 0.3);
+    float inflate = 1.0 + (breath + 0.58 * anim) * sin(clamp(a_uv.x, 0.0, 1.0) * 3.14159);
+    pos.yz *= inflate;
+  } else if (u_meshKind == 10) {
+    // Ornamental Crest frill: folds sleekly at rest, flares open dramatically via display actuator
+    float flareY = 0.28 + 1.02 * anim;
+    float flareZ = 0.45 + 0.80 * anim;
+    pos.y *= flareY;
+    pos.z = pos.z * flareZ + anim * 0.28 * a_uv.x;
+  } else if (u_meshKind == 12) {
+    // Electrogen capacitor ribs: high-frequency charge buzz when firing
+    if (anim > 0.3) {
+      pos.yz *= (1.0 + 0.12 * anim * sin(u_time * 36.0 + a_uv.x * 18.0));
+    }
+  }
+
   vec3 scale = vec3(max(a_instPosLen.w, 0.1), max(a_instRadHP.x, 0.1), max(a_instRadHP.y, 0.1));
-  vec3 localP = a_pos * scale;
+  vec3 localP = pos * scale;
   vec3 worldP = a_instPosLen.xyz + qrot(a_instQuat, localP);
 
-  vec3 scaledN = a_normal / max(scale, vec3(0.05));
+  vec3 scaledN = norm / max(scale, vec3(0.05));
   vec3 worldN = normalize(qrot(a_instQuat, scaledN));
 
   v_worldPos = worldP;
@@ -464,7 +525,7 @@ void main() {
   v_uv = a_uv;
   v_color = a_instColor.rgb;
   v_hpGlow = vec2(a_instRadHP.z, a_instRadHP.w);
-  v_flags = int(a_instColor.a + 0.5);
+  v_packed = packed;
 
   gl_Position = u_viewProj * vec4(worldP, 1.0);
 }
@@ -479,7 +540,7 @@ in vec3 v_normal;
 in vec2 v_uv;
 in vec3 v_color;
 in vec2 v_hpGlow;
-flat in int v_flags;
+flat in int v_packed;
 
 uniform vec3 u_camPos;
 uniform vec3 u_sunDir;
@@ -487,7 +548,8 @@ uniform vec3 u_sunColor;
 uniform vec3 u_skyColor;
 uniform vec3 u_horizonColor;
 uniform float u_seaZ;
-uniform int u_meshKind; // 0=body, 1=joint, 2=eye, 3=spike, 4=armor, 5=frond
+uniform float u_time;
+uniform int u_meshKind; // 0=body,1=joint,2=eye,3=spike,4=armor,5=frond,6=wing,7=mouth,8=grip,9=sac,10=crest,11=nozzle,12=electro,13=ear
 uniform vec2 u_fogStartEnd;
 
 out vec4 outColor;
@@ -501,22 +563,64 @@ void main() {
 
   float hpFrac = v_hpGlow.x;
   float glow = v_hpGlow.y;
-  int flags = v_flags;
+  int packed = v_packed;
+  int flags = packed & 127;
+  int patByte = (packed >> 7) & 255;
+  int pType = patByte & 7;
+  float pScale = float((patByte >> 3) & 3) / 3.0;
+  float pContrast = float((patByte >> 5) & 7) / 7.0;
+  float anim = float((packed >> 15) & 31) / 31.0;
   bool isDormant = (flags & 2) != 0;
   bool isSpore = (flags & 8) != 0;
   bool isSelected = (flags & 64) != 0;
+  bool isStunned = (packed & (1 << 20)) != 0;
+  bool isWebbed = (packed & (1 << 21)) != 0;
 
   vec3 base = v_color;
+  vec3 extraEmit = vec3(0.0);
 
-  // Organic per-mesh surface detail
+  // Organic per-mesh surface detail & genome-driven skin patterns
   float specPow = 24.0;
   float specStr = 0.25;
 
-  if (u_meshKind == 0) {
-    // Subtle dorsal/ventral countershading & organic band along limb
+  if (u_meshKind == 0 || u_meshKind == 1) {
+    // Subtle dorsal/ventral shading + procedural genome skin pattern
     float belly = smoothstep(-0.6, 0.5, N.z);
-    base = mix(base * 0.72, base * 1.12, belly);
-    base *= 0.92 + 0.14 * sin(v_uv.x * 3.14159);
+    if (pType == 1) {
+      // Countershaded: pale underside, deeper dorsal ridge
+      vec3 darkTop = base * (0.68 - 0.22 * pContrast);
+      vec3 lightBelly = mix(base * 1.15, vec3(0.92, 0.94, 0.90), 0.45 * pContrast);
+      base = mix(lightBelly, darkTop, belly);
+    } else {
+      base = mix(base * 0.76, base * 1.10, belly);
+    }
+    if (pType == 2 && pContrast > 0.05) {
+      // Warning Stripes: crisp aposematic alternating dark/vivid bands
+      float freq = 3.0 + pScale * 5.0;
+      float wave = sin((v_uv.x * freq + v_uv.y * 0.65) * 6.28318);
+      float band = smoothstep(-0.18, 0.18, wave);
+      vec3 darkBand = base * 0.14;
+      vec3 vividBand = min(vec3(1.0), base * 1.28 + vec3(0.10, 0.06, 0.0));
+      base = mix(base, mix(darkBand, vividBand, band), pContrast * 0.88);
+    } else if (pType == 3 && pContrast > 0.05) {
+      // Camo Spots: organic mottled amphibian/leopard patches
+      float freq = 5.0 + pScale * 7.0;
+      float s1 = sin(v_uv.x * freq * 3.14159) * cos(v_uv.y * freq * 6.28318);
+      float s2 = sin((v_uv.x * 1.3 + v_uv.y * 1.7) * freq * 4.2);
+      float spot = smoothstep(0.18, 0.52, 0.55 * s1 + 0.45 * s2);
+      base = mix(base, base * 0.48 + vec3(0.05, 0.06, 0.03), spot * pContrast * 0.82);
+    } else if (pType == 4 && pContrast > 0.05) {
+      // Bioluminescent Bands: velvety dark skin with pulsing glowing veins
+      float freq = 2.5 + pScale * 4.0;
+      float v0 = 0.5 + 0.5 * sin(v_uv.x * freq * 6.28318 - u_time * 2.2);
+      float v2 = v0 * v0;
+      float vein = v2 * v2;
+      float pulse = 0.65 + 0.35 * sin(u_time * 4.2 + v_uv.x * 6.28318);
+      base = mix(base, base * 0.52, 0.45 * pContrast);
+      vec3 bioCol = mix(base * 1.5, vec3(0.20, 0.92, 1.0), 0.55);
+      extraEmit += bioCol * vein * pContrast * pulse * 0.95;
+    }
+    base *= 0.93 + 0.12 * sin(v_uv.x * 3.14159);
   } else if (u_meshKind == 2) {
     // Eye: crisp sclera + dark glossy pupil at forward pole (v_uv.x near 0)
     float pupil = 1.0 - smoothstep(0.18, 0.32, v_uv.x);
@@ -547,6 +651,56 @@ void main() {
     base *= 0.92 + 0.12 * feather * v_uv.y;
     specPow = 36.0;
     specStr = 0.32;
+  } else if (u_meshKind == 7) {
+    // Mouth Jaws: chitinous jaw base transitioning to pale ivory tooth/beak edge
+    base = mix(base * 0.88, vec3(0.96, 0.92, 0.82), smoothstep(0.45, 0.95, v_uv.x));
+    specPow = 52.0;
+    specStr = 0.58;
+  } else if (u_meshKind == 8) {
+    // Grip Pincers: dark armored chitin claws with bright gripping tips
+    base = mix(base * 0.68, base * 1.15 + vec3(0.12, 0.06, 0.12), smoothstep(0.40, 0.95, v_uv.x));
+    specPow = 56.0;
+    specStr = 0.62;
+  } else if (u_meshKind == 9) {
+    // Translucent Pulsing Organ Sac (Venom / SporeSac / Pheromone / VocalSac)
+    float fresBase = 1.0 - max(dot(N, V), 0.0);
+    float fres = fresBase * fresBase;
+    float pulse = 0.5 + 0.5 * sin(u_time * 5.0 + v_uv.x * 6.28318);
+    base = mix(base * 0.95, base * 1.38 + vec3(0.15), fres * 0.55 + anim * 0.35);
+    extraEmit += base * (0.22 + 0.65 * anim) * (0.7 + 0.3 * pulse);
+    specPow = 72.0;
+    specStr = 0.72;
+  } else if (u_meshKind == 10) {
+    // Ornamental Crest Frill: scalloped iridescent display fan + bioluminescent rim
+    float rib = 0.5 + 0.5 * sin(v_uv.y * 50.265);
+    float edge = smoothstep(0.55, 0.98, v_uv.x);
+    vec3 iridesc = mix(base, vec3(1.0, 0.78, 0.35), edge * 0.55);
+    base = mix(base * 0.82, iridesc * 1.25, 0.45 + 0.55 * rib);
+    extraEmit += iridesc * edge * (0.25 + 0.95 * anim + 0.65 * glow);
+    specPow = 42.0;
+    specStr = 0.45;
+  } else if (u_meshKind == 11) {
+    // BioLauncher Nozzle: armored dark siphon barrel with glowing muzzle rim
+    float muzzle = smoothstep(0.75, 0.98, v_uv.x);
+    base = mix(base * 0.72, vec3(0.55, 0.95, 0.45), muzzle * (0.35 + 0.55 * anim));
+    extraEmit += base * muzzle * (0.25 + 0.65 * anim);
+    specPow = 48.0;
+    specStr = 0.52;
+  } else if (u_meshKind == 12) {
+    // Electrogen Capacitor Plates: metallic slate ridges + pulsing electric cyan veins
+    float rg = 0.5 + 0.5 * sin(v_uv.x * 22.0 - u_time * 8.0);
+    float ribGlow = rg * rg * rg;
+    vec3 elecCol = vec3(0.18, 0.92, 1.0);
+    base = mix(base * 0.65, elecCol, ribGlow * (0.35 + 0.55 * anim));
+    extraEmit += elecCol * ribGlow * (0.30 + 1.20 * anim);
+    specPow = 70.0;
+    specStr = 0.75;
+  } else if (u_meshKind == 13) {
+    // Ear Pinna / Lateral-line fin: delicate warm translucent dish
+    float rimThin = smoothstep(0.35, 0.95, v_uv.x);
+    base = mix(base * 0.92, base * 1.22 + vec3(0.08, 0.05, 0.02), rimThin * 0.45);
+    specPow = 28.0;
+    specStr = 0.30;
   }
 
   // Damage & Dormancy / Spore visual indicators
@@ -560,6 +714,15 @@ void main() {
   }
   if (isSpore) {
     glow = max(glow, 0.45);
+  }
+  if (isWebbed) {
+    float webStrand = smoothstep(0.45, 0.85, sin((v_uv.x * 18.0 + v_uv.y * 12.0)) * cos((v_uv.x * 11.0 - v_uv.y * 16.0)));
+    base = mix(base, vec3(0.92, 0.96, 1.0), 0.32 + 0.45 * webStrand);
+  }
+  if (isStunned) {
+    float a0 = max(0.0, sin(v_uv.x * 34.0 + u_time * 28.0) * cos(v_uv.y * 26.0 - u_time * 22.0));
+    float arc = a0 * a0 * a0;
+    extraEmit += vec3(0.35, 0.95, 1.0) * (0.35 + 1.45 * arc);
   }
 
   // Soft organic wrap lighting + hemisphere bounce + specular + rim
@@ -576,7 +739,7 @@ void main() {
 
   vec3 lit = base * (hemi + u_sunColor * (ndl * 0.95)) + u_sunColor * spec;
   lit += base * rim * 0.25;
-  lit += base * glow * 1.15;
+  lit += base * glow * 1.15 + extraEmit;
 
   if (isSelected) {
     lit += vec3(0.22, 0.75, 1.0) * (0.35 + 0.55 * rim);
@@ -726,6 +889,91 @@ void main() {
   float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
   lit = mix(lit, u_horizonColor, fogT * fogT);
   outColor = vec4(lit, 1.0);
+}
+`;
+
+// Translucent 3D World Effect Shader (Ink clouds, Silk/Venom projectiles, Acoustic/Electric wave rings)
+const EFFECT_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 3) in vec4 a_efPosRad;   // cx, cy, cz, radius
+layout(location = 4) in vec4 a_efColAlpha; // r, g, b, alphaKindPacked
+
+uniform mat4 u_viewProj;
+uniform float u_time;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out vec3 v_color;
+out float v_alpha;
+flat out int v_kind;
+
+void main() {
+  float rad = max(a_efPosRad.w, 0.5);
+  int efKind = int(floor(a_efColAlpha.w));
+  float alpha = fract(a_efColAlpha.w);
+  vec3 p = a_pos;
+  if (efKind == 2) {
+    // Organic billowing displacement on ink clouds
+    float billow = 1.0 + 0.14 * sin(a_pos.x * 5.0 + u_time * 2.2) * cos(a_pos.y * 5.0 - u_time * 1.7)
+                       + 0.10 * sin(a_pos.z * 6.0 + u_time * 2.8);
+    p *= billow;
+  }
+  vec3 wp = a_efPosRad.xyz + p * rad;
+  v_worldPos = wp;
+  v_normal = normalize(a_normal);
+  v_color = a_efColAlpha.rgb;
+  v_alpha = alpha;
+  v_kind = efKind;
+  gl_Position = u_viewProj * vec4(wp, 1.0);
+}
+`;
+
+const EFFECT_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec3 v_worldPos;
+in vec3 v_normal;
+in vec3 v_color;
+in float v_alpha;
+flat in int v_kind;
+
+uniform vec3 u_camPos;
+uniform vec3 u_horizonColor;
+uniform vec2 u_fogStartEnd;
+
+out vec4 outColor;
+
+void main() {
+  vec3 N = normalize(v_normal);
+  vec3 toCam = u_camPos - v_worldPos;
+  float toCamLen = length(toCam);
+  vec3 V = toCamLen > 1e-5 ? (toCam / toCamLen) : vec3(0.0, 0.0, 1.0);
+  float ndv = abs(dot(N, V));
+  vec3 col = v_color;
+  float a = v_alpha;
+
+  if (v_kind == 2) {
+    // Ink/Smoke cloud: dense smoky core with soft billowing rim
+    float softEdge = pow(max(1e-4, ndv), 0.65);
+    col = mix(col * 0.55, col * 1.25 + vec3(0.06, 0.05, 0.12), 1.0 - softEdge);
+    a *= (0.28 + 0.62 * softEdge);
+  } else if (v_kind == 4 || v_kind == 5) {
+    // Luminous AcousticRing or ElectricPulse shockwave ring
+    float glow = 0.65 + 0.55 * (1.0 - ndv);
+    col *= glow * 1.35;
+  } else {
+    // SilkProjectile / VenomGlobule glowing bio-bolt
+    col = col * (0.85 + 0.65 * (1.0 - ndv));
+  }
+
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  col = mix(col, u_horizonColor, fogT * fogT);
+  outColor = vec4(col, clamp(a * (1.0 - fogT * 0.8), 0.0, 0.92));
 }
 `;
 
@@ -1167,6 +1415,7 @@ export class WorldRenderer {
     this.floraProg = linkProgram(gl, FLORA_VS, FLORA_FS);
     this.microProg = linkProgram(gl, MICRO_VS, MICRO_FS);
     this.macroProg = linkProgram(gl, MACRO_VS, MACRO_FS);
+    this.effectProg = linkProgram(gl, EFFECT_VS, EFFECT_FS);
 
     this.uTerrain = this._getUniforms(this.terrainProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
@@ -1178,7 +1427,7 @@ export class WorldRenderer {
     ]);
     this.uCreature = this._getUniforms(this.creatureProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
-      'u_seaZ', 'u_meshKind', 'u_fogStartEnd',
+      'u_seaZ', 'u_time', 'u_meshKind', 'u_fogStartEnd',
     ]);
     this.uShadow = this._getUniforms(this.shadowProg, ['u_viewProj']);
     this.uFlora = this._getUniforms(this.floraProg, [
@@ -1193,6 +1442,9 @@ export class WorldRenderer {
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
       'u_seaZ', 'u_fogStartEnd',
     ]);
+    this.uEffect = this._getUniforms(this.effectProg, [
+      'u_viewProj', 'u_camPos', 'u_horizonColor', 'u_time', 'u_fogStartEnd',
+    ]);
 
     const creatureAttribs = [
       { loc: 3, size: 4, offset: 0 },
@@ -1206,8 +1458,23 @@ export class WorldRenderer {
       eye:    createInstancedBucket(gl, createEyeMesh(),             2048, 16, creatureAttribs),
       spike:  createInstancedBucket(gl, createSpikeMesh(8, 5),       2048, 16, creatureAttribs),
       armor:  createInstancedBucket(gl, createArmorPlateMesh(),      2048, 16, creatureAttribs),
-      frond:  createInstancedBucket(gl, createFinFrondMesh(),        2048, 16, creatureAttribs),
-      wing:   createInstancedBucket(gl, createWingMesh(),            2048, 16, creatureAttribs),
+      frond:        createInstancedBucket(gl, createFinFrondMesh(),        2048, 16, creatureAttribs),
+      wing:         createInstancedBucket(gl, createWingMesh(),            2048, 16, creatureAttribs),
+      mouth:        createInstancedBucket(gl, createMouthJawMesh(),        2048, 16, creatureAttribs),
+      grip:         createInstancedBucket(gl, createPincerGripMesh(),      1024, 16, creatureAttribs),
+      sac:          createInstancedBucket(gl, createSacBulbMesh(),         2048, 16, creatureAttribs),
+      crest:        createInstancedBucket(gl, createCrestFrillMesh(),      1024, 16, creatureAttribs),
+      nozzle:       createInstancedBucket(gl, createNozzleMesh(),          1024, 16, creatureAttribs),
+      electro:      createInstancedBucket(gl, createElectrogenMesh(),      1024, 16, creatureAttribs),
+      ear:          createInstancedBucket(gl, createEarFinMesh(),          2048, 16, creatureAttribs),
+      effectSphere: createInstancedBucket(gl, createSphere(12, 8, 0.0),    512, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      effectRing:   createInstancedBucket(gl, createEffectRingMesh(24, 6), 512, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
       micro:  createInstancedBucket(gl, createMicroSwarmMesh(),      2048, 8, [
         { loc: 3, size: 4, offset: 0 },
         { loc: 4, size: 4, offset: 4 },
@@ -2062,16 +2329,24 @@ export class WorldRenderer {
     gl.uniform3fv(this.uCreature.u_skyColor, skyColor);
     gl.uniform3fv(this.uCreature.u_horizonColor, horizonColor);
     gl.uniform1f(this.uCreature.u_seaZ, world.seaZ);
+    gl.uniform1f(this.uCreature.u_time, timeSec);
     gl.uniform2f(this.uCreature.u_fogStartEnd, fogStart, fogEnd);
 
     const creaturePasses = [
-      { bucket: this.buckets.body,  kind: 0, cull: true },
-      { bucket: this.buckets.joint, kind: 1, cull: true },
-      { bucket: this.buckets.eye,   kind: 2, cull: true },
-      { bucket: this.buckets.spike, kind: 3, cull: true },
-      { bucket: this.buckets.armor, kind: 4, cull: true },
-      { bucket: this.buckets.frond, kind: 5, cull: false },
-      { bucket: this.buckets.wing,  kind: 6, cull: false },
+      { bucket: this.buckets.body,    kind: 0,  cull: true },
+      { bucket: this.buckets.joint,   kind: 1,  cull: true },
+      { bucket: this.buckets.eye,     kind: 2,  cull: true },
+      { bucket: this.buckets.spike,   kind: 3,  cull: true },
+      { bucket: this.buckets.armor,   kind: 4,  cull: true },
+      { bucket: this.buckets.frond,   kind: 5,  cull: false },
+      { bucket: this.buckets.wing,    kind: 6,  cull: false },
+      { bucket: this.buckets.mouth,   kind: 7,  cull: true },
+      { bucket: this.buckets.grip,    kind: 8,  cull: true },
+      { bucket: this.buckets.sac,     kind: 9,  cull: true },
+      { bucket: this.buckets.crest,   kind: 10, cull: false },
+      { bucket: this.buckets.nozzle,  kind: 11, cull: false },
+      { bucket: this.buckets.electro, kind: 12, cull: true },
+      { bucket: this.buckets.ear,     kind: 13, cull: false },
     ];
     for (const cp of creaturePasses) {
       if (cp.bucket.count === 0) continue;
@@ -2131,6 +2406,31 @@ export class WorldRenderer {
       gl.bindVertexArray(this.waterVao);
       gl.drawElements(gl.TRIANGLES, this.waterIndexCount, gl.UNSIGNED_INT, 0);
       drawCalls++;
+
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
+    }
+
+    // ------------------------------------------------------------------------
+    // PASS 5: Translucent 3D World Effects (Ink clouds, Projectiles, Vocal/Shock Rings)
+    // ------------------------------------------------------------------------
+    this._populateEffectBuckets(state);
+    if (this.buckets.effectSphere.count > 0 || this.buckets.effectRing.count > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE);
+
+      gl.useProgram(this.effectProg);
+      gl.uniformMatrix4fv(this.uEffect.u_viewProj, false, this.viewProj);
+      gl.uniform3fv(this.uEffect.u_camPos, this.camera.eye);
+      gl.uniform3fv(this.uEffect.u_horizonColor, horizonColor);
+      gl.uniform1f(this.uEffect.u_time, timeSec);
+      gl.uniform2f(this.uEffect.u_fogStartEnd, fogStart, fogEnd);
+
+      drawCalls += this._drawInstancedBucket(this.buckets.effectSphere);
+      drawCalls += this._drawInstancedBucket(this.buckets.effectRing);
 
       gl.depthMask(true);
       gl.disable(gl.BLEND);
@@ -2317,6 +2617,13 @@ export class WorldRenderer {
     const bArmor = this.buckets.armor;
     const bFrond = this.buckets.frond;
     const bWing = this.buckets.wing;
+    const bMouth = this.buckets.mouth;
+    const bGrip = this.buckets.grip;
+    const bSac = this.buckets.sac;
+    const bCrest = this.buckets.crest;
+    const bNozzle = this.buckets.nozzle;
+    const bElectro = this.buckets.electro;
+    const bEar = this.buckets.ear;
     const bShadow = this.buckets.shadow;
 
     bBody.count = 0;
@@ -2326,6 +2633,13 @@ export class WorldRenderer {
     bArmor.count = 0;
     bFrond.count = 0;
     bWing.count = 0;
+    bMouth.count = 0;
+    bGrip.count = 0;
+    bSac.count = 0;
+    bCrest.count = 0;
+    bNozzle.count = 0;
+    bElectro.count = 0;
+    bEar.count = 0;
     bShadow.count = 0;
 
     const world = state.world;
@@ -2377,7 +2691,11 @@ export class WorldRenderer {
       const dyCam = y - camY;
       const dzCam = z - camZ;
       const camDistSq = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
-      const flagsPacked = (ent.flags & 63) | (isSelected ? 64 : 0);
+      const baseFlags = (ent.flags & 63) | (isSelected ? 64 : 0);
+      const patByte = (ent.patternByte || 0) & 255;
+      const efFlags = ent.effectFlags || 0;
+      const statusBits = (efFlags & 3) << 20;
+      const flagsPackedBase = baseFlags | (patByte << 7) | statusBits;
       const isAlpha = ent.socialRole === 4;
       const alphaScale = isAlpha ? 1.06 : 1.0;
 
@@ -2392,7 +2710,7 @@ export class WorldRenderer {
         pushCreatureInstance(
           gl, bBody,
           x - fwd[0] * (sLen * 0.5), y - fwd[1] * (sLen * 0.5), z - fwd[2] * (sLen * 0.5),
-          sLen, qCore, sRx, sRy, ent.hp, ent.glow, ent.r, ent.g, ent.b, flagsPacked
+          sLen, qCore, sRx, sRy, ent.hp, ent.glow, ent.r, ent.g, ent.b, flagsPackedBase
         );
         continue;
       }
@@ -2436,10 +2754,33 @@ export class WorldRenderer {
           sb = lerp(sb, 0.24, 0.22);
         }
         const hp = seg.hp;
-        const glow = ent.glow + (ot === 9 ? 0.15 : 0) + (isAlpha && k === 0 ? 0.12 : 0);
+        const glow = ent.glow + (ot === 9 || ot === 16 ? 0.16 : 0) +
+                     (ot === 17 ? (ent.display || 0) * 0.35 : 0) +
+                     (isAlpha && k === 0 ? 0.12 : 0);
         const sLen = seg.length * (k === 0 ? alphaScale : 1.0);
         const sRx = seg.rx * alphaScale;
         const sRy = seg.ry * alphaScale;
+
+        // Per-organ shader animation value quantized into bits 15..19 [0..31]
+        let animVal = 0.0;
+        if (ot === 1) {
+          animVal = Math.max(ent.ingest || 0, Math.abs(ent.limbAction || 0));
+        } else if (ot === 10) {
+          const latchType = (ent.flags >> 4) & 3;
+          animVal = latchType > 0 ? 1.0 : Math.max(0.0, ent.limbAction || 0);
+        } else if (ot === 13) {
+          animVal = ent.vocal || 0;
+        } else if (ot === 8 || ot === 9 || ot === 11) {
+          animVal = Math.min(1.0, 0.22 + 0.45 * (ent.glow || 0));
+        } else if (ot === 17) {
+          animVal = ent.display || 0;
+        } else if (ot === 15) {
+          animVal = (efFlags & 8) !== 0 ? 1.0 : 0.12;
+        } else if (ot === 16) {
+          animVal = (efFlags & 4) !== 0 ? 1.0 : 0.16;
+        }
+        const animQ = Math.max(0, Math.min(31, Math.round(animVal * 31)));
+        const flagsPacked = flagsPackedBase | (animQ << 15);
 
         if (ot === 5) {
           // Eye: stalk + glossy spherical eyeball seated at stalk tip
@@ -2452,6 +2793,9 @@ export class WorldRenderer {
             jx + fwd[0] * eyeOff, jy + fwd[1] * eyeOff, jz + fwd[2] * eyeOff,
             eyeR, q, eyeR, eyeR, hp, glow, 0.96, 0.98, 1.0, flagsPacked
           );
+        } else if (ot === 1) {
+          // Mouth: articulated snapping mandible jaws
+          pushCreatureInstance(gl, bMouth, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
         } else if (ot === 2) {
           // Spike / Claw
           pushCreatureInstance(gl, bSpike, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
@@ -2461,9 +2805,27 @@ export class WorldRenderer {
         } else if (ot === 6) {
           // Photosynthesizer Solar Frond
           pushCreatureInstance(gl, bFrond, jx, jy, jz, sLen, q, sRx * 1.15, sRy * 1.05, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 10) {
+          // Grip: clamping twin-claw pincer / suction pad
+          pushCreatureInstance(gl, bGrip, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 8 || ot === 9 || ot === 11 || ot === 13) {
+          // Pulsing organ sac bulb (Venom, PheromoneGland, SporeSac, inflating VocalSac)
+          pushCreatureInstance(gl, bSac, jx, jy, jz, sLen, q, sRx * 1.05, sRy * 1.05, hp, glow, sr, sg, sb, flagsPacked);
         } else if (ot === 12) {
           // Wing Airfoil Membrane
           pushCreatureInstance(gl, bWing, jx, jy, jz, sLen, q, sRx * 1.12, sRy * 1.05, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 14) {
+          // Ear: cupped acoustic pinna / lateral-line sensory fin
+          pushCreatureInstance(gl, bEar, jx, jy, jz, sLen, q, sRx * 1.10, sRy * 1.10, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 15) {
+          // BioLauncher: armored tapered siphon / bio-nozzle
+          pushCreatureInstance(gl, bNozzle, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 16) {
+          // Electrogen: ridged bio-electric capacitor plate
+          pushCreatureInstance(gl, bElectro, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 17) {
+          // Crest: fanned ornamental display frill / deep-sea lure
+          pushCreatureInstance(gl, bCrest, jx, jy, jz, sLen, q, sRx * 1.15, sRy * 1.10, hp, glow, sr, sg, sb, flagsPacked);
         } else {
           // Organic tapered limb/torso segment (vertical fins roll 90 deg around +X to align wide blade with ry)
           const isHorizFin = k > 0 && seg.rx > seg.ry * 1.65 && ot === 4;
@@ -2482,7 +2844,7 @@ export class WorldRenderer {
         if (emitJoints && k > 0 && ot !== 5) {
           const jr = Math.min(seg.rx, seg.ry) * 0.86;
           if (jr > 0.35) {
-            pushCreatureInstance(gl, bJoint, jx, jy, jz, jr, q, jr, jr, hp, glow, sr * 0.92, sg * 0.92, sb * 0.92, flagsPacked);
+            pushCreatureInstance(gl, bJoint, jx, jy, jz, jr, q, jr, jr, hp, glow, sr * 0.92, sg * 0.92, sb * 0.92, flagsPackedBase);
           }
         }
       }
@@ -2525,6 +2887,48 @@ export class WorldRenderer {
       ++out;
     }
     bMicro.count = out;
+  }
+
+  _populateEffectBuckets(state) {
+    const gl = this.gl;
+    const bSph = this.buckets.effectSphere;
+    const bRing = this.buckets.effectRing;
+    bSph.count = 0;
+    bRing.count = 0;
+    const effects = state.worldEffects;
+    if (!effects || effects.length === 0) return;
+
+    const pushEf = (bucket, x, y, z, rad, r, g, b, alpha, kind) => {
+      const idx = bucket.count;
+      if (idx >= bucket.capacity) ensureBucketCapacity(gl, bucket, idx + 64);
+      const o = idx * 8;
+      const d = bucket.data;
+      d[o]     = x;
+      d[o + 1] = y;
+      d[o + 2] = z;
+      d[o + 3] = rad;
+      d[o + 4] = r;
+      d[o + 5] = g;
+      d[o + 6] = b;
+      d[o + 7] = kind + clamp(alpha, 0.02, 0.96);
+      bucket.count = idx + 1;
+    };
+
+    for (let i = 0; i < effects.length; ++i) {
+      const ef = effects[i];
+      if (!this._inFrustum(ef.x, ef.y, ef.z, Math.max(ef.radius * 1.4, 8.0))) continue;
+      const fade = 1.0 - ef.ageFrac;
+      if (ef.kind === WORLD_EFFECT_KIND.INK_CLOUD) {
+        const alpha = Math.min(0.82, fade * 1.15);
+        pushEf(bSph, ef.x, ef.y, ef.z, ef.radius, ef.r, ef.g, ef.b, alpha, ef.kind);
+      } else if (ef.kind === WORLD_EFFECT_KIND.SILK_PROJECTILE || ef.kind === WORLD_EFFECT_KIND.VENOM_GLOBULE) {
+        pushEf(bSph, ef.x, ef.y, ef.z, ef.radius, ef.r, ef.g, ef.b, 0.88, ef.kind);
+      } else if (ef.kind === WORLD_EFFECT_KIND.ACOUSTIC_RING) {
+        pushEf(bRing, ef.x, ef.y, ef.z, ef.radius, ef.r, ef.g, ef.b, fade * 0.72, ef.kind);
+      } else if (ef.kind === WORLD_EFFECT_KIND.ELECTRIC_PULSE && (ef.flags & 2) === 0) {
+        pushEf(bRing, ef.x, ef.y, ef.z, ef.radius, ef.r, ef.g, ef.b, fade * 0.90, ef.kind);
+      }
+    }
   }
 
   // ==========================================================================
@@ -2603,6 +3007,69 @@ export class WorldRenderer {
         ctx.beginPath();
         ctx.arc(p1.x, p1.y, 2.8, 0, Math.PI * 2);
         ctx.fill();
+      }
+    }
+
+    // 2A-Effects. Crisp 3D-Projected Electric Stun Lightning Arcs & Sticky Silk Snare Tethers
+    if (state.worldEffects && state.worldEffects.length > 0) {
+      const isToroidal = world.topology === 1;
+      const halfW = world.worldWidth * 0.5;
+      const halfH = world.worldHeight * 0.5;
+      for (let i = 0; i < state.worldEffects.length; ++i) {
+        const ef = state.worldEffects[i];
+        if ((ef.flags & 2) === 0) continue; // Only endpoint-linked effects (ElectricPulse arcs & WebAnchor)
+        let bx = ef.bx;
+        let by = ef.by;
+        if (isToroidal) {
+          let dxW = bx - ef.x;
+          let dyW = by - ef.y;
+          if (dxW > halfW) dxW -= world.worldWidth;
+          else if (dxW < -halfW) dxW += world.worldWidth;
+          if (dyW > halfH) dyW -= world.worldHeight;
+          else if (dyW < -halfH) dyW += world.worldHeight;
+          bx = ef.x + dxW;
+          by = ef.y + dyW;
+        }
+        projectWorldToScreen(ef.x, ef.y, ef.z, this.viewProj, w, h, p0);
+        projectWorldToScreen(bx, by, ef.bz, this.viewProj, w, h, p1);
+        if (!p0.visible || !p1.visible) continue;
+        const fade = clamp(1.0 - ef.ageFrac, 0.1, 1.0);
+
+        if (ef.kind === WORLD_EFFECT_KIND.ELECTRIC_PULSE) {
+          // Jagged crackling cyan-white lightning bolt
+          const segs = 6;
+          const dx = p1.x - p0.x, dy = p1.y - p0.y;
+          const len = Math.hypot(dx, dy) || 1.0;
+          const nx = -dy / len, ny = dx / len;
+          const jitter = Math.min(18, len * 0.14);
+          ctx.strokeStyle = `rgba(56, 232, 255, ${(0.92 * fade).toFixed(2)})`;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          for (let s = 1; s < segs; ++s) {
+            const t = s / segs;
+            const j = Math.sin(nowMs * 0.045 + i * 3.7 + s * 4.3) * jitter;
+            ctx.lineTo(p0.x + dx * t + nx * j, p0.y + dy * t + ny * j);
+          }
+          ctx.lineTo(p1.x, p1.y);
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(240, 252, 255, ${(0.85 * fade).toFixed(2)})`;
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        } else if (ef.kind === WORLD_EFFECT_KIND.WEB_ANCHOR) {
+          // Silvery sticky silk snare strands
+          ctx.strokeStyle = `rgba(232, 240, 255, ${(0.78 * fade).toFixed(2)})`;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.stroke();
+          ctx.fillStyle = `rgba(245, 248, 255, ${(0.85 * fade).toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(p0.x, p0.y, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 

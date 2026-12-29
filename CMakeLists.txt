@@ -103,6 +103,7 @@ add_library(critter_core STATIC
     src/spatial_hash.cpp
     src/field_grid.cpp
     src/micro_fauna.cpp
+    src/world_effects.cpp
     src/simulation.cpp
     src/persistence.cpp
     src/net_utils.cpp

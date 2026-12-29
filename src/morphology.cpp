@@ -23,6 +23,11 @@ constexpr std::array<OrganSpec, kOrganTypeCount> kOrganSpecs = {{
     {OrganType::Grip,             "Grip",             1.00f, 12.0f, 0.26f, 0.14f,  3.0f, 0.30f, 0.10f},
     {OrganType::SporeSac,         "SporeSac",         1.00f,  9.0f, 0.24f, 0.14f,  8.0f, 0.35f, 0.00f},
     {OrganType::Wing,             "Wing",             0.42f,  7.0f, 0.16f, 0.11f,  2.0f, 0.22f, 0.00f},
+    {OrganType::VocalSac,         "VocalSac",         0.65f,  7.5f, 0.22f, 0.12f,  3.0f, 0.22f, 0.00f},
+    {OrganType::Ear,              "Ear",              0.55f,  7.0f, 0.16f, 0.11f,  2.0f, 0.20f, 0.00f},
+    {OrganType::BioLauncher,      "BioLauncher",      1.05f, 10.0f, 0.24f, 0.20f,  4.0f, 0.34f, 0.00f},
+    {OrganType::Electrogen,       "Electrogen",       1.15f, 11.0f, 0.25f, 0.24f,  6.0f, 0.36f, 0.00f},
+    {OrganType::Crest,            "Crest",            0.48f,  6.5f, 0.18f, 0.09f,  2.0f, 0.18f, 0.00f},
 }};
 
 constexpr std::array<const char*, kArchetypeCount> kArchetypeNames = {{
@@ -670,6 +675,9 @@ PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept {
     t.parental_care = sanitize_clamp(raw.parental_care, 0.0f, 1.0f, 0.30f);
     t.pack_coordination = sanitize_clamp(raw.pack_coordination, 0.0f, 1.0f, 0.30f);
     t.sexual_dimorphism = sanitize_clamp(raw.sexual_dimorphism, 0.0f, 1.0f, 0.35f);
+    t.pattern_type = static_cast<uint8_t>(raw.pattern_type % kSkinPatternTypeCount);
+    t.pattern_scale = sanitize_clamp(raw.pattern_scale, 0.15f, 1.0f, 0.50f);
+    t.pattern_contrast = sanitize_clamp(raw.pattern_contrast, 0.0f, 1.0f, 0.35f);
     return t;
 }
 
@@ -1155,8 +1163,10 @@ BodyBlueprint make_aquatic_grazer_blueprint() noexcept {
         tail_base, OrganType::Fat, 1.0f, 0.0f, 0.0f, 3.6f, 0.45f, 2.3f,
         0.0f, 0.0f, 0.0f, 0.50f, 1.4f, 0.7f, 0.0f, 1.50f, 0U
     );
-    // Dorsal food-trail PheromoneGland (channel 0)
+    // Dorsal food-trail PheromoneGland (channel 0), lateral-line Ear & escape Ink BioLauncher (param=1)
     raw.segments[n++] = make_seg(0, OrganType::PheromoneGland, 0.40f, 0.0f, 0.95f, 2.4f, 0.50f, 1.4f, 0, 0, 0, 0, 1, 0, kPi, 1, 0, 0);
+    raw.segments[n++] = make_seg(0, OrganType::Ear, 0.65f, 1.10f, 0.22f, 1.6f, 0.45f, 0.80f);
+    raw.segments[n++] = make_seg(0, OrganType::BioLauncher, 0.12f, kPi, -0.35f, 2.4f, 0.80f, 0.80f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1176,6 +1186,9 @@ PhysiologyTraits make_aquatic_grazer_traits() noexcept {
     t.parental_care = 0.40f;
     t.pack_coordination = 0.20f;
     t.sexual_dimorphism = 0.45f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
+    t.pattern_scale = 0.45f;
+    t.pattern_contrast = 0.48f;
     return sanitize_traits(t);
 }
 
@@ -1193,8 +1206,9 @@ BodyBlueprint make_aquatic_hunter_blueprint() noexcept {
         0, OrganType::Muscle, 0.55f, 1.38f, -0.10f, 5.4f, 2.1f, 0.45f,
         0.0f, 0.20f, 0.20f, 0.50f, 1.3f, 0.0f, 0.0f, 1.45f, 1U
     );
-    // Dorsal Venom spine
+    // Dorsal Venom spine & lateral-line Ears
     raw.segments[n++] = make_seg(0, OrganType::Venom, 0.48f, 0.0f, 1.05f, 3.2f, 0.55f, 1.35f);
+    raw.segments[n++] = make_seg(0, OrganType::Ear, 0.72f, 0.95f, 0.18f, 1.7f, 0.45f, 0.82f);
     // Powerful 2-segment caudal propulsion tail
     const int8_t tail1 = static_cast<int8_t>(n);
     raw.segments[n++] = make_seg(
@@ -1224,6 +1238,9 @@ PhysiologyTraits make_aquatic_hunter_traits() noexcept {
     t.parental_care = 0.50f;
     t.pack_coordination = 0.72f;
     t.sexual_dimorphism = 0.65f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
+    t.pattern_scale = 0.50f;
+    t.pattern_contrast = 0.55f;
     return sanitize_traits(t);
 }
 
@@ -1270,6 +1287,9 @@ PhysiologyTraits make_kelp_autotroph_traits() noexcept {
     t.parental_care = 0.10f;
     t.pack_coordination = 0.05f;
     t.sexual_dimorphism = 0.05f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
+    t.pattern_scale = 0.45f;
+    t.pattern_contrast = 0.35f;
     return sanitize_traits(t);
 }
 
@@ -1308,6 +1328,7 @@ BodyBlueprint make_amphibious_crawler_blueprint() noexcept {
         0.0f, 0.0f, 0.0f, 0.60f, 1.2f, 0.3f, 0.0f, 1.45f, 0U
     );
     raw.segments[n++] = make_seg(tail, OrganType::Fat, 1.0f, 0.0f, 0.0f, 3.4f, 0.55f, 1.6f, 0.0f, 0.0f, 0.0f, 0.45f, 1.2f, 0.9f, 0.0f, 1.45f);
+    raw.segments[n++] = make_seg(0, OrganType::VocalSac, 0.82f, 0.0f, -0.45f, 2.0f, 0.95f, 0.85f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1327,6 +1348,9 @@ PhysiologyTraits make_amphibious_crawler_traits() noexcept {
     t.parental_care = 0.70f;
     t.pack_coordination = 0.25f;
     t.sexual_dimorphism = 0.50f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
+    t.pattern_scale = 0.58f;
+    t.pattern_contrast = 0.55f;
     return sanitize_traits(t);
 }
 
@@ -1349,6 +1373,8 @@ BodyBlueprint make_coastal_parasite_blueprint() noexcept {
         0, OrganType::Muscle, 0.0f, kPi, 0.0f, 4.2f, 0.55f, 1.55f,
         0.0f, 0.0f, 0.0f, 0.70f, 1.8f, 0.0f, 0.0f, 1.50f, 0U
     );
+    // Anterior silk/web snare BioLauncher (param=0)
+    raw.segments[n++] = make_seg(0, OrganType::BioLauncher, 0.95f, 0.0f, 0.32f, 2.2f, 0.72f, 0.72f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1368,6 +1394,9 @@ PhysiologyTraits make_coastal_parasite_traits() noexcept {
     t.parental_care = 0.10f;
     t.pack_coordination = 0.15f;
     t.sexual_dimorphism = 0.20f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::WarningStripes);
+    t.pattern_scale = 0.65f;
+    t.pattern_contrast = 0.70f;
     return sanitize_traits(t);
 }
 
@@ -1402,8 +1431,10 @@ BodyBlueprint make_quadruped_grazer_blueprint() noexcept {
         hind_u, OrganType::Muscle, 1.0f, 0.0f, -0.35f, 4.4f, 0.82f, 0.82f,
         -0.15f, 0.0f, 0.28f, 0.22f, 1.3f, wrap_angle(kPi + 0.55f), kPi, 0.65f, 0U
     );
-    // Tail PheromoneGland (channel 0: herd food trail)
+    // Tail PheromoneGland (channel 0: herd food trail), bilateral predator-warning Ears & alarm VocalSac
     raw.segments[n++] = make_seg(0, OrganType::PheromoneGland, 0.0f, kPi, 0.10f, 3.0f, 0.85f, 0.85f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
+    raw.segments[n++] = make_seg(head, OrganType::Ear, 0.35f, 1.05f, 0.65f, 2.0f, 0.72f, 0.42f);
+    raw.segments[n++] = make_seg(0, OrganType::VocalSac, 0.88f, 0.0f, -0.45f, 2.0f, 0.95f, 0.85f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1423,6 +1454,9 @@ PhysiologyTraits make_quadruped_grazer_traits() noexcept {
     t.parental_care = 0.75f;
     t.pack_coordination = 0.20f;
     t.sexual_dimorphism = 0.70f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
+    t.pattern_scale = 0.45f;
+    t.pattern_contrast = 0.45f;
     return sanitize_traits(t);
 }
 
@@ -1456,8 +1490,9 @@ BodyBlueprint make_raptorial_predator_blueprint() noexcept {
         thigh, OrganType::Muscle, 1.0f, 0.0f, -0.35f, 4.8f, 0.85f, 0.85f,
         -0.15f, 0.0f, 0.35f, 0.30f, 1.6f, 0.60f, kPi, 0.65f, 1U
     );
-    // Venom fang gland + balancing tail
+    // Venom fang gland, ranged Venom Spit BioLauncher (param=2) & balancing tail
     raw.segments[n++] = make_seg(head, OrganType::Venom, 0.90f, 0.0f, -0.35f, 2.2f, 0.65f, 0.65f);
+    raw.segments[n++] = make_seg(head, OrganType::BioLauncher, 0.95f, 0.0f, 0.20f, 2.2f, 0.68f, 0.65f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 2);
     raw.segments[n++] = make_seg(0, OrganType::Muscle, 0.0f, kPi, 0.12f, 5.8f, 0.85f, 0.95f, 0.0f, 0.0f, 0.12f, 0.35f, 1.6f, 0.0f, 0.0f, 1.1f);
     raw.count = n;
     return sanitize_blueprint(raw);
@@ -1478,6 +1513,9 @@ PhysiologyTraits make_raptorial_predator_traits() noexcept {
     t.parental_care = 0.65f;
     t.pack_coordination = 0.88f;
     t.sexual_dimorphism = 0.75f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::WarningStripes);
+    t.pattern_scale = 0.60f;
+    t.pattern_contrast = 0.78f;
     return sanitize_traits(t);
 }
 
@@ -1528,6 +1566,9 @@ PhysiologyTraits make_armored_scavenger_traits() noexcept {
     t.parental_care = 0.20f;
     t.pack_coordination = 0.20f;
     t.sexual_dimorphism = 0.50f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
+    t.pattern_scale = 0.48f;
+    t.pattern_contrast = 0.45f;
     return sanitize_traits(t);
 }
 
@@ -1554,8 +1595,10 @@ BodyBlueprint make_sky_glider_blueprint() noexcept {
         0, OrganType::Wing, 0.0f, kPi, 0.05f, 4.6f, 2.1f, 0.35f,
         0.05f, 0.0f, 0.10f, 0.15f, 1.35f, 0.0f, 0.0f, 0.50f, 1U
     );
-    // Dorsal flock-trail PheromoneGland (channel 0)
+    // Dorsal flock-trail PheromoneGland (channel 0), ornamental Crest & courtship VocalSac (param=1)
     raw.segments[n++] = make_seg(0, OrganType::PheromoneGland, 0.28f, 0.0f, 0.85f, 2.0f, 0.55f, 0.85f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
+    raw.segments[n++] = make_seg(0, OrganType::Crest, 0.78f, 0.0f, 0.82f, 2.6f, 1.35f, 0.40f);
+    raw.segments[n++] = make_seg(0, OrganType::VocalSac, 0.86f, 0.0f, -0.45f, 1.8f, 0.80f, 0.75f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1576,6 +1619,9 @@ PhysiologyTraits make_sky_glider_traits() noexcept {
     t.parental_care = 0.55f;
     t.pack_coordination = 0.25f;
     t.sexual_dimorphism = 0.45f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
+    t.pattern_scale = 0.40f;
+    t.pattern_contrast = 0.42f;
     return sanitize_traits(t);
 }
 
@@ -1607,11 +1653,12 @@ BodyBlueprint make_aerial_raptor_blueprint() noexcept {
         0, OrganType::Spike, 0.46f, 0.52f, -0.95f, 3.2f, 0.62f, 0.60f,
         -0.15f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 2U
     );
-    // Steering tail Wing
+    // Steering tail Wing & acute bilateral Ears
     raw.segments[n++] = make_seg(
         0, OrganType::Wing, 0.0f, kPi, 0.06f, 4.4f, 1.95f, 0.35f,
         0.04f, 0.0f, 0.12f, 0.22f, 1.90f, 0.0f, 0.0f, 0.50f, 1U
     );
+    raw.segments[n++] = make_seg(0, OrganType::Ear, 0.80f, 0.92f, 0.38f, 1.6f, 0.52f, 0.38f);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1631,6 +1678,9 @@ PhysiologyTraits make_aerial_raptor_traits() noexcept {
     t.parental_care = 0.58f;
     t.pack_coordination = 0.40f;
     t.sexual_dimorphism = 0.60f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
+    t.pattern_scale = 0.55f;
+    t.pattern_contrast = 0.60f;
     return sanitize_traits(t);
 }
 
@@ -1652,8 +1702,9 @@ BodyBlueprint make_hover_insect_blueprint() noexcept {
         0, OrganType::Wing, 0.36f, 1.55f, 0.18f, 4.0f, 1.40f, 0.35f,
         0.04f, 0.0f, 0.78f, 0.22f, 3.20f, 1.15f, 0.0f, 0.30f, 1U
     );
-    // Posterior PheromoneGland (channel 0: flower/plant trail)
+    // Posterior PheromoneGland (channel 0: flower/plant trail) & display Crest
     raw.segments[n++] = make_seg(0, OrganType::PheromoneGland, 0.0f, kPi, -0.05f, 2.2f, 0.72f, 0.68f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
+    raw.segments[n++] = make_seg(0, OrganType::Crest, 0.78f, 0.0f, 0.85f, 1.8f, 0.85f, 0.35f);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1676,6 +1727,9 @@ PhysiologyTraits make_hover_insect_traits() noexcept {
     t.parental_care = 0.15f;
     t.pack_coordination = 0.15f;
     t.sexual_dimorphism = 0.20f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::WarningStripes);
+    t.pattern_scale = 0.78f;
+    t.pattern_contrast = 0.85f;
     return sanitize_traits(t);
 }
 
@@ -1717,6 +1771,9 @@ BodyBlueprint make_abyssal_serpent_blueprint() noexcept {
         fat_seg, OrganType::Venom, 1.0f, 0.0f, 0.0f, 3.4f, 0.45f, 1.45f,
         0.0f, 0.0f, 0.0f, 0.50f, 1.60f, 3.00f, 0.0f, 1.65f, 0U
     );
+    // Deep-sea bioluminescent lure Crest & bio-electric Electrogen organ
+    raw.segments[n++] = make_seg(0, OrganType::Crest, 0.72f, 0.0f, 0.95f, 3.2f, 1.55f, 0.42f);
+    raw.segments[n++] = make_seg(0, OrganType::Electrogen, 0.32f, 0.0f, 0.85f, 3.0f, 1.05f, 0.90f);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1736,6 +1793,9 @@ PhysiologyTraits make_abyssal_serpent_traits() noexcept {
     t.parental_care = 0.18f;
     t.pack_coordination = 0.25f;
     t.sexual_dimorphism = 0.35f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::BiolumBands);
+    t.pattern_scale = 0.55f;
+    t.pattern_contrast = 0.88f;
     return sanitize_traits(t);
 }
 
@@ -1763,6 +1823,9 @@ BodyBlueprint make_saltatorial_hopper_blueprint() noexcept {
         -0.45f, 0.0f, 0.55f, 0.25f, 1.40f, 0.40f, 0.0f, 1.25f, 1U
     );
     raw.segments[n++] = make_seg(0, OrganType::Fat, 0.05f, kPi, 0.12f, 2.6f, 1.35f, 1.15f);
+    // Frog throat VocalSac (param=1 courtship/croak) & tympanic Ears
+    raw.segments[n++] = make_seg(0, OrganType::VocalSac, 0.88f, 0.0f, -0.52f, 2.0f, 1.10f, 0.95f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1);
+    raw.segments[n++] = make_seg(0, OrganType::Ear, 0.68f, 1.15f, 0.35f, 1.5f, 0.55f, 0.55f);
     raw.count = n;
     return sanitize_blueprint(raw);
 }
@@ -1782,6 +1845,9 @@ PhysiologyTraits make_saltatorial_hopper_traits() noexcept {
     t.parental_care = 0.30f;
     t.pack_coordination = 0.15f;
     t.sexual_dimorphism = 0.40f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
+    t.pattern_scale = 0.55f;
+    t.pattern_contrast = 0.62f;
     return sanitize_traits(t);
 }
 
@@ -1828,6 +1894,9 @@ PhysiologyTraits make_canopy_flora_traits() noexcept {
     t.parental_care = 0.05f;
     t.pack_coordination = 0.05f;
     t.sexual_dimorphism = 0.05f;
+    t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
+    t.pattern_scale = 0.45f;
+    t.pattern_contrast = 0.35f;
     return sanitize_traits(t);
 }
 

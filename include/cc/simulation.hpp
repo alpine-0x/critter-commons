@@ -11,6 +11,7 @@
 #include "cc/spatial_hash.hpp"
 #include "cc/thread_pool.hpp"
 #include "cc/types.hpp"
+#include "cc/world_effects.hpp"
 
 #include <array>
 #include <atomic>
@@ -222,6 +223,8 @@ public:
     [[nodiscard]] MicroFaunaPool& micro_fauna_mut() noexcept { return micro_pool_; }
     [[nodiscard]] const AcousticField& acoustics() const noexcept { return acoustics_; }
     [[nodiscard]] AcousticField& acoustics_mut() noexcept { return acoustics_; }
+    [[nodiscard]] const WorldEffectPool& world_effects() const noexcept { return world_effects_; }
+    [[nodiscard]] WorldEffectPool& world_effects_mut() noexcept { return world_effects_; }
     [[nodiscard]] const SpatialHashGrid& spatial_hash() const noexcept { return spatial_hash_; }
     [[nodiscard]] const PhylogenyTracker& phylogeny() const noexcept { return phylogeny_; }
 
@@ -276,6 +279,7 @@ private:
     void phase1_parallel_compute();
     void phase2_ordered_commit();
     void phase2_fast_parallel_commit();
+    void commit_world_effects_and_triggers(float dt, float sea_z) noexcept;
     void resolve_contact_pair_fast(
         uint32_t i,
         const CellContact* slots,
@@ -330,7 +334,28 @@ private:
     FieldGrid fields_;
     MicroFaunaPool micro_pool_;
     AcousticField acoustics_;
+    WorldEffectPool world_effects_;
     PhylogenyTracker phylogeny_;
+
+    enum class OrganTriggerKind : uint8_t {
+        VocalSac = 0,
+        BioLauncher = 1,
+        Electrogen = 2,
+    };
+
+    struct PendingEffectTrigger {
+        OrganTriggerKind kind = OrganTriggerKind::VocalSac;
+        uint32_t entity_dense = 0;
+        uint8_t param = 0;
+        uint8_t underwater = 0;
+        Vec3 origin{};
+        Vec3 dir{1.0f, 0.0f, 0.0f};
+    };
+
+    std::array<MicroLure, 64> crest_lures_{};
+    uint32_t crest_lure_count_ = 0U;
+    std::vector<PendingEffectTrigger> pending_effect_triggers_;
+    std::vector<std::vector<PendingEffectTrigger>> tls_effect_triggers_;
 
     // Pre-allocated Phase 1 -> Phase 2 scratch buffers (zero per-tick heap allocations).
     std::vector<CellContact> contacts_;

@@ -1087,6 +1087,97 @@ void test_deserialize_world_thread_override_determinism() {
     }
 }
 
+void test_milestone_b_world_effects_and_patterns_persistence() {
+    // 1. .ccgenome round-trip preserves skin pattern traits & new OrganTypes (VocalSac..Crest)
+    {
+        cc::GenomeFileData gd{};
+        gd.species_id = 42U;
+        gd.generation = 7U;
+        gd.name = "abyssal_eel_v3";
+        gd.genome = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::AbyssalSerpent));
+        gd.genome.traits.pattern_type = static_cast<uint8_t>(cc::SkinPatternType::BiolumBands);
+        gd.genome.traits.pattern_scale = 0.72f;
+        gd.genome.traits.pattern_contrast = 0.91f;
+
+        const auto bytes = cc::serialize_genome(gd);
+        cc::GenomeFileData out{};
+        std::string err;
+        CC_CHECK(cc::deserialize_genome(bytes.data(), bytes.size(), out, &err));
+        CC_CHECK_EQ(out.genome.traits.pattern_type, gd.genome.traits.pattern_type);
+        CC_CHECK_NEAR(out.genome.traits.pattern_scale, gd.genome.traits.pattern_scale, 1e-6f);
+        CC_CHECK_NEAR(out.genome.traits.pattern_contrast, gd.genome.traits.pattern_contrast, 1e-6f);
+        CC_CHECK_EQ(out.genome.blueprint.count, gd.genome.blueprint.count);
+    }
+
+    // 2. .ccworld round-trip preserves active WorldEffectPool (including InkCloud index!) & stun/web/cooldowns
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.seed = 4242ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.initial_entities = 0;
+        cfg.max_entities = 32;
+        cfg.initial_micro_fauna = 0;
+        cfg.enable_ecology = false;
+        cfg.sea_level = 0.85f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+
+        cc::Simulation sim(cfg);
+        auto spawn_arch = [&](cc::ArchetypeKind kind, float x, float y) {
+            cc::EntitySpawnDesc d{};
+            d.x = x;
+            d.y = y;
+            d.z = sim.fields().sea_level_z() - 18.0f;
+            d.use_blueprint = true;
+            d.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(kind));
+            d.traits = cc::make_archetype_traits(static_cast<uint32_t>(kind));
+            d.initial_energy_ratio = 0.9f;
+            d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            return sim.spawn_entity(d);
+        };
+
+        const auto h_ink = spawn_arch(cc::ArchetypeKind::AquaticGrazer, 200.0f, 256.0f);
+        const auto h_eel = spawn_arch(cc::ArchetypeKind::AbyssalSerpent, 224.0f, 256.0f);
+        const auto h_frog = spawn_arch(cc::ArchetypeKind::SaltatorialHopper, 240.0f, 256.0f);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h_ink)].launch = 0.95f;
+        pool.actuators[pool.resolve_dense(h_eel)].shock = 0.95f;
+        pool.actuators[pool.resolve_dense(h_frog)].vocal = 0.95f;
+        pool.web_ticks[pool.resolve_dense(h_eel)] = 80U;
+        pool.web_anchor_x[pool.resolve_dense(h_eel)] = 220.0f;
+        pool.web_anchor_y[pool.resolve_dense(h_eel)] = 256.0f;
+        pool.web_anchor_z[pool.resolve_dense(h_eel)] = sim.fields().sea_level_z() - 18.0f;
+
+        sim.step();
+        CC_CHECK(sim.world_effects().count() >= 3U);
+        CC_CHECK_EQ(sim.world_effects().ink_count(), 1U);
+
+        const uint64_t hash_save = sim.compute_state_hash();
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (loaded) {
+            CC_CHECK_EQ(loaded->world_effects().count(), sim.world_effects().count());
+            CC_CHECK_EQ(loaded->world_effects().ink_count(), 1U);
+            CC_CHECK_EQ(loaded->compute_state_hash(), hash_save);
+
+            sim.step_n(30);
+            loaded->step_n(30);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1098,5 +1189,6 @@ int main() {
     CC_RUN_TEST(test_mutate_active_entity_near_neighbor_save_load_determinism);
     CC_RUN_TEST(test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persistence);
     CC_RUN_TEST(test_deserialize_world_thread_override_determinism);
+    CC_RUN_TEST(test_milestone_b_world_effects_and_patterns_persistence);
     return cc_test::summary("test_persistence");
 }

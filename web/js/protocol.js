@@ -49,6 +49,7 @@ export const START_ORIGINS = [
 export const CELL_NAMES = [
   'Core', 'Mouth', 'Spike', 'Armor', 'Muscle', 'Eye',
   'Photosynthesizer', 'Fat', 'Venom', 'Pheromone', 'Grip', 'SporeSac', 'Wing',
+  'VocalSac', 'Ear', 'BioLauncher', 'Electrogen', 'Crest',
 ];
 
 export const CELL_COLORS = [
@@ -65,7 +66,25 @@ export const CELL_COLORS = [
   '#e879f9', // 10 Grip
   '#a3e635', // 11 SporeSac
   '#7dd3fc', // 12 Wing
+  '#f472b6', // 13 VocalSac
+  '#fbbf24', // 14 Ear
+  '#a855f7', // 15 BioLauncher
+  '#22d3ee', // 16 Electrogen
+  '#fb7185', // 17 Crest
 ];
+
+export const SKIN_PATTERN_NAMES = [
+  'Solid', 'Countershaded', 'Warning Stripes', 'Camo Spots', 'Biolum Bands',
+];
+
+export const WORLD_EFFECT_KIND = {
+  SILK_PROJECTILE: 0,
+  WEB_ANCHOR: 1,
+  INK_CLOUD: 2,
+  VENOM_GLOBULE: 3,
+  ELECTRIC_PULSE: 4,
+  ACOUSTIC_RING: 5,
+};
 
 function decodeUint16LE(dv, offset, count) {
   const arr = new Uint16Array(count);
@@ -97,6 +116,7 @@ export class WorldClientState {
     };
     this.latches = [];
     this.socialLinks = [];
+    this.worldEffects = [];
     this.microFauna = {
       count: 0,
       capacity: 0,
@@ -273,6 +293,7 @@ export class WorldClientState {
     this.macroEntities.dirty = true;
     this.latches = [];
     this.socialLinks = [];
+    this.worldEffects = [];
     this.microFauna.count = 0;
 
     const f = this.fields;
@@ -303,7 +324,7 @@ export class WorldClientState {
   }
 
   _decodeFrameDelta(dv) {
-    if (dv.byteLength < 72 || !this.world) return null;
+    if (dv.byteLength < 76 || !this.world) return null;
 
     // Fast structural bounds pre-validation so a truncated frame never mutates client state
     {
@@ -320,8 +341,8 @@ export class WorldClientState {
       }
       if (probe + 4 > dv.byteLength) return null;
       const kCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + kCnt * 44 + 4 > dv.byteLength) return null;
-      probe += kCnt * 44;
+      if (probe + kCnt * 48 + 4 > dv.byteLength) return null;
+      probe += kCnt * 48;
       const macroCnt = dv.getUint32(probe, true); probe += 4;
       if (probe + macroCnt * 12 + 4 > dv.byteLength) return null;
       probe += macroCnt * 12;
@@ -332,7 +353,10 @@ export class WorldClientState {
       if (probe + slCnt * 33 + 4 > dv.byteLength) return null;
       probe += slCnt * 33;
       const mfCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + mfCnt * 8 > dv.byteLength) return null;
+      if (probe + mfCnt * 8 + 4 > dv.byteLength) return null;
+      probe += mfCnt * 8;
+      const efCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + efCnt * 36 > dv.byteLength) return null;
     }
 
     const now = performance.now();
@@ -417,7 +441,8 @@ export class WorldClientState {
       const comZ = dv.getFloat32(off, true); off += 4;
       const grownCount = dv.getUint8(off); off += 1;
       const boundRadX10 = dv.getUint8(off); off += 1;
-      off += 2; // reserved
+      const patternByte = dv.getUint8(off); off += 1;
+      off += 1; // reserved
 
       const segments = new Array(grownCount);
       for (let s = 0; s < grownCount; ++s) {
@@ -457,11 +482,13 @@ export class WorldClientState {
           slot, id, speciesId,
           comX, comY, comZ,
           boundingRadius: boundRadX10 / 10.0,
+          patternByte,
           segments,
           x: 0, y: 0, z: 0, px: 0, py: 0, pz: 0,
           yaw: 0, pitch: 0, roll: 0, pyaw: 0, ppitch: 0, proll: 0,
           gaitPhase: 0, pGaitPhase: 0,
           gaitDrive: 0, turn: 0, pitchJump: 0, limbAction: 0,
+          ingest: 0, display: 0, vocal: 0, effectFlags: 0,
           r: 0.4, g: 0.8, b: 0.5, glow: 0, flags: 1, hp: 1,
           groupId: 0, sex: 0, socialRole: 0, alarmed: false, sparring: false, feeding: false,
           dominance: 0, groupSize: 0,
@@ -477,11 +504,12 @@ export class WorldClientState {
         ent.comY = comY;
         ent.comZ = comZ;
         ent.boundingRadius = boundRadX10 / 10.0;
+        ent.patternByte = patternByte;
         ent.segments = segments;
       }
     }
 
-    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (44 bytes each, O(1) slotTable lookup)
+    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (48 bytes each, O(1) slotTable lookup)
     const kinCount = dv.getUint32(off, true); off += 4;
     const invAct = 1.0 / 127.0;
     for (let i = 0; i < kinCount; ++i) {
@@ -507,6 +535,10 @@ export class WorldClientState {
       const socialPacked = dv.getUint8(off); off += 1;
       const dominance = (dv.getUint8(off) / 255.0) * 18.0; off += 1;
       const groupSize = dv.getUint16(off, true); off += 2;
+      const ingest = dv.getUint8(off) / 255.0; off += 1;
+      const display = dv.getUint8(off) / 255.0; off += 1;
+      const vocal = dv.getUint8(off) / 255.0; off += 1;
+      const effectFlags = dv.getUint8(off); off += 1;
 
       const ent = slot < slotTable.length ? slotTable[slot] : null;
       if (ent) {
@@ -527,6 +559,10 @@ export class WorldClientState {
         ent.turn = turn;
         ent.pitchJump = pitchJump;
         ent.limbAction = limbAction;
+        ent.ingest = ingest;
+        ent.display = display;
+        ent.vocal = vocal;
+        ent.effectFlags = effectFlags;
         ent.r = r;
         ent.g = g;
         ent.b = b;
@@ -639,6 +675,29 @@ export class WorldClientState {
       const gp = dv.getUint8(off); off += 1;
       mf.guild[i] = gp & 3;
       mf.phase[i] = ((gp >> 2) & 63) * invPh6 - Math.PI;
+    }
+
+    // Section G: Active Transient World Effects (36 bytes each)
+    if (off + 4 > dv.byteLength) return null;
+    const effectCount = dv.getUint32(off, true); off += 4;
+    if (off + effectCount * 36 > dv.byteLength) return null;
+    this.worldEffects = new Array(effectCount);
+    for (let i = 0; i < effectCount; ++i) {
+      const kind = dv.getUint8(off); off += 1;
+      const eFlags = dv.getUint8(off); off += 1;
+      const ageFrac = dv.getUint8(off) / 255.0; off += 1;
+      const r = dv.getUint8(off) / 255.0; off += 1;
+      const g = dv.getUint8(off) / 255.0; off += 1;
+      const b = dv.getUint8(off) / 255.0; off += 1;
+      off += 2; // reserved
+      const x = dv.getFloat32(off, true); off += 4;
+      const y = dv.getFloat32(off, true); off += 4;
+      const z = dv.getFloat32(off, true); off += 4;
+      const bx = dv.getFloat32(off, true); off += 4;
+      const by = dv.getFloat32(off, true); off += 4;
+      const bz = dv.getFloat32(off, true); off += 4;
+      const radius = dv.getFloat32(off, true); off += 4;
+      this.worldEffects[i] = { kind, flags: eFlags, ageFrac, r, g, b, x, y, z, bx, by, bz, radius };
     }
 
     return { type: 'frame_delta', meta: this.frameMeta };

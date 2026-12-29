@@ -33,7 +33,7 @@ bool segments_bitwise_eq(const cc::SegmentGene& a, const cc::SegmentGene& b) {
 }
 
 void test_all_12_organ_specs() {
-    CC_CHECK_EQ(cc::kOrganTypeCount, 13U);
+    CC_CHECK_EQ(cc::kOrganTypeCount, 18U);
 
     std::set<std::string> names;
     for (uint32_t i = 0; i < cc::kOrganTypeCount; ++i) {
@@ -50,7 +50,7 @@ void test_all_12_organ_specs() {
         CC_CHECK(std::isfinite(sp.biomass_cost) && sp.biomass_cost > 0.0f);
         CC_CHECK(std::isfinite(sp.damage_reduction) && sp.damage_reduction >= 0.0f && sp.damage_reduction < 1.0f);
     }
-    CC_CHECK_EQ(names.size(), 13U);
+    CC_CHECK_EQ(names.size(), 18U);
 
     const auto& armor = cc::organ_spec(cc::OrganType::Armor);
     const auto& fat = cc::organ_spec(cc::OrganType::Fat);
@@ -842,6 +842,44 @@ void test_adversarial_mirror_disambiguation_and_fuzz() {
     }
 }
 
+void test_milestone_b_organs_and_skin_patterns() {
+    // Verify the 5 new organ types have valid distinct names and physical specs.
+    const auto& vocal = cc::organ_spec(cc::OrganType::VocalSac);
+    const auto& ear = cc::organ_spec(cc::OrganType::Ear);
+    const auto& launcher = cc::organ_spec(cc::OrganType::BioLauncher);
+    const auto& electro = cc::organ_spec(cc::OrganType::Electrogen);
+    const auto& crest = cc::organ_spec(cc::OrganType::Crest);
+    CC_CHECK_EQ(std::string(vocal.name), "VocalSac");
+    CC_CHECK_EQ(std::string(ear.name), "Ear");
+    CC_CHECK_EQ(std::string(launcher.name), "BioLauncher");
+    CC_CHECK_EQ(std::string(electro.name), "Electrogen");
+    CC_CHECK_EQ(std::string(crest.name), "Crest");
+    CC_CHECK(crest.mass < launcher.mass);
+    CC_CHECK(ear.mass < electro.mass);
+
+    // Sanitization & clamping of procedural skin pattern traits (including NaN/Inf/out-of-range).
+    cc::PhysiologyTraits bad{};
+    bad.pattern_type = 99U;
+    bad.pattern_scale = std::numeric_limits<float>::quiet_NaN();
+    bad.pattern_contrast = 5.0f;
+    const cc::PhysiologyTraits clean = cc::sanitize_traits(bad);
+    CC_CHECK(clean.pattern_type < cc::kSkinPatternTypeCount);
+    CC_CHECK(std::isfinite(clean.pattern_scale) && clean.pattern_scale >= 0.15f && clean.pattern_scale <= 1.0f);
+    CC_CHECK_NEAR(clean.pattern_contrast, 1.0f, 1e-6f);
+
+    // Packing skin pattern byte covers all 5 pattern types without colliding bitfields.
+    for (uint8_t pt = 0; pt < cc::kSkinPatternTypeCount; ++pt) {
+        cc::PhysiologyTraits t{};
+        t.pattern_type = pt;
+        t.pattern_scale = 0.85f;
+        t.pattern_contrast = 0.90f;
+        const uint8_t pb = cc::pack_skin_pattern_byte(t);
+        CC_CHECK_EQ(static_cast<uint8_t>(pb & 0x07U), pt);
+        CC_CHECK(((pb >> 3U) & 0x03U) >= 2U);
+        CC_CHECK(((pb >> 5U) & 0x07U) >= 6U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -856,5 +894,6 @@ int main() {
     CC_RUN_TEST(test_edge_cases_bounds_nan_and_new_growth_velocity);
     CC_RUN_TEST(test_disconnected_segment_no_teleport_and_3d_symmetry_invariants);
     CC_RUN_TEST(test_adversarial_mirror_disambiguation_and_fuzz);
+    CC_RUN_TEST(test_milestone_b_organs_and_skin_patterns);
     return cc_test::summary("test_morphology");
 }

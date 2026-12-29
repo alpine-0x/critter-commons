@@ -167,6 +167,7 @@ Simulation::Simulation(const WorldConfig& config)
     fields_.init(config_, &thread_pool_);
     micro_pool_.init(config_);
     acoustics_.init(config_);
+    world_effects_.init(kMaxWorldEffects);
     {
         Rng micro_rng(derive_seed(config_.seed, 0ULL, 0x4D494352ULL));
         micro_pool_.seed_initial(fields_, config_, micro_rng);
@@ -201,6 +202,7 @@ Simulation::Simulation(const WorldConfig& config, UninitializedTag)
     );
     micro_pool_.init(config_);
     acoustics_.init(config_);
+    world_effects_.init(kMaxWorldEffects);
 }
 
 void Simulation::init_scratch_buffers() {
@@ -246,6 +248,14 @@ void Simulation::init_scratch_buffers() {
     social_near_my_group_.assign(config_.max_entities, 0U);
     social_best_join_gid_.assign(config_.max_entities, 0U);
     social_best_solo_.assign(config_.max_entities, EntityHandle::kInvalidSlot);
+
+    pending_effect_triggers_.clear();
+    pending_effect_triggers_.reserve(std::max<uint32_t>(config_.max_entities, 1024U));
+    tls_effect_triggers_.resize(workers);
+    for (auto& vec : tls_effect_triggers_) {
+        vec.clear();
+        vec.reserve(per_worker_res);
+    }
 }
 
 void Simulation::spawn_initial_population() {
@@ -842,6 +852,9 @@ MultiVisionReading Simulation::compute_entity_vision(
         if (dist_lim <= 1e-4f) {
             return false;
         }
+        if (world_effects_.ray_blocked_by_ink(origin, dir, dist_lim, config_)) {
+            return true;
+        }
         for (float d = ray_step; d < dist_lim; d += ray_step) {
             const float rx = origin.x + dir.x * d;
             const float ry = origin.y + dir.y * d;
@@ -904,7 +917,8 @@ MultiVisionReading Simulation::compute_entity_vision(
         float food_contrast = 0.0f;
         float food_pitch = eye_rel_pitch;
 
-        for (float d = ray_step; d <= max_range; d += ray_step) {
+        const float ink_hit_dist = world_effects_.ray_ink_hit_distance(eye_pos, world_dir, max_range, config_);
+        for (float d = ray_step; d <= max_range && d < ink_hit_dist; d += ray_step) {
             const float rx = eye_pos.x + world_dir.x * d;
             const float ry = eye_pos.y + world_dir.y * d;
             const float rz = eye_pos.z + world_dir.z * d;
@@ -1038,10 +1052,37 @@ MultiVisionReading Simulation::compute_entity_vision(
             const float dr_c = tr_c - bg_r;
             const float dg_c = tg_c - bg_g;
             const float db_c = tb_c - bg_b;
-            const float contrast_raw = std::clamp(
+            float contrast_raw = std::clamp(
                 std::sqrt(dr_c * dr_c + dg_c * dg_c + db_c * db_c) * kInvSqrt3,
                 0.0f, 1.0f
             );
+
+            // Procedural skin pattern & Crest display contrast modifiers.
+            const uint8_t pat_b = pool_.pattern_byte_cached[j];
+            const uint8_t pat_type = pat_b & 0x07U;
+            const float pat_contrast = static_cast<float>((pat_b >> 5U) & 0x07U) * (1.0f / 7.0f);
+            if (pat_type == static_cast<uint8_t>(SkinPatternType::Countershaded)) {
+                contrast_raw *= (1.0f - 0.22f * pat_contrast);
+            } else if (pat_type == static_cast<uint8_t>(SkinPatternType::CamoSpots)) {
+                const BiomeType b_j = fields_.sample_biome(xs[j], ys[j]);
+                const bool matching_biome = (b_j == BiomeType::ShallowsReef || b_j == BiomeType::BeachMarsh ||
+                                             b_j == BiomeType::Meadow || b_j == BiomeType::Forest);
+                contrast_raw *= (1.0f - (matching_biome ? 0.30f : 0.12f) * pat_contrast);
+            } else if (pat_type == static_cast<uint8_t>(SkinPatternType::WarningStripes)) {
+                contrast_raw += 0.32f * pat_contrast;
+            } else if (pat_type == static_cast<uint8_t>(SkinPatternType::BiolumBands)) {
+                const float dark_f = 1.0f - fields_.cycle_state().global_sunlight;
+                const float glow_j = pool_.glow_cached[j];
+                contrast_raw += 0.28f * pat_contrast * (0.35f + 0.45f * glow_j + 0.40f * dark_f);
+            }
+            if (EntityPool::mask_has_organ(pool_.organ_mask[j], OrganType::Crest)) {
+                const float disp_j = pool_.display_cached[j];
+                if (disp_j > 0.15f) {
+                    contrast_raw += 0.35f * disp_j;
+                }
+            }
+            contrast_raw = std::clamp(contrast_raw, 0.0f, 1.0f);
+
             // Herd vigilance / dilution bonus: >= 3 nearby groupmates/kin grants +15% contrast detection.
             const float contrast = (config_.enable_social && sensed_kin_density >= 0.50f)
                 ? std::min(1.0f, contrast_raw * 1.15f)
@@ -1336,11 +1377,15 @@ bool Simulation::evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState
 
     AcousticSenseResult snd{};
     if (!is_spore) {
+        const bool has_ear = EntityPool::mask_has_organ(pool_.organ_mask[dense_idx], OrganType::Ear);
         snd = acoustics_.sense(
             px, py, pz, ang, is_underwater,
             pool_.id[dense_idx], pool_.species_id[dense_idx], pool_.group_id[dense_idx], pool_.family_id[dense_idx],
-            1.0f, config_
+            has_ear ? 2.5f : 1.0f, config_
         );
+        if (!has_ear && snd.intensity > 0.0f) {
+            snd.rel_ang = std::round(snd.rel_ang * 4.0f) * 0.25f;
+        }
     }
 
     std::array<float, kBrainSensorCount> sensors{};
@@ -1487,12 +1532,57 @@ void Simulation::step_n(uint64_t steps) {
 }
 
 void Simulation::phase1_parallel_compute() {
-    if (config_.enable_micro_fauna) {
-        micro_pool_.phase1_parallel_compute(fields_, config_, tick_, &thread_pool_);
-    }
     const uint32_t count = pool_.count();
+    if (config_.enable_micro_fauna) {
+        crest_lure_count_ = 0U;
+        if (count > 0U && micro_pool_.count() > 0U) {
+            const float sea_z_l = fields_.sea_level_z();
+            const float sun_l = fields_.cycle_state().global_sunlight;
+            for (uint32_t i = 0; i < count && crest_lure_count_ < crest_lures_.size(); ++i) {
+                if ((pool_.flags[i] & (kEntityFlagDormant | kEntityFlagSpore)) != 0U) {
+                    continue;
+                }
+                if (!EntityPool::mask_has_organ(pool_.organ_mask[i], OrganType::Crest)) {
+                    continue;
+                }
+                const float disp = clamp_finite(pool_.actuators[i].display, 0.0f, 1.0f);
+                const float glow = clamp_finite(pool_.actuators[i].color_glow, 0.0f, 1.0f);
+                const bool biolum_pat = ((pool_.pattern_byte_cached[i] & 0x07U) ==
+                                         static_cast<uint8_t>(SkinPatternType::BiolumBands));
+                const float lure_glow = std::max(glow, biolum_pat ? 0.55f : 0.0f);
+                if (disp <= 0.30f || lure_glow <= 0.20f) {
+                    continue;
+                }
+                const bool uw = (pool_.z[i] < sea_z_l);
+                const float depth_below_sea = sea_z_l - pool_.z[i];
+                const bool dark_enough = (sun_l < 0.55f) || (uw && depth_below_sea > 6.0f);
+                if (!dark_enough) {
+                    continue;
+                }
+                MicroLure& lu = crest_lures_[crest_lure_count_++];
+                lu.x = pool_.x[i];
+                lu.y = pool_.y[i];
+                lu.z = pool_.z[i];
+                lu.radius = 48.0f + 56.0f * disp * lure_glow;
+                lu.strength = std::clamp(disp * lure_glow * 1.4f, 0.2f, 1.5f);
+                lu.underwater = uw ? 1U : 0U;
+            }
+        }
+        micro_pool_.phase1_parallel_compute(
+            fields_, config_, tick_, &thread_pool_,
+            crest_lure_count_ > 0U ? crest_lures_.data() : nullptr,
+            crest_lure_count_
+        );
+    }
     if (count == 0U) {
         return;
+    }
+
+    // Snapshot immutable tick-start display & glow caches so Pass 1A vision queries
+    // never race with concurrent CTRNN writes to pool_.actuators[j].
+    for (uint32_t i = 0; i < count; ++i) {
+        pool_.display_cached[i] = clamp_finite(pool_.actuators[i].display, 0.0f, 1.0f);
+        pool_.glow_cached[i] = clamp_finite(pool_.actuators[i].color_glow, 0.0f, 1.0f);
     }
 
     const float dt = config_.dt;
@@ -1763,6 +1853,8 @@ void Simulation::phase1_parallel_compute() {
                            pool_.touched_entity[i] != 0U ||
                            pool_.touched_rock[i] != 0U ||
                            pool_.latch_type[i] == LatchType::Host ||
+                           pool_.stun_ticks[i] > 0U ||
+                           pool_.web_ticks[i] > 0U ||
                            manual_ctrl ||
                            is_inspected ||
                            pool_.age_ticks[i] == 0U ||
@@ -2021,11 +2113,15 @@ void Simulation::phase1_parallel_compute() {
             //     coarse 128u acoustic cells keep full 60 Hz sensing <0.15 ms across 100k organisms so 1-tick calls never drop.
             if (!is_spore && lod_tier != SimLodTier::DormantOrSpore && acoustics_.count() > 0U) {
                 const bool listener_underwater = (pz < sea_z);
-                const AcousticSenseResult snd = acoustics_.sense(
+                const bool has_ear = EntityPool::mask_has_organ(pool_.organ_mask[i], OrganType::Ear);
+                AcousticSenseResult snd = acoustics_.sense(
                     px, py, pz, ang, listener_underwater,
                     eid_i, pool_.species_id[i], pool_.group_id[i], pool_.family_id[i],
-                    1.0f, config_
+                    has_ear ? 2.5f : 1.0f, config_
                 );
+                if (!has_ear && snd.intensity > 0.0f) {
+                    snd.rel_ang = std::round(snd.rel_ang * 4.0f) * 0.25f;
+                }
                 pool_.sensed_sound_intensity[i] = snd.intensity;
                 pool_.sensed_sound_ang[i] = snd.rel_ang;
                 pool_.sensed_sound_pitch[i] = snd.pitch;
@@ -2114,10 +2210,12 @@ void Simulation::phase1_parallel_compute() {
             const bool manual_ctrl = (ent_flags & kEntityFlagManualControl) != 0U;
             const ActuatorState& act = pool_.actuators[i];
             const float raw_drive = (std::abs(act.gait_drive) > 1e-6f || !manual_ctrl) ? act.gait_drive : act.thrust;
-            float drive_cmd = clamp_finite(raw_drive, -1.0f, 1.0f);
-            float turn_cmd = clamp_finite(act.turn, -1.0f, 1.0f);
-            const float pitch_jump_cmd = clamp_finite(act.pitch_jump, -1.0f, 1.0f);
-            const float limb_act_cmd = clamp_finite(act.limb_action, -1.0f, 1.0f);
+            const bool is_stunned = (pool_.stun_ticks[i] > 0U);
+            const float stun_scale = is_stunned ? 0.15f : 1.0f;
+            float drive_cmd = clamp_finite(raw_drive, -1.0f, 1.0f) * stun_scale;
+            float turn_cmd = clamp_finite(act.turn, -1.0f, 1.0f) * stun_scale;
+            const float pitch_jump_cmd = clamp_finite(act.pitch_jump, -1.0f, 1.0f) * stun_scale;
+            const float limb_act_cmd = clamp_finite(act.limb_action, -1.0f, 1.0f) * stun_scale;
             const bool eff_dormant = (!is_spore) && act.want_dormant;
 
             const BodyBlueprint& bp_i = pool_.blueprint[i];
@@ -2666,6 +2764,22 @@ void Simulation::phase1_parallel_compute() {
             f_tot.x += (flow.x - v_torso.x) * flow_couple * m;
             f_tot.y += (flow.y - v_torso.y) * flow_couple * m;
 
+            // Sticky silk web elastic tether force when webbed by BioLauncher (param=0).
+            if (pool_.web_ticks[i] > 0U) {
+                const float wdx = shortest_delta(px, pool_.web_anchor_x[i], config_.world_width, config_.topology);
+                const float wdy = shortest_delta(py, pool_.web_anchor_y[i], config_.world_height, config_.topology);
+                const float wdz = pool_.web_anchor_z[i] - pz;
+                const float wdist = std::sqrt(wdx * wdx + wdy * wdy + wdz * wdz);
+                constexpr float kWebSlack = 1.5f;
+                if (wdist > kWebSlack) {
+                    const float stretch = std::min(wdist - kWebSlack, 28.0f);
+                    const float pull = (28.0f * stretch) * m / wdist;
+                    f_tot.x += wdx * pull;
+                    f_tot.y += wdy * pull;
+                    f_tot.z += wdz * pull * 0.65f;
+                }
+            }
+
             // Upright pitch & roll stabilization torque (righting reflex + slope alignment + airborne banking).
             const Vec3 fwd_xy{cos_a, sin_a, 0.0f};
             const float land_pitch = std::clamp(
@@ -3053,8 +3167,10 @@ void Simulation::apply_cell_combat(
 
 void Simulation::phase2_ordered_commit() {
     acoustics_.clear();
+    pending_effect_triggers_.clear();
     const uint32_t count = pool_.count();
     if (count == 0U) {
+        commit_world_effects_and_triggers(config_.dt, fields_.sea_level_z());
         acoustics_.rebuild_spatial_grid(config_);
         if (config_.enable_micro_fauna) {
             micro_pool_.phase2_commit(fields_, config_, tick_);
@@ -3855,6 +3971,21 @@ void Simulation::phase2_ordered_commit() {
         if (mated_this_tick_[i] == 0U && pool_.repro_cooldown[i] > 0U) {
             --pool_.repro_cooldown[i];
         }
+        if (pool_.stun_ticks[i] > 0U) {
+            --pool_.stun_ticks[i];
+        }
+        if (pool_.web_ticks[i] > 0U) {
+            --pool_.web_ticks[i];
+        }
+        if (pool_.vocal_cooldown[i] > 0U) {
+            --pool_.vocal_cooldown[i];
+        }
+        if (pool_.launch_cooldown[i] > 0U) {
+            --pool_.launch_cooldown[i];
+        }
+        if (pool_.shock_cooldown[i] > 0U) {
+            --pool_.shock_cooldown[i];
+        }
 
         const BodyBlueprint& bp = pool_.blueprint[i];
         BodyState& b = pool_.body[i];
@@ -3867,12 +3998,15 @@ void Simulation::phase2_ordered_commit() {
         const float terr_z_pre = fields_.sample_height(pool_.x[i], pool_.y[i]);
         const bool grounded_pre = (pool_.limb_contact_frac[i] > 0.01f) || (pool_.z[i] <= terr_z_pre + core_rz + 0.85f);
 
+        const bool is_webbed = (pool_.web_ticks[i] > 0U);
+        const float web_drag_mult = is_webbed ? 4.0f : 1.0f;
+        const float web_sticky_add = is_webbed ? 3.5f : 0.0f;
         const float base_xy_drag = pool_.drag[i] * (0.45f + 0.55f * water_blend_pre * water_drag_scale);
         const float land_fric_drag = (grounded_pre && water_blend_pre < 0.5f)
             ? (0.30f * config_.ground_friction * (1.0f - water_blend_pre) * (1.0f - 0.65f * pool_.limb_contact_frac[i]))
             : 0.0f;
-        const float xy_drag_factor = std::exp(-(base_xy_drag + land_fric_drag) * dt);
-        const float z_drag_factor = std::exp(-(pool_.drag[i] * (0.35f + 0.85f * water_blend_pre * water_drag_scale)) * dt);
+        const float xy_drag_factor = std::exp(-((base_xy_drag + land_fric_drag) * web_drag_mult + web_sticky_add) * dt);
+        const float z_drag_factor = std::exp(-(pool_.drag[i] * (0.35f + 0.85f * water_blend_pre * water_drag_scale) * web_drag_mult + web_sticky_add) * dt);
 
         float vx = (pool_.vx[i] + pool_.force_x[i] * inv_m * dt) * xy_drag_factor;
         float vy = (pool_.vy[i] + pool_.force_y[i] * inv_m * dt) * xy_drag_factor;
@@ -4915,6 +5049,8 @@ void Simulation::phase2_ordered_commit() {
         } // end if (config_.enable_ecology)
 
         if ((pool_.flags[i] & kEntityFlagPendingDeath) == 0U) {
+            pool_.display_cached[i] = clamp_finite(act.display, 0.0f, 1.0f);
+            pool_.glow_cached[i] = clamp_finite(act.color_glow, 0.0f, 1.0f);
             // Finalize deterministic post-commit 3D world poses so post-step inspection,
             // next-tick narrowphase, and .ccworld save/load reload are 100% bitwise identical.
             sync_entity_poses(i);
@@ -4979,9 +5115,61 @@ void Simulation::phase2_ordered_commit() {
                         (void)acoustics_.emit(mev);
                     }
                 }
+
+                // Active Milestone B organ triggers (VocalSac, BioLauncher, Electrogen).
+                const uint32_t omask = pool_.organ_mask[i];
+                const Quat q_ent = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
+                const Vec3 ent_pos{pool_.x[i], pool_.y[i], pool_.z[i]};
+                if (EntityPool::mask_has_organ(omask, OrganType::VocalSac) &&
+                    pool_.vocal_cooldown[i] == 0U &&
+                    clamp_finite(act.vocal, 0.0f, 1.0f) > 0.50f &&
+                    pool_.energy[i] > 1.2f) {
+                    uint8_t vparam = 0U;
+                    for (uint32_t k = 0; k < bp.count; ++k) {
+                        if (b.is_segment_grown(k) && bp.segments[k].type == OrganType::VocalSac) {
+                            vparam = static_cast<uint8_t>(bp.segments[k].param % 3U);
+                            break;
+                        }
+                    }
+                    pending_effect_triggers_.push_back(PendingEffectTrigger{
+                        OrganTriggerKind::VocalSac, i, vparam, static_cast<uint8_t>(is_uw ? 1U : 0U),
+                        ent_pos, q_ent.forward()
+                    });
+                }
+                if (EntityPool::mask_has_organ(omask, OrganType::BioLauncher) &&
+                    pool_.launch_cooldown[i] == 0U &&
+                    pool_.stun_ticks[i] == 0U &&
+                    clamp_finite(act.launch, 0.0f, 1.0f) > 0.55f &&
+                    pool_.energy[i] > 1.8f) {
+                    for (uint32_t k = 0; k < bp.count; ++k) {
+                        if (b.is_segment_grown(k) && bp.segments[k].type == OrganType::BioLauncher) {
+                            const Vec3 tip_w = ent_pos + q_ent.rotate_vec(b.poses[k].local_tip);
+                            const Vec3 dir_w = q_ent.rotate_vec(b.poses[k].local_orient.forward()).normalized(q_ent.forward());
+                            pending_effect_triggers_.push_back(PendingEffectTrigger{
+                                OrganTriggerKind::BioLauncher, i,
+                                static_cast<uint8_t>(bp.segments[k].param % 3U),
+                                static_cast<uint8_t>(is_uw ? 1U : 0U), tip_w, dir_w
+                            });
+                            break;
+                        }
+                    }
+                }
+                if (EntityPool::mask_has_organ(omask, OrganType::Electrogen) &&
+                    pool_.shock_cooldown[i] == 0U &&
+                    pool_.stun_ticks[i] == 0U &&
+                    clamp_finite(act.shock, 0.0f, 1.0f) > 0.55f &&
+                    pool_.energy[i] > 2.2f) {
+                    pending_effect_triggers_.push_back(PendingEffectTrigger{
+                        OrganTriggerKind::Electrogen, i, 0U, static_cast<uint8_t>(is_uw ? 1U : 0U),
+                        ent_pos, q_ent.forward()
+                    });
+                }
             }
         }
     }
+
+    // Commit Milestone B active organ triggers & step transient WorldEffectPool before death sweep.
+    commit_world_effects_and_triggers(dt, sea_z);
 
     // ------------------------------------------------------------------------
     // Step 2E: Sweep dead entities in deterministic reverse dense order.
@@ -5644,8 +5832,10 @@ void Simulation::resolve_contact_pair_fast(
 
 void Simulation::phase2_fast_parallel_commit() {
     acoustics_.clear();
+    pending_effect_triggers_.clear();
     const uint32_t count = pool_.count();
     if (count == 0U) {
+        commit_world_effects_and_triggers(config_.dt, fields_.sea_level_z());
         acoustics_.rebuild_spatial_grid(config_);
         if (config_.enable_micro_fauna) {
             micro_pool_.phase2_commit(fields_, config_, tick_, &thread_pool_);
@@ -5670,6 +5860,12 @@ void Simulation::phase2_fast_parallel_commit() {
         tls_pending_births_.resize(workers);
     }
     for (auto& v : tls_pending_births_) {
+        v.clear();
+    }
+    if (tls_effect_triggers_.size() < workers) {
+        tls_effect_triggers_.resize(workers);
+    }
+    for (auto& v : tls_effect_triggers_) {
         v.clear();
     }
     pending_births_.clear();
@@ -6181,6 +6377,21 @@ void Simulation::phase2_fast_parallel_commit() {
             if (mated_this_tick_[i] == 0U && pool_.repro_cooldown[i] > 0U) {
                 --pool_.repro_cooldown[i];
             }
+            if (pool_.stun_ticks[i] > 0U) {
+                --pool_.stun_ticks[i];
+            }
+            if (pool_.web_ticks[i] > 0U) {
+                --pool_.web_ticks[i];
+            }
+            if (pool_.vocal_cooldown[i] > 0U) {
+                --pool_.vocal_cooldown[i];
+            }
+            if (pool_.launch_cooldown[i] > 0U) {
+                --pool_.launch_cooldown[i];
+            }
+            if (pool_.shock_cooldown[i] > 0U) {
+                --pool_.shock_cooldown[i];
+            }
 
             const BodyBlueprint& bp = pool_.blueprint[i];
             BodyState& b = pool_.body[i];
@@ -6193,12 +6404,15 @@ void Simulation::phase2_fast_parallel_commit() {
             const float terr_z_pre = fields_.sample_height(pool_.x[i], pool_.y[i]);
             const bool grounded_pre = (pool_.limb_contact_frac[i] > 0.01f) || (pool_.z[i] <= terr_z_pre + core_rz + 0.85f);
 
+            const bool is_webbed = (pool_.web_ticks[i] > 0U);
+            const float web_drag_mult = is_webbed ? 4.0f : 1.0f;
+            const float web_sticky_add = is_webbed ? 3.5f : 0.0f;
             const float base_xy_drag = pool_.drag[i] * (0.45f + 0.55f * water_blend_pre * water_drag_scale);
             const float land_fric_drag = (grounded_pre && water_blend_pre < 0.5f)
                 ? (0.30f * config_.ground_friction * (1.0f - water_blend_pre) * (1.0f - 0.65f * pool_.limb_contact_frac[i]))
                 : 0.0f;
-            const float xy_drag_factor = std::exp(-(base_xy_drag + land_fric_drag) * dt);
-            const float z_drag_factor = std::exp(-(pool_.drag[i] * (0.35f + 0.85f * water_blend_pre * water_drag_scale)) * dt);
+            const float xy_drag_factor = std::exp(-((base_xy_drag + land_fric_drag) * web_drag_mult + web_sticky_add) * dt);
+            const float z_drag_factor = std::exp(-(pool_.drag[i] * (0.35f + 0.85f * water_blend_pre * water_drag_scale) * web_drag_mult + web_sticky_add) * dt);
 
             float vx = (pool_.vx[i] + pool_.force_x[i] * inv_m * dt) * xy_drag_factor;
             float vy = (pool_.vy[i] + pool_.force_y[i] * inv_m * dt) * xy_drag_factor;
@@ -7159,6 +7373,8 @@ void Simulation::phase2_fast_parallel_commit() {
             }
 
             if ((pool_.flags[i] & kEntityFlagPendingDeath) == 0U) {
+                pool_.display_cached[i] = clamp_finite(act.display, 0.0f, 1.0f);
+                pool_.glow_cached[i] = clamp_finite(act.color_glow, 0.0f, 1.0f);
                 if (pose_local_dirty || std::abs(water_blend_now - water_blend_pre) > 1e-3f) {
                     sync_entity_poses(i);
                 }
@@ -7216,6 +7432,58 @@ void Simulation::phase2_fast_parallel_commit() {
                             mev.is_underwater = is_uw ? 1U : 0U;
                             (void)acoustics_.emit(mev);
                         }
+                    }
+
+                    // Active Milestone B organ triggers queued into worker TLS buffer (zero races).
+                    const uint32_t omask = pool_.organ_mask[i];
+                    auto& tls_trig = tls_effect_triggers_[wslot];
+                    if (EntityPool::mask_has_organ(omask, OrganType::VocalSac) &&
+                        pool_.vocal_cooldown[i] == 0U &&
+                        clamp_finite(act.vocal, 0.0f, 1.0f) > 0.50f &&
+                        pool_.energy[i] > 1.2f) {
+                        uint8_t vparam = 0U;
+                        for (uint32_t k = 0; k < bp.count; ++k) {
+                            if (b.is_segment_grown(k) && bp.segments[k].type == OrganType::VocalSac) {
+                                vparam = static_cast<uint8_t>(bp.segments[k].param % 3U);
+                                break;
+                            }
+                        }
+                        const Quat q_ent = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
+                        tls_trig.push_back(PendingEffectTrigger{
+                            OrganTriggerKind::VocalSac, i, vparam, static_cast<uint8_t>(is_uw ? 1U : 0U),
+                            Vec3{nx, ny, nz}, q_ent.forward()
+                        });
+                    }
+                    if (EntityPool::mask_has_organ(omask, OrganType::BioLauncher) &&
+                        pool_.launch_cooldown[i] == 0U &&
+                        pool_.stun_ticks[i] == 0U &&
+                        clamp_finite(act.launch, 0.0f, 1.0f) > 0.55f &&
+                        pool_.energy[i] > 1.8f) {
+                        const Quat q_ent = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
+                        const Vec3 ent_pos{nx, ny, nz};
+                        for (uint32_t k = 0; k < bp.count; ++k) {
+                            if (b.is_segment_grown(k) && bp.segments[k].type == OrganType::BioLauncher) {
+                                const Vec3 tip_w = ent_pos + q_ent.rotate_vec(b.poses[k].local_tip);
+                                const Vec3 dir_w = q_ent.rotate_vec(b.poses[k].local_orient.forward()).normalized(q_ent.forward());
+                                tls_trig.push_back(PendingEffectTrigger{
+                                    OrganTriggerKind::BioLauncher, i,
+                                    static_cast<uint8_t>(bp.segments[k].param % 3U),
+                                    static_cast<uint8_t>(is_uw ? 1U : 0U), tip_w, dir_w
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    if (EntityPool::mask_has_organ(omask, OrganType::Electrogen) &&
+                        pool_.shock_cooldown[i] == 0U &&
+                        pool_.stun_ticks[i] == 0U &&
+                        clamp_finite(act.shock, 0.0f, 1.0f) > 0.55f &&
+                        pool_.energy[i] > 2.2f) {
+                        const Quat q_ent = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
+                        tls_trig.push_back(PendingEffectTrigger{
+                            OrganTriggerKind::Electrogen, i, 0U, static_cast<uint8_t>(is_uw ? 1U : 0U),
+                            Vec3{nx, ny, nz}, q_ent.forward()
+                        });
                     }
                 }
             }
@@ -7301,6 +7569,26 @@ void Simulation::phase2_fast_parallel_commit() {
         }
     }
 
+    // Merge TLS Milestone B organ triggers in canonical entity/organ order and commit single-threaded.
+    for (const auto& tvec : tls_effect_triggers_) {
+        for (const PendingEffectTrigger& trig : tvec) {
+            pending_effect_triggers_.push_back(trig);
+        }
+    }
+    if (pending_effect_triggers_.size() > 1U) {
+        std::sort(
+            pending_effect_triggers_.begin(),
+            pending_effect_triggers_.end(),
+            [](const PendingEffectTrigger& a, const PendingEffectTrigger& b) noexcept {
+                if (a.entity_dense != b.entity_dense) {
+                    return a.entity_dense < b.entity_dense;
+                }
+                return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
+            }
+        );
+    }
+    commit_world_effects_and_triggers(dt, sea_z);
+
     // Step 2E: Reverse death sweep (<0.15 ms).
     for (uint32_t rev = count; rev > 0U; --rev) {
         const uint32_t i = rev - 1U;
@@ -7370,6 +7658,416 @@ void Simulation::phase2_fast_parallel_commit() {
         micro_pool_.rebuild_spatial_grid(config_, &thread_pool_, false);
     }
     acoustics_.rebuild_spatial_grid(config_);
+}
+
+void Simulation::commit_world_effects_and_triggers(float dt, float sea_z) noexcept {
+    const uint32_t ent_count = pool_.count();
+    const float world_w = config_.world_width;
+    const float world_h = config_.world_height;
+    const Topology topo = config_.topology;
+
+    // 1. Process active organ triggers (VocalSac, BioLauncher, Electrogen).
+    for (const PendingEffectTrigger& trig : pending_effect_triggers_) {
+        const uint32_t i = trig.entity_dense;
+        if (i >= ent_count || (pool_.flags[i] & kEntityFlagPendingDeath) != 0U) {
+            continue;
+        }
+        const bool is_uw = (trig.underwater != 0U);
+
+        if (trig.kind == OrganTriggerKind::VocalSac) {
+            if (pool_.vocal_cooldown[i] > 0U || pool_.energy[i] <= 1.2f) {
+                continue;
+            }
+            pool_.energy[i] = std::max(0.0f, pool_.energy[i] - 0.25f);
+            pool_.vocal_cooldown[i] = 36U;
+
+            SoundKind sk = SoundKind::Alarm;
+            float pitch_v = 0.85f;
+            float rad_mult = 1.45f;
+            float cr = 1.0f, cg = 0.42f, cb = 0.35f;
+            if (trig.param == 1U) {
+                sk = SoundKind::Courtship;
+                pitch_v = 0.55f;
+                rad_mult = 1.35f;
+                cr = 0.96f; cg = 0.50f; cb = 0.82f;
+            } else if (trig.param == 2U) {
+                sk = SoundKind::Rally;
+                pitch_v = 0.35f;
+                rad_mult = 1.40f;
+                cr = 0.35f; cg = 0.88f; cb = 0.95f;
+            }
+            const float call_radius = std::max(config_.social_radius, config_.sensor_radius) * rad_mult;
+
+            AcousticEvent ev{};
+            ev.x = trig.origin.x;
+            ev.y = trig.origin.y;
+            ev.z = trig.origin.z;
+            ev.intensity = 1.15f;
+            ev.radius = call_radius;
+            ev.pitch = pitch_v;
+            ev.source_id = pool_.id[i];
+            ev.species_id = pool_.species_id[i];
+            ev.group_id = pool_.group_id[i];
+            ev.family_id = pool_.family_id[i];
+            ev.kind = sk;
+            ev.is_underwater = trig.underwater;
+            (void)acoustics_.emit(ev);
+
+            WorldEffectDesc ring{};
+            ring.kind = WorldEffectKind::AcousticRing;
+            ring.source_id = pool_.id[i];
+            ring.source_species = pool_.species_id[i];
+            ring.x = trig.origin.x;
+            ring.y = trig.origin.y;
+            ring.z = trig.origin.z;
+            ring.radius = std::max(2.5f, pool_.radius[i] * 0.8f);
+            ring.max_radius = std::min(96.0f, call_radius * 0.40f);
+            ring.color_r = cr;
+            ring.color_g = cg;
+            ring.color_b = cb;
+            ring.payload = pitch_v;
+            ring.max_age_ticks = 32U;
+            ring.flags = is_uw ? kWorldEffectFlagUnderwater : 0U;
+            (void)world_effects_.spawn(ring);
+        } else if (trig.kind == OrganTriggerKind::BioLauncher) {
+            if (pool_.launch_cooldown[i] > 0U || pool_.energy[i] <= 1.8f) {
+                continue;
+            }
+            const Vec3 launch_dir = trig.dir.normalized({1.0f, 0.0f, 0.0f});
+            if (trig.param == 0U) {
+                // Silk/Web snare projectile
+                pool_.energy[i] = std::max(0.0f, pool_.energy[i] - 0.85f);
+                pool_.launch_cooldown[i] = 90U;
+                WorldEffectDesc bolt{};
+                bolt.kind = WorldEffectKind::SilkProjectile;
+                bolt.source_id = pool_.id[i];
+                bolt.source_species = pool_.species_id[i];
+                bolt.x = apply_topology_coord(trig.origin.x + launch_dir.x * 1.5f, world_w, topo);
+                bolt.y = apply_topology_coord(trig.origin.y + launch_dir.y * 1.5f, world_h, topo);
+                bolt.z = trig.origin.z + launch_dir.z * 1.5f;
+                const float spd = is_uw ? 64.0f : 82.0f;
+                bolt.vx = launch_dir.x * spd;
+                bolt.vy = launch_dir.y * spd;
+                bolt.vz = launch_dir.z * spd;
+                bolt.radius = 2.6f;
+                bolt.max_radius = 2.6f;
+                bolt.color_r = 0.92f;
+                bolt.color_g = 0.95f;
+                bolt.color_b = 1.00f;
+                bolt.payload = 150.0f; // web_ticks duration
+                bolt.max_age_ticks = 60U;
+                bolt.flags = is_uw ? kWorldEffectFlagUnderwater : 0U;
+                (void)world_effects_.spawn(bolt);
+            } else if (trig.param == 1U) {
+                // Ink/Smoke LOS-occluding escape cloud (4s = 240 ticks)
+                pool_.energy[i] = std::max(0.0f, pool_.energy[i] - 1.10f);
+                pool_.launch_cooldown[i] = 150U;
+                WorldEffectDesc cloud{};
+                cloud.kind = WorldEffectKind::InkCloud;
+                cloud.source_id = pool_.id[i];
+                cloud.source_species = pool_.species_id[i];
+                cloud.x = apply_topology_coord(trig.origin.x, world_w, topo);
+                cloud.y = apply_topology_coord(trig.origin.y, world_h, topo);
+                cloud.z = trig.origin.z;
+                cloud.radius = 5.5f;
+                cloud.max_radius = 26.0f;
+                cloud.color_r = is_uw ? 0.08f : 0.22f;
+                cloud.color_g = is_uw ? 0.09f : 0.20f;
+                cloud.color_b = is_uw ? 0.18f : 0.24f;
+                cloud.payload = 1.0f;
+                cloud.max_age_ticks = 240U;
+                cloud.flags = is_uw ? kWorldEffectFlagUnderwater : 0U;
+                (void)world_effects_.spawn(cloud);
+            } else {
+                // Spit Venom toxic globule
+                pool_.energy[i] = std::max(0.0f, pool_.energy[i] - 0.95f);
+                pool_.launch_cooldown[i] = 75U;
+                WorldEffectDesc glob{};
+                glob.kind = WorldEffectKind::VenomGlobule;
+                glob.source_id = pool_.id[i];
+                glob.source_species = pool_.species_id[i];
+                glob.x = apply_topology_coord(trig.origin.x + launch_dir.x * 1.5f, world_w, topo);
+                glob.y = apply_topology_coord(trig.origin.y + launch_dir.y * 1.5f, world_h, topo);
+                glob.z = trig.origin.z + launch_dir.z * 1.5f;
+                const float spd = is_uw ? 68.0f : 88.0f;
+                glob.vx = launch_dir.x * spd;
+                glob.vy = launch_dir.y * spd;
+                glob.vz = launch_dir.z * spd;
+                glob.radius = 2.2f;
+                glob.max_radius = 2.2f;
+                glob.color_r = 0.45f;
+                glob.color_g = 0.98f;
+                glob.color_b = 0.22f;
+                glob.payload = 1.35f; // base toxin dose
+                glob.max_age_ticks = 45U;
+                glob.flags = is_uw ? kWorldEffectFlagUnderwater : 0U;
+                (void)world_effects_.spawn(glob);
+            }
+        } else if (trig.kind == OrganTriggerKind::Electrogen) {
+            if (pool_.shock_cooldown[i] > 0U || pool_.energy[i] <= 2.2f) {
+                continue;
+            }
+            pool_.energy[i] = std::max(0.0f, pool_.energy[i] - 1.80f);
+            pool_.shock_cooldown[i] = 120U;
+
+            const float shock_range = is_uw ? 48.0f : 24.0f;
+            const float shock_range_sq = shock_range * shock_range;
+            uint32_t arcs_spawned = 0U;
+            const float* xs = pool_.x.data();
+            const float* ys = pool_.y.data();
+            const float* radii = pool_.radius.data();
+
+            spatial_hash_.query_circle(
+                trig.origin.x, trig.origin.y, shock_range + pool_.radius[i],
+                xs, ys, radii, true,
+                [&](uint32_t j, float dx, float dy, float /*d2*/) {
+                    if (j == i || j >= ent_count) {
+                        return;
+                    }
+                    if ((pool_.flags[j] & (kEntityFlagPendingDeath | kEntityFlagSpore)) != 0U) {
+                        return;
+                    }
+                    const float dz = pool_.z[j] - trig.origin.z;
+                    const float dist3_sq = dx * dx + dy * dy + dz * dz;
+                    const float eff_r = shock_range + pool_.radius[j];
+                    if (dist3_sq > eff_r * eff_r) {
+                        return;
+                    }
+                    const float falloff = std::clamp(
+                        1.0f - std::sqrt(dist3_sq) / std::max(eff_r, 1.0f),
+                        0.25f, 1.0f
+                    );
+                    const float drain = std::min(pool_.energy[j] * 0.22f, 4.0f * falloff);
+                    pool_.energy[j] = std::max(0.0f, pool_.energy[j] - drain);
+                    const uint16_t stun_dur = static_cast<uint16_t>(std::lround(30.0f + 30.0f * falloff));
+                    if (pool_.stun_ticks[j] < stun_dur) {
+                        pool_.stun_ticks[j] = stun_dur;
+                    }
+                    pool_.alarm_level[j] = std::max(pool_.alarm_level[j], 0.90f);
+                    if (config_.enable_ecology && pool_.energy[j] <= 0.0f) {
+                        pool_.flags[j] = static_cast<uint8_t>(pool_.flags[j] | kEntityFlagPendingDeath);
+                    }
+                    if (arcs_spawned < 4U) {
+                        WorldEffectDesc arc{};
+                        arc.kind = WorldEffectKind::ElectricPulse;
+                        arc.source_id = pool_.id[i];
+                        arc.source_species = pool_.species_id[i];
+                        arc.target_handle = pool_.handle_at(j);
+                        arc.x = trig.origin.x;
+                        arc.y = trig.origin.y;
+                        arc.z = trig.origin.z;
+                        arc.vx = pool_.x[j];
+                        arc.vy = pool_.y[j];
+                        arc.vz = pool_.z[j];
+                        arc.radius = 2.0f;
+                        arc.max_radius = shock_range;
+                        arc.color_r = 0.25f;
+                        arc.color_g = 0.92f;
+                        arc.color_b = 1.00f;
+                        arc.max_age_ticks = 14U;
+                        arc.flags = static_cast<uint8_t>(
+                            (is_uw ? kWorldEffectFlagUnderwater : 0U) | kWorldEffectFlagHasEndpoint
+                        );
+                        (void)world_effects_.spawn(arc);
+                        ++arcs_spawned;
+                    }
+                }
+            );
+
+            // Always spawn a visible expanding shockwave ring at emitter
+            (void)shock_range_sq;
+            WorldEffectDesc pulse{};
+            pulse.kind = WorldEffectKind::ElectricPulse;
+            pulse.source_id = pool_.id[i];
+            pulse.source_species = pool_.species_id[i];
+            pulse.x = trig.origin.x;
+            pulse.y = trig.origin.y;
+            pulse.z = trig.origin.z;
+            pulse.radius = std::max(3.0f, pool_.radius[i]);
+            pulse.max_radius = shock_range;
+            pulse.color_r = 0.25f;
+            pulse.color_g = 0.92f;
+            pulse.color_b = 1.00f;
+            pulse.max_age_ticks = 16U;
+            pulse.flags = is_uw ? kWorldEffectFlagUnderwater : 0U;
+            (void)world_effects_.spawn(pulse);
+        }
+    }
+    pending_effect_triggers_.clear();
+
+    // 2. Advance active WorldEffectPool entries (reverse dense order for safe O(1) swap-and-pop).
+    const float* xs = pool_.x.data();
+    const float* ys = pool_.y.data();
+    const float* radii = pool_.radius.data();
+    const uint32_t eff_cnt = world_effects_.count();
+
+    for (uint32_t rev = eff_cnt; rev > 0U; --rev) {
+        const uint32_t e = rev - 1U;
+        ++world_effects_.age_ticks[e];
+        if (world_effects_.age_ticks[e] >= world_effects_.max_age_ticks[e]) {
+            world_effects_.despawn_dense(e);
+            continue;
+        }
+
+        const auto ek = static_cast<WorldEffectKind>(world_effects_.kind[e]);
+        const float age_f = static_cast<float>(world_effects_.age_ticks[e]) /
+                            static_cast<float>(std::max<uint16_t>(world_effects_.max_age_ticks[e], 1U));
+
+        if (ek == WorldEffectKind::InkCloud) {
+            // Fast initial bloom followed by gradual drift
+            const float bloom = 1.0f - (1.0f - age_f) * (1.0f - age_f) * (1.0f - age_f);
+            world_effects_.radius[e] = 5.5f + (world_effects_.max_radius[e] - 5.5f) * bloom;
+            const Vec2 fl = fields_.sample_flow(world_effects_.x[e], world_effects_.y[e]);
+            world_effects_.x[e] = apply_topology_coord(world_effects_.x[e] + fl.x * 0.20f * dt, world_w, topo);
+            world_effects_.y[e] = apply_topology_coord(world_effects_.y[e] + fl.y * 0.20f * dt, world_h, topo);
+        } else if (ek == WorldEffectKind::AcousticRing ||
+                   (ek == WorldEffectKind::ElectricPulse &&
+                    (world_effects_.flags[e] & kWorldEffectFlagHasEndpoint) == 0U)) {
+            world_effects_.radius[e] += (world_effects_.max_radius[e] - world_effects_.radius[e]) *
+                                        std::min(1.0f, 7.0f * dt);
+        } else if (ek == WorldEffectKind::WebAnchor) {
+            const uint32_t td = pool_.resolve_dense(world_effects_.target_handle[e]);
+            if (td == EntityHandle::kInvalidSlot || td >= ent_count ||
+                (pool_.flags[td] & kEntityFlagPendingDeath) != 0U ||
+                pool_.web_ticks[td] == 0U) {
+                world_effects_.despawn_dense(e);
+                continue;
+            }
+            world_effects_.vx[e] = pool_.x[td];
+            world_effects_.vy[e] = pool_.y[td];
+            world_effects_.vz[e] = pool_.z[td];
+        } else if (ek == WorldEffectKind::SilkProjectile || ek == WorldEffectKind::VenomGlobule) {
+            const bool uw = (world_effects_.z[e] < sea_z);
+            const float drag_f = std::exp(-(uw ? 1.8f : 0.45f) * dt);
+            world_effects_.vx[e] *= drag_f;
+            world_effects_.vy[e] *= drag_f;
+            world_effects_.vz[e] = (world_effects_.vz[e] - (uw ? 2.5f : 14.0f) * dt) * drag_f;
+
+            const float nx = world_effects_.x[e] + world_effects_.vx[e] * dt;
+            const float ny = world_effects_.y[e] + world_effects_.vy[e] * dt;
+            const float nz = world_effects_.z[e] + world_effects_.vz[e] * dt;
+
+            if (topo == Topology::Bounded && (nx < 0.0f || nx >= world_w || ny < 0.0f || ny >= world_h)) {
+                world_effects_.despawn_dense(e);
+                continue;
+            }
+            const float wx = apply_topology_coord(nx, world_w, topo);
+            const float wy = apply_topology_coord(ny, world_h, topo);
+            const float terr_h = fields_.sample_height(wx, wy);
+            if (nz <= terr_h || (fields_.is_rock_at(wx, wy) && nz <= terr_h + kRockBarrierHeight)) {
+                world_effects_.despawn_dense(e);
+                continue;
+            }
+            world_effects_.x[e] = wx;
+            world_effects_.y[e] = wy;
+            world_effects_.z[e] = nz;
+
+            // Check hit against living non-source entities
+            uint32_t hit_dense = EntityHandle::kInvalidSlot;
+            float best_d2 = 1e30f;
+            const uint64_t src_id = world_effects_.source_id[e];
+            const float pr = world_effects_.radius[e];
+            if (ent_count > 0U) {
+                spatial_hash_.query_circle(
+                    wx, wy, pr + 20.0f, xs, ys, radii, true,
+                    [&](uint32_t j, float dx, float dy, float /*d2*/) {
+                        if (j >= ent_count || pool_.id[j] == src_id) {
+                            return;
+                        }
+                        if ((pool_.flags[j] & (kEntityFlagPendingDeath | kEntityFlagSpore)) != 0U) {
+                            return;
+                        }
+                        const float dz = pool_.z[j] - nz;
+                        const float hit_r = pr + pool_.radius[j];
+                        const float d3_sq = dx * dx + dy * dy + dz * dz;
+                        if (d3_sq <= hit_r * hit_r &&
+                            (d3_sq < best_d2 || (d3_sq == best_d2 && j < hit_dense))) {
+                            best_d2 = d3_sq;
+                            hit_dense = j;
+                        }
+                    }
+                );
+            }
+            if (hit_dense != EntityHandle::kInvalidSlot) {
+                if (ek == WorldEffectKind::SilkProjectile) {
+                    const uint16_t dur = static_cast<uint16_t>(std::clamp(world_effects_.payload[e], 60.0f, 300.0f));
+                    if (pool_.web_ticks[hit_dense] < dur) {
+                        pool_.web_ticks[hit_dense] = dur;
+                    }
+                    const uint16_t eff_dur = pool_.web_ticks[hit_dense];
+                    const float anchor_z = std::max(
+                        fields_.sample_height(pool_.x[hit_dense], pool_.y[hit_dense]) + 0.5f,
+                        pool_.z[hit_dense] - pool_.radius[hit_dense] * 0.5f
+                    );
+                    pool_.web_anchor_x[hit_dense] = pool_.x[hit_dense];
+                    pool_.web_anchor_y[hit_dense] = pool_.y[hit_dense];
+                    pool_.web_anchor_z[hit_dense] = anchor_z;
+                    pool_.vx[hit_dense] *= 0.50f;
+                    pool_.vy[hit_dense] *= 0.50f;
+                    pool_.vz[hit_dense] *= 0.50f;
+                    pool_.alarm_level[hit_dense] = std::max(pool_.alarm_level[hit_dense], 0.75f);
+
+                    const EntityHandle hit_handle = pool_.handle_at(hit_dense);
+                    uint32_t existing_anchor = EntityHandle::kInvalidSlot;
+                    const uint32_t cur_we_cnt = world_effects_.count();
+                    const uint8_t web_anchor_raw = static_cast<uint8_t>(WorldEffectKind::WebAnchor);
+                    for (uint32_t w = 0; w < cur_we_cnt; ++w) {
+                        if (world_effects_.kind[w] == web_anchor_raw &&
+                            world_effects_.target_handle[w] == hit_handle) {
+                            existing_anchor = w;
+                            break;
+                        }
+                    }
+
+                    if (existing_anchor != EntityHandle::kInvalidSlot) {
+                        // Refresh existing WebAnchor in-place rather than leaking duplicate stale tethers.
+                        world_effects_.source_id[existing_anchor] = src_id;
+                        world_effects_.source_species[existing_anchor] = world_effects_.source_species[e];
+                        world_effects_.x[existing_anchor] = pool_.x[hit_dense];
+                        world_effects_.y[existing_anchor] = pool_.y[hit_dense];
+                        world_effects_.z[existing_anchor] = anchor_z;
+                        world_effects_.vx[existing_anchor] = pool_.x[hit_dense];
+                        world_effects_.vy[existing_anchor] = pool_.y[hit_dense];
+                        world_effects_.vz[existing_anchor] = pool_.z[hit_dense];
+                        world_effects_.age_ticks[existing_anchor] = 0U;
+                        world_effects_.max_age_ticks[existing_anchor] = static_cast<uint16_t>(
+                            eff_dur + (existing_anchor < e ? 1U : 0U)
+                        );
+                        world_effects_.despawn_dense(e);
+                    } else {
+                        WorldEffectDesc tether{};
+                        tether.kind = WorldEffectKind::WebAnchor;
+                        tether.source_id = src_id;
+                        tether.source_species = world_effects_.source_species[e];
+                        tether.target_handle = hit_handle;
+                        tether.x = pool_.x[hit_dense];
+                        tether.y = pool_.y[hit_dense];
+                        tether.z = anchor_z;
+                        tether.vx = pool_.x[hit_dense];
+                        tether.vy = pool_.y[hit_dense];
+                        tether.vz = pool_.z[hit_dense];
+                        tether.radius = 2.0f;
+                        tether.max_radius = 2.0f;
+                        tether.color_r = 0.92f;
+                        tether.color_g = 0.95f;
+                        tether.color_b = 1.00f;
+                        tether.max_age_ticks = eff_dur;
+                        tether.flags = kWorldEffectFlagHasEndpoint;
+                        world_effects_.despawn_dense(e);
+                        (void)world_effects_.spawn(tether);
+                    }
+                } else {
+                    const float res = pool_.traits[hit_dense].toxin_resistance;
+                    const float dose = world_effects_.payload[e] * (1.0f - 0.70f * res);
+                    pool_.toxin_load[hit_dense] = std::min(10.0f, pool_.toxin_load[hit_dense] + dose);
+                    pool_.alarm_level[hit_dense] = std::max(pool_.alarm_level[hit_dense], 0.85f);
+                    world_effects_.despawn_dense(e);
+                }
+            }
+        }
+    }
+
+    world_effects_.rebuild_ink_index();
 }
 
 void Simulation::update_social_groups() noexcept {
@@ -8763,6 +9461,14 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_u8(pool_.social_activity_flags[i]);
         hasher.mix_u32(pool_.spar_partner[i].slot);
         hasher.mix_u32(pool_.spar_partner[i].generation);
+        hasher.mix_u32(pool_.stun_ticks[i]);
+        hasher.mix_u32(pool_.web_ticks[i]);
+        hasher.mix_f32(pool_.web_anchor_x[i]);
+        hasher.mix_f32(pool_.web_anchor_y[i]);
+        hasher.mix_f32(pool_.web_anchor_z[i]);
+        hasher.mix_u32(pool_.vocal_cooldown[i]);
+        hasher.mix_u32(pool_.launch_cooldown[i]);
+        hasher.mix_u32(pool_.shock_cooldown[i]);
 
         const BodyState& b = pool_.body[i];
         hasher.mix_u32(b.grown_mask);
@@ -8782,6 +9488,7 @@ uint64_t Simulation::compute_state_hash() const noexcept {
     fields_.hash_state(hasher);
     micro_pool_.hash_state(hasher);
     acoustics_.hash_state(hasher);
+    world_effects_.hash_state(hasher);
     return hasher.finish();
 }
 

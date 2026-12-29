@@ -52,8 +52,23 @@ enum class OrganType : uint8_t {
     Grip = 10,            // Anchors to substrate/cliffs OR latches onto living host to siphon energy
     SporeSac = 11,        // Launches low-cost drifting propagule spores
     Wing = 12,            // Lightweight aerodynamic airfoil membrane producing lift & flapping thrust
-    Count = 13
+    VocalSac = 13,        // Active acoustic emitter controlled by O_VOCAL + seg.param pitch/call register
+    Ear = 14,             // Directional mechanoreceptor / lateral line (2.5x acoustic range & precise azimuth)
+    BioLauncher = 15,     // Ranged bio-effector (param%3: 0=Silk/Web, 1=Ink/Smoke LOS blocker, 2=Spit Venom)
+    Electrogen = 16,      // Short-range bio-electric stun pulse (O_SHOCK, 2x range underwater)
+    Crest = 17,           // Lightweight ornamental display frill / deep-sea bioluminescent micro-fauna lure
+    Count = 18
 };
+
+enum class SkinPatternType : uint8_t {
+    Solid = 0,
+    Countershaded = 1,
+    WarningStripes = 2,
+    CamoSpots = 3,
+    BiolumBands = 4,
+    Count = 5
+};
+constexpr uint32_t kSkinPatternTypeCount = static_cast<uint32_t>(SkinPatternType::Count);
 
 using CellType = OrganType; // Compatibility alias for Milestone 7/8 transition
 constexpr uint32_t kOrganTypeCount = static_cast<uint32_t>(OrganType::Count);
@@ -185,7 +200,20 @@ struct PhysiologyTraits {
     float parental_care = 0.30f;          // [0, 1]: family bonding, juvenile feeding & protection
     float pack_coordination = 0.30f;      // [0, 1]: group hunting rally, flanking & kill sharing
     float sexual_dimorphism = 0.35f;      // [0, 1]: < 0.25 allows hermaphrodites; >= 0.25 Male/Female split + dimorphic traits
+    uint8_t pattern_type = 0;             // SkinPatternType [0..4]: Solid/Countershaded/WarningStripes/CamoSpots/BiolumBands
+    float pattern_scale = 0.50f;          // [0.15, 1.0]: procedural skin pattern frequency/scale
+    float pattern_contrast = 0.35f;       // [0, 1]: procedural skin pattern contrast & aposematic/camo salience
 };
+
+[[nodiscard]] constexpr uint8_t pack_skin_pattern_byte(const PhysiologyTraits& t) noexcept {
+    const uint8_t ptype = static_cast<uint8_t>(t.pattern_type % kSkinPatternTypeCount) & 0x07U;
+    const float sc_n = (t.pattern_scale - 0.15f) / 0.85f;
+    const int sc_q = static_cast<int>(sc_n * 3.0f + 0.5f);
+    const uint8_t sc2 = static_cast<uint8_t>(sc_q < 0 ? 0 : (sc_q > 3 ? 3 : sc_q));
+    const int ct_q = static_cast<int>(t.pattern_contrast * 7.0f + 0.5f);
+    const uint8_t ct3 = static_cast<uint8_t>(ct_q < 0 ? 0 : (ct_q > 7 ? 7 : ct_q));
+    return static_cast<uint8_t>(ptype | (sc2 << 3U) | (ct3 << 5U));
+}
 
 struct ActuatorState {
     float gait_drive = 0.0f;                      // [-1, 1] Primary locomotion / CPG gait drive

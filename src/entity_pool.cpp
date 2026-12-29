@@ -76,6 +76,9 @@ void EntityPool::init(uint32_t capacity) {
 
     organ_mask.assign(capacity, 1U);
     sim_lod_tier.assign(capacity, 0U);
+    pattern_byte_cached.assign(capacity, 0U);
+    display_cached.assign(capacity, 0.0f);
+    glow_cached.assign(capacity, 0.0f);
     core_rz_cached.assign(capacity, 1.0f);
     diet_cached.assign(capacity, 0.0f);
     sociability_cached.assign(capacity, 0.35f);
@@ -84,6 +87,15 @@ void EntityPool::init(uint32_t capacity) {
     cached_prop_force_local.assign(capacity, Vec3{});
     cached_prop_torque_local.assign(capacity, Vec3{});
     cached_prop_burn.assign(capacity, 0.0f);
+
+    stun_ticks.assign(capacity, 0U);
+    web_ticks.assign(capacity, 0U);
+    web_anchor_x.assign(capacity, 0.0f);
+    web_anchor_y.assign(capacity, 0.0f);
+    web_anchor_z.assign(capacity, 0.0f);
+    vocal_cooldown.assign(capacity, 0U);
+    launch_cooldown.assign(capacity, 0U);
+    shock_cooldown.assign(capacity, 0U);
 
     blueprint.assign(capacity, BodyBlueprint{});
     body.assign(capacity, BodyState{});
@@ -307,6 +319,7 @@ void EntityPool::sync_trait_scalars(uint32_t idx) noexcept {
     sociability_cached[idx] = tr.sociability;
     dom_drive_cached[idx] = tr.dominance_drive;
     pack_coord_cached[idx] = tr.pack_coordination;
+    pattern_byte_cached[idx] = pack_skin_pattern_byte(tr);
 }
 
 void EntityPool::rebuild_derived_caches() noexcept {
@@ -322,6 +335,8 @@ void EntityPool::rebuild_derived_caches() noexcept {
         core_rz_cached[i] = std::max(0.5f, blueprint[i].segments[0].radius_y);
         sync_trait_scalars(i);
         sim_lod_tier[i] = 0U;
+        display_cached[i] = sanitize_clamp(actuators[i].display, 0.0f, 1.0f, 0.0f);
+        glow_cached[i] = sanitize_clamp(actuators[i].color_glow, 0.0f, 1.0f, 0.0f);
         cached_prop_force_local[i] = Vec3{};
         cached_prop_torque_local[i] = Vec3{};
         cached_prop_burn[i] = 0.0f;
@@ -471,6 +486,8 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
 
     sync_trait_scalars(idx);
     sim_lod_tier[idx] = 0U;
+    display_cached[idx] = 0.0f;
+    glow_cached[idx] = 0.0f;
     cached_prop_force_local[idx] = Vec3{};
     cached_prop_torque_local[idx] = Vec3{};
     cached_prop_burn[idx] = 0.0f;
@@ -506,6 +523,15 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     latch_anchor_x[idx] = 0.0f;
     latch_anchor_y[idx] = 0.0f;
     latch_anchor_z[idx] = 0.0f;
+
+    stun_ticks[idx] = 0U;
+    web_ticks[idx] = 0U;
+    web_anchor_x[idx] = 0.0f;
+    web_anchor_y[idx] = 0.0f;
+    web_anchor_z[idx] = 0.0f;
+    vocal_cooldown[idx] = 0U;
+    launch_cooldown[idx] = 0U;
+    shock_cooldown[idx] = 0U;
 
     sex[idx] = static_cast<uint8_t>(desc.sex) < static_cast<uint8_t>(BiologicalSex::Count)
         ? desc.sex
@@ -685,6 +711,9 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
 
     organ_mask[dst] = organ_mask[src];
     sim_lod_tier[dst] = sim_lod_tier[src];
+    pattern_byte_cached[dst] = pattern_byte_cached[src];
+    display_cached[dst] = display_cached[src];
+    glow_cached[dst] = glow_cached[src];
     core_rz_cached[dst] = core_rz_cached[src];
     diet_cached[dst] = diet_cached[src];
     sociability_cached[dst] = sociability_cached[src];
@@ -693,6 +722,15 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     cached_prop_force_local[dst] = cached_prop_force_local[src];
     cached_prop_torque_local[dst] = cached_prop_torque_local[src];
     cached_prop_burn[dst] = cached_prop_burn[src];
+
+    stun_ticks[dst] = stun_ticks[src];
+    web_ticks[dst] = web_ticks[src];
+    web_anchor_x[dst] = web_anchor_x[src];
+    web_anchor_y[dst] = web_anchor_y[src];
+    web_anchor_z[dst] = web_anchor_z[src];
+    vocal_cooldown[dst] = vocal_cooldown[src];
+    launch_cooldown[dst] = launch_cooldown[src];
+    shock_cooldown[dst] = shock_cooldown[src];
 
     blueprint[dst] = blueprint[src];
     body[dst] = body[src];

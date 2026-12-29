@@ -235,6 +235,13 @@ export function createArmorPlateMesh() {
   const idxArr = new Uint16Array(indices);
   const normArr = computeSmoothNormals(posArr, idxArr);
   weldGridSeamNormals(normArr, rings, radialSegs);
+  // Assign exact outward axial normals at collapsed start/end poles (u=0 -> -X, u=1 -> +X)
+  for (let j = 0; j <= radialSegs; ++j) {
+    const p0 = j * 3;
+    normArr[p0] = -1; normArr[p0 + 1] = 0; normArr[p0 + 2] = 0;
+    const p1 = (rings * stride + j) * 3;
+    normArr[p1] = 1; normArr[p1 + 1] = 0; normArr[p1 + 2] = 0;
+  }
   return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
 }
 
@@ -507,4 +514,399 @@ export function createMicroSwarmMesh() {
     8, 9, 10,
   ]);
   return { positions, normals: computeSmoothNormals(positions, indices), uvs, indices };
+}
+
+// ============================================================================
+// Milestone B Bespoke Procedural Organ Meshes (+X [0..1], Y = width, Z = height)
+// ============================================================================
+
+// Helper: append an organic curved mandible/claw tube along +X with custom profile callback
+function appendCurvedPart(positions, uvs, indices, rings, radialSegs, uvYTag, sampleFn) {
+  const base = positions.length / 3;
+  for (let i = 0; i <= rings; ++i) {
+    const u = i / rings;
+    const p = sampleFn(u);
+    for (let j = 0; j <= radialSegs; ++j) {
+      const phi = (j / radialSegs) * Math.PI * 2;
+      const cy = Math.cos(phi);
+      const cz = Math.sin(phi);
+      positions.push(
+        p.x,
+        p.cy + cy * p.ry,
+        p.cz + cz * p.rz
+      );
+      uvs.push(u, uvYTag);
+    }
+  }
+  const stride = radialSegs + 1;
+  for (let i = 0; i < rings; ++i) {
+    for (let j = 0; j < radialSegs; ++j) {
+      const a = base + i * stride + j;
+      const b = base + (i + 1) * stride + j;
+      const c = base + (i + 1) * stride + (j + 1);
+      const d = base + i * stride + (j + 1);
+      indices.push(a, d, b, b, d, c);
+    }
+  }
+}
+
+// 14. Split Upper & Lower Mandible Jaw Pair (uv.y = 0.25 upper +Z, uv.y = 0.75 lower -Z).
+export function createMouthJawMesh() {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const rings = 6;
+  const radial = 7;
+
+  // Upper jaw (+Z, curves gently down at tip into fang-beak)
+  appendCurvedPart(positions, uvs, indices, rings, radial, 0.25, (u) => {
+    const env = Math.sin(Math.pow(u, 0.65) * Math.PI * 0.92 + 0.08);
+    return {
+      x: u * 1.15,
+      cy: 0.0,
+      cz: 0.22 + 0.26 * Math.sin(u * Math.PI * 0.75) - 0.14 * u * u,
+      ry: (0.98 - 0.58 * u) * Math.max(0.18, env),
+      rz: (0.44 - 0.22 * u) * Math.max(0.22, env),
+    };
+  });
+
+  // Lower jaw (-Z, curves gently up toward upper tip)
+  appendCurvedPart(positions, uvs, indices, rings, radial, 0.75, (u) => {
+    const env = Math.sin(Math.pow(u, 0.65) * Math.PI * 0.92 + 0.08);
+    return {
+      x: u * 1.10,
+      cy: 0.0,
+      cz: -0.22 - 0.22 * Math.sin(u * Math.PI * 0.75) + 0.14 * u * u,
+      ry: (0.90 - 0.56 * u) * Math.max(0.18, env),
+      rz: (0.38 - 0.18 * u) * Math.max(0.22, env),
+    };
+  });
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return { positions: posArr, normals: computeSmoothNormals(posArr, idxArr), uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 15. Articulated Twin-Claw Pincer / Suction Grip (uv.y = 0.25 left +Y, uv.y = 0.75 right -Y).
+export function createPincerGripMesh() {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const rings = 6;
+  const radial = 6;
+
+  // Base suction palm cuff (uv.y = 0.50 -> stays anchored at hinge)
+  appendCurvedPart(positions, uvs, indices, 3, radial, 0.50, (u) => {
+    const env = Math.sin(u * Math.PI * 0.85 + 0.15);
+    return {
+      x: u * 0.34,
+      cy: 0.0,
+      cz: 0.0,
+      ry: 0.92 * env,
+      rz: 0.78 * env,
+    };
+  });
+
+  // Left claw (+Y, bows outward then hooks inward at tip)
+  appendCurvedPart(positions, uvs, indices, rings, radial, 0.25, (u) => {
+    const bow = Math.sin(u * Math.PI) * 0.58;
+    const taper = Math.pow(1.0 - u * 0.88, 0.70);
+    return {
+      x: 0.16 + u * 1.04,
+      cy: 0.34 + bow - 0.32 * u * u,
+      cz: 0.0,
+      ry: 0.36 * taper,
+      rz: 0.42 * taper,
+    };
+  });
+
+  // Right claw (-Y, mirror hook)
+  appendCurvedPart(positions, uvs, indices, rings, radial, 0.75, (u) => {
+    const bow = Math.sin(u * Math.PI) * 0.58;
+    const taper = Math.pow(1.0 - u * 0.88, 0.70);
+    return {
+      x: 0.16 + u * 1.04,
+      cy: -(0.34 + bow - 0.32 * u * u),
+      cz: 0.0,
+      ry: 0.36 * taper,
+      rz: 0.42 * taper,
+    };
+  });
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return { positions: posArr, normals: computeSmoothNormals(posArr, idxArr), uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 16. Translucent Pulsing Organ Sac Bulb (Venom, SporeSac, PheromoneGland, VocalSac).
+export function createSacBulbMesh(radialSegs = 10, rings = 8) {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= rings; ++i) {
+    const u = i / rings;
+    // Pinched stem at u=0, plump inflated globe centered around u=0.58, rounded tip at u=1
+    const bulb = Math.sin(u * Math.PI);
+    const swell = 0.62 + 0.68 * Math.exp(-Math.pow((u - 0.58) / 0.28, 2.0));
+    const r = Math.pow(Math.max(0, bulb), 0.52) * swell;
+    const x = u * 1.06;
+    for (let j = 0; j <= radialSegs; ++j) {
+      const v = j / radialSegs;
+      const phi = v * Math.PI * 2;
+      positions.push(x, Math.cos(phi) * r, Math.sin(phi) * r);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < rings; ++i) {
+    for (let j = 0; j < radialSegs; ++j) {
+      const a = i * stride + j;
+      const b = (i + 1) * stride + j;
+      const c = (i + 1) * stride + (j + 1);
+      const d = i * stride + (j + 1);
+      if (i > 0) indices.push(a, d, b);
+      if (i < rings - 1) indices.push(b, d, c);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, rings, radialSegs);
+  // Assign exact outward axial normals at collapsed start/end poles (u=0 -> -X, u=1 -> +X)
+  for (let j = 0; j <= radialSegs; ++j) {
+    const p0 = j * 3;
+    normArr[p0] = -1; normArr[p0 + 1] = 0; normArr[p0 + 2] = 0;
+    const p1 = (rings * stride + j) * 3;
+    normArr[p1] = 1; normArr[p1 + 1] = 0; normArr[p1 + 2] = 0;
+  }
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 17. Fanned Ornamental Display Crest Frill (scalloped radial membrane rays; unfolds via display actuator).
+export function createCrestFrillMesh() {
+  const rays = 8;
+  const steps = 4;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let s = 0; s <= steps; ++s) {
+    const u = s / steps;
+    for (let r = 0; r <= rays; ++r) {
+      const v = r / rays; // 0..1 across fan width
+      const fanAng = (v - 0.5) * 1.85; // Fan spread in XY/XZ
+      const scallop = 1.0 + 0.12 * Math.sin(v * Math.PI * rays);
+      const dist = (0.12 + 1.08 * u) * scallop;
+      const x = Math.cos(fanAng * 0.65) * dist;
+      const y = Math.sin(fanAng) * dist * (0.28 + 1.05 * u);
+      const z = Math.sin(u * Math.PI * 0.85) * 0.35 + Math.cos(fanAng) * 0.18 * u;
+      positions.push(x, y, z);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = rays + 1;
+  for (let s = 0; s < steps; ++s) {
+    for (let r = 0; r < rays; ++r) {
+      const a = s * stride + r;
+      const b = (s + 1) * stride + r;
+      const c = (s + 1) * stride + (r + 1);
+      const d = s * stride + (r + 1);
+      indices.push(a, d, b, b, d, c);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return { positions: posArr, normals: computeSmoothNormals(posArr, idxArr), uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 18. BioLauncher Tapered Siphon / Armored Bio-Nozzle along +X [0..1.14].
+export function createNozzleMesh(radialSegs = 10) {
+  const profile = [
+    { x: 0.00, r: 0.65 },
+    { x: 0.18, r: 1.05 }, // Muscular collar swell
+    { x: 0.38, r: 0.88 },
+    { x: 0.72, r: 0.64 }, // Tapered barrel
+    { x: 0.96, r: 0.56 },
+    { x: 1.10, r: 0.78 }, // Flared muzzle lip
+    { x: 1.14, r: 0.44 }, // Inner bore rim
+  ];
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const rings = profile.length - 1;
+
+  for (let i = 0; i <= rings; ++i) {
+    const u = i / rings;
+    const pr = profile[i];
+    for (let j = 0; j <= radialSegs; ++j) {
+      const v = j / radialSegs;
+      const phi = v * Math.PI * 2;
+      positions.push(pr.x, Math.cos(phi) * pr.r, Math.sin(phi) * pr.r);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < rings; ++i) {
+    for (let j = 0; j < radialSegs; ++j) {
+      const a = i * stride + j;
+      const b = (i + 1) * stride + j;
+      const c = (i + 1) * stride + (j + 1);
+      const d = i * stride + (j + 1);
+      indices.push(a, d, b, b, d, c);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, rings, radialSegs);
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 19. Directional Acoustic Pinna / Lateral-Line Ear Fin along +X [0..1.08].
+export function createEarFinMesh() {
+  const rings = 6;
+  const cols = 6;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= rings; ++i) {
+    const u = i / rings;
+    const x = u * 1.08;
+    const width = Math.sin(Math.pow(u, 0.72) * Math.PI) * 1.18;
+    for (let j = 0; j <= cols; ++j) {
+      const v = j / cols;
+      const s = (v - 0.5) * 2.0; // [-1, 1]
+      // Cupped dish profile concave toward forward/outward
+      const y = s * width;
+      const cup = (1.0 - s * s) * (0.48 * Math.sin(u * Math.PI));
+      const z = -cup + 0.14 * u;
+      positions.push(x, y, z);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = cols + 1;
+  for (let i = 0; i < rings; ++i) {
+    for (let j = 0; j < cols; ++j) {
+      const a = i * stride + j;
+      const b = (i + 1) * stride + j;
+      const c = (i + 1) * stride + (j + 1);
+      const d = i * stride + (j + 1);
+      if (i > 0) indices.push(a, d, b);
+      if (i < rings - 1) indices.push(b, d, c);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return { positions: posArr, normals: computeSmoothNormals(posArr, idxArr), uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 20. Ridged Bio-Electric Electrogen Capacitor Plate along +X [0..1.06].
+export function createElectrogenMesh() {
+  const radialSegs = 8;
+  const rings = 9;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= rings; ++i) {
+    const u = i / rings;
+    const x = u * 1.06;
+    const env = Math.sin(Math.max(0.02, u) * Math.PI);
+    // Alternating ridged electrocyte capacitor fins along length
+    const rib = 1.0 + 0.34 * Math.pow(0.5 + 0.5 * Math.sin(u * Math.PI * 7.0), 2.0);
+    const ry = Math.pow(env, 0.45) * 0.96 * rib;
+    const rz = Math.pow(env, 0.50) * 1.04 * rib;
+    for (let j = 0; j <= radialSegs; ++j) {
+      const v = j / radialSegs;
+      const phi = v * Math.PI * 2;
+      positions.push(x, Math.cos(phi) * ry, Math.sin(phi) * rz);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < rings; ++i) {
+    for (let j = 0; j < radialSegs; ++j) {
+      const a = i * stride + j;
+      const b = (i + 1) * stride + j;
+      const c = (i + 1) * stride + (j + 1);
+      const d = i * stride + (j + 1);
+      indices.push(a, d, b, b, d, c);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, rings, radialSegs);
+  // Assign exact outward axial normal at collapsed distal tip (u=1 -> +X)
+  for (let j = 0; j <= radialSegs; ++j) {
+    const p1 = (rings * stride + j) * 3;
+    normArr[p1] = 1; normArr[p1 + 1] = 0; normArr[p1 + 2] = 0;
+  }
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 21. 3D Horizontal Wave Ring Mesh (radius 1 in XY, tube radius 0.08) for AcousticRing & ElectricPulse waves.
+export function createEffectRingMesh(majorSegs = 24, minorSegs = 6) {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const R = 1.0;
+  const r = 0.065;
+
+  for (let i = 0; i <= majorSegs; ++i) {
+    const u = i / majorSegs;
+    const theta = u * Math.PI * 2;
+    const ct = Math.cos(theta), st = Math.sin(theta);
+    for (let j = 0; j <= minorSegs; ++j) {
+      const v = j / minorSegs;
+      const phi = v * Math.PI * 2;
+      const cp = Math.cos(phi), sp = Math.sin(phi);
+      const rad = R + r * cp;
+      positions.push(ct * rad, st * rad, sp * r);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = minorSegs + 1;
+  for (let i = 0; i < majorSegs; ++i) {
+    for (let j = 0; j < minorSegs; ++j) {
+      const a = i * stride + j;
+      const b = (i + 1) * stride + j;
+      const c = (i + 1) * stride + (j + 1);
+      const d = i * stride + (j + 1);
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, majorSegs, minorSegs);
+  // Weld major seam (i=0 and i=majorSegs)
+  for (let j = 0; j <= minorSegs; ++j) {
+    const a = j * 3;
+    const b = (majorSegs * stride + j) * 3;
+    const nx = normArr[a] + normArr[b];
+    const ny = normArr[a + 1] + normArr[b + 1];
+    const nz = normArr[a + 2] + normArr[b + 2];
+    const l = Math.hypot(nx, ny, nz);
+    if (l > 1e-8) {
+      normArr[a] = normArr[b] = nx / l;
+      normArr[a + 1] = normArr[b + 1] = ny / l;
+      normArr[a + 2] = normArr[b + 2] = nz / l;
+    }
+  }
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
 }

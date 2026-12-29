@@ -93,11 +93,16 @@ struct SnapshotEntity {
     uint8_t bp_count = 1;
     uint8_t grown_count = 1;
     uint8_t bounding_radius_x10 = 40;
+    uint8_t pattern_byte = 0;        // Packed skin pattern: bits 0..2 type, 3..4 scale, 5..7 contrast
     uint32_t segment_offset = 0;     // Index into FrameSnapshot::segments
     uint32_t group_id = 0;
     uint8_t social_packed = 0;       // bits 0..1: sex, bits 2..4: role, bit 5: alarmed, bit 6: sparring, bit 7: feeding
     uint8_t dominance_u8 = 0;
     uint16_t group_size = 0;
+    uint8_t ingest_u8 = 0;           // [0..255] -> [0, 1] Mouth jaw snapping driver
+    uint8_t display_u8 = 0;          // [0..255] -> [0, 1] Crest frill flare driver
+    uint8_t vocal_u8 = 0;            // [0..255] -> [0, 1] VocalSac inflation driver
+    uint8_t effect_flags = 0;        // bit 0: stunned, bit 1: webbed, bit 2: shocking, bit 3: launching
 };
 
 struct SnapshotLatch {
@@ -131,6 +136,23 @@ struct SnapshotMicroFauna {
     uint8_t guild_phase = 0;         // bits 0..1: MicroGuild (0..2), bits 2..7: phase [0..63]
 };
 
+// 36-byte wire record for an active transient world effect (Section G: Web/Ink/Spit/Arc/Ring).
+struct SnapshotWorldEffect {
+    uint8_t kind = 0;                // WorldEffectKind (0..5)
+    uint8_t flags = 0;               // kWorldEffectFlag*
+    uint8_t age_frac_u8 = 0;         // [0..255] -> [0, 1] normalized lifetime progress
+    uint8_t r = 128;
+    uint8_t g = 128;
+    uint8_t b = 128;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float bx = 0.0f;                 // Velocity or endpoint bx/by/bz
+    float by = 0.0f;
+    float bz = 0.0f;
+    float radius = 2.0f;
+};
+
 struct FrameSnapshot {
     uint64_t tick = 0;
     uint32_t world_epoch = 0;
@@ -154,6 +176,7 @@ struct FrameSnapshot {
     std::vector<SnapshotLatch> latches;
     std::vector<SnapshotSocialLink> social_links;
     std::vector<SnapshotMicroFauna> micro_fauna;
+    std::vector<SnapshotWorldEffect> world_effects;
 };
 
 // Captures an immutable 3D snapshot of all living entities & segment trees for network streaming.
@@ -197,6 +220,7 @@ struct ClientTrackedSlot {
     uint8_t social_packed = 0;
     uint8_t dominance_u8 = 0;
     uint16_t group_size = 0;
+    uint32_t act2_packed = 0;
     uint32_t last_seen_seq = 0;
 };
 

@@ -38,6 +38,15 @@ struct MicroQueryResult {
     float rel_yaw = 0.0f;
 };
 
+struct MicroLure {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float radius = 0.0f;
+    float strength = 0.0f;
+    uint8_t underwater = 0;
+};
+
 // Zero-allocation, deterministic, strictly matter-conserving lightweight swarm tier
 // for basal micro-organisms (flying insects, ground beetles, zooplankton).
 // Non-GP, non-FK point-mass steering with an embedded flat CSR grid for O(1) cell queries.
@@ -80,7 +89,9 @@ public:
         const FieldGrid& fields,
         const WorldConfig& config,
         uint64_t tick,
-        ThreadPool* thread_pool
+        ThreadPool* thread_pool,
+        const MicroLure* lures = nullptr,
+        uint32_t lure_count = 0U
     ) noexcept;
 
     // Phase 2: integration, feeding, fission, and death/predation sweep (parallel in FastParallel mode).

@@ -24,7 +24,7 @@ enum class SimLodTier : uint8_t {
     DormantOrSpore = 2,
 };
 
-static_assert(kOrganTypeCount <= 13, "EntityPool::organ_mask packs OrganType bits 0..12 and Eye count in bits 13..15");
+static_assert(kOrganTypeCount <= 24, "EntityPool::organ_mask packs OrganType bits 0..23 and Eye count in bits 24..27");
 
 struct EntitySpawnDesc {
     // 3D position, orientation & kinematics
@@ -112,27 +112,27 @@ public:
     void sync_trait_scalars(uint32_t dense_idx) noexcept;
     void rebuild_derived_caches() noexcept;
 
-    [[nodiscard]] static constexpr uint16_t pack_organ_mask(
+    [[nodiscard]] static constexpr uint32_t pack_organ_mask(
         const std::array<uint8_t, kOrganTypeCount>& counts
     ) noexcept {
-        uint16_t mask = 0U;
+        uint32_t mask = 0U;
         for (uint32_t t = 0; t < kOrganTypeCount; ++t) {
             if (counts[t] > 0U) {
-                mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1U << t));
+                mask |= (1U << t);
             }
         }
-        const uint16_t eyes = counts[static_cast<uint8_t>(OrganType::Eye)] < 7U
+        const uint32_t eyes = counts[static_cast<uint8_t>(OrganType::Eye)] < 15U
             ? counts[static_cast<uint8_t>(OrganType::Eye)]
-            : 7U;
-        return static_cast<uint16_t>(mask | static_cast<uint16_t>(eyes << 13U));
+            : 15U;
+        return mask | (eyes << 24U);
     }
 
-    [[nodiscard]] static constexpr bool mask_has_organ(uint16_t mask, OrganType type) noexcept {
-        return (mask & static_cast<uint16_t>(1U << static_cast<uint8_t>(type))) != 0U;
+    [[nodiscard]] static constexpr bool mask_has_organ(uint32_t mask, OrganType type) noexcept {
+        return (mask & (1U << static_cast<uint8_t>(type))) != 0U;
     }
 
-    [[nodiscard]] static constexpr uint8_t mask_eye_count(uint16_t mask) noexcept {
-        return static_cast<uint8_t>((mask >> 13U) & 0x7U);
+    [[nodiscard]] static constexpr uint8_t mask_eye_count(uint32_t mask) noexcept {
+        return static_cast<uint8_t>((mask >> 24U) & 0xFU);
     }
 
     [[nodiscard]] uint32_t count() const noexcept { return count_; }
@@ -189,8 +189,11 @@ public:
     std::vector<float> color_b;
 
     // Hot cached phenotype & adaptive Sim-LOD SoA scalars (avoid touching 1 KB structs in broadphase/vision/Cruise)
-    std::vector<uint16_t> organ_mask;
+    std::vector<uint32_t> organ_mask;
     std::vector<uint8_t> sim_lod_tier;
+    std::vector<uint8_t> pattern_byte_cached;
+    std::vector<float> display_cached;
+    std::vector<float> glow_cached;
     std::vector<float> core_rz_cached;
     std::vector<float> diet_cached;
     std::vector<float> sociability_cached;
@@ -199,6 +202,16 @@ public:
     std::vector<Vec3> cached_prop_force_local;
     std::vector<Vec3> cached_prop_torque_local;
     std::vector<float> cached_prop_burn;
+
+    // Milestone B organ status & cooldown state
+    std::vector<uint16_t> stun_ticks;
+    std::vector<uint16_t> web_ticks;
+    std::vector<float> web_anchor_x;
+    std::vector<float> web_anchor_y;
+    std::vector<float> web_anchor_z;
+    std::vector<uint16_t> vocal_cooldown;
+    std::vector<uint16_t> launch_cooldown;
+    std::vector<uint16_t> shock_cooldown;
 
     // 3D articulated morphology, physiology traits, Plastic CTRNN brain, actuators & latch state
     std::vector<BodyBlueprint> blueprint;

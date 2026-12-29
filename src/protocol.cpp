@@ -216,6 +216,7 @@ FrameSnapshot capture_frame_snapshot(
         se.bounding_radius_x10 = static_cast<uint8_t>(
             std::clamp<int>(static_cast<int>(std::lround(body.bounding_radius * 10.0f)), 5, 255)
         );
+        se.pattern_byte = pool.pattern_byte_cached[i];
         se.group_id = pool.group_id[i];
         const uint8_t sex_bits = static_cast<uint8_t>(pool.sex[i]) & 0x03U;
         const uint8_t role_bits = static_cast<uint8_t>(pool.social_role[i]) & 0x07U;
@@ -227,6 +228,16 @@ FrameSnapshot capture_frame_snapshot(
         );
         se.dominance_u8 = quant_u8(pool.dominance_score[i], 0.0f, 18.0f);
         se.group_size = pool.group_size_cached[i];
+        se.ingest_u8 = suppress_motion ? 0U : quant_u8(act.ingest, 0.0f, 1.0f);
+        se.display_u8 = suppress_motion ? 0U : quant_u8(act.display, 0.0f, 1.0f);
+        se.vocal_u8 = suppress_motion ? 0U : quant_u8(
+            std::max(act.vocal, pool.vocal_cooldown[i] > 18U ? 0.85f : 0.0f), 0.0f, 1.0f
+        );
+        const uint8_t stunned_b = (pool.stun_ticks[i] > 0U) ? 1U : 0U;
+        const uint8_t webbed_b = (pool.web_ticks[i] > 0U) ? 2U : 0U;
+        const uint8_t shock_b = (pool.shock_cooldown[i] > 100U || act.shock > 0.55f) ? 4U : 0U;
+        const uint8_t launch_b = (pool.launch_cooldown[i] > 60U || act.launch > 0.55f) ? 8U : 0U;
+        se.effect_flags = static_cast<uint8_t>(stunned_b | webbed_b | shock_b | launch_b);
 
         std::array<int8_t, kMaxBodySegments> orig_to_emit{};
         orig_to_emit.fill(-1);
@@ -260,7 +271,9 @@ FrameSnapshot capture_frame_snapshot(
         uint32_t h = 2166136261U;
         h = fnv1a_32_mix(h, se.species_id);
         h = fnv1a_32_mix(h, body.grown_mask);
-        h = fnv1a_32_mix(h, static_cast<uint32_t>(bp.count) | (static_cast<uint32_t>(se.bounding_radius_x10) << 8));
+        h = fnv1a_32_mix(h, static_cast<uint32_t>(bp.count) |
+                            (static_cast<uint32_t>(se.bounding_radius_x10) << 8) |
+                            (static_cast<uint32_t>(se.pattern_byte) << 16));
         h = fnv1a_32_mix(h, static_cast<uint32_t>(std::lround(se.com_x * 64.0f)));
         h = fnv1a_32_mix(h, static_cast<uint32_t>(std::lround(se.com_y * 64.0f)));
         h = fnv1a_32_mix(h, static_cast<uint32_t>(std::lround(se.com_z * 64.0f)));
@@ -478,6 +491,28 @@ FrameSnapshot capture_frame_snapshot(
         }
     }
 
+    // Section G: Active Transient World Effects (36 bytes each on wire).
+    const WorldEffectPool& we = sim.world_effects();
+    const uint32_t we_cnt = we.count();
+    if (we_cnt > 0U) {
+        snap.world_effects.resize(we_cnt);
+        for (uint32_t i = 0; i < we_cnt; ++i) {
+            const float age_f = static_cast<float>(we.age_ticks[i]) /
+                                static_cast<float>(std::max<uint16_t>(we.max_age_ticks[i], 1U));
+            snap.world_effects[i] = SnapshotWorldEffect{
+                we.kind[i],
+                we.flags[i],
+                quant_u8(age_f, 0.0f, 1.0f),
+                quant_u8(we.color_r[i], 0.0f, 1.0f),
+                quant_u8(we.color_g[i], 0.0f, 1.0f),
+                quant_u8(we.color_b[i], 0.0f, 1.0f),
+                we.x[i], we.y[i], we.z[i],
+                we.vx[i], we.vy[i], we.vz[i],
+                we.radius[i]
+            };
+        }
+    }
+
     return snap;
 }
 
@@ -566,6 +601,10 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                              (static_cast<uint32_t>(static_cast<uint8_t>(se.turn_i8)) << 8) |
                              (static_cast<uint32_t>(static_cast<uint8_t>(se.pitch_jump_i8)) << 16) |
                              (static_cast<uint32_t>(static_cast<uint8_t>(se.limb_action_i8)) << 24);
+        const uint32_t act2 = static_cast<uint32_t>(se.ingest_u8) |
+                              (static_cast<uint32_t>(se.display_u8) << 8) |
+                              (static_cast<uint32_t>(se.vocal_u8) << 16) |
+                              (static_cast<uint32_t>(se.effect_flags) << 24);
 
         if (tr.id == 0ULL) {
             struct_indices.push_back(idx);
@@ -575,7 +614,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                 se.yaw_q, se.pitch_q, se.roll_q,
                 act, rgba, se.flags, se.hp_u8,
                 se.group_id, se.social_packed, se.dominance_u8, se.group_size,
-                seq
+                act2, seq
             };
             active_slots_.push_back(slot);
         } else if (tr.id != se.id) {
@@ -590,7 +629,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                 se.yaw_q, se.pitch_q, se.roll_q,
                 act, rgba, se.flags, se.hp_u8,
                 se.group_id, se.social_packed, se.dominance_u8, se.group_size,
-                seq
+                act2, seq
             };
         } else {
             tr.last_seen_seq = seq;
@@ -614,7 +653,8 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                 tr.group_id != se.group_id ||
                 tr.social_packed != se.social_packed ||
                 tr.dominance_u8 != se.dominance_u8 ||
-                tr.group_size != se.group_size;
+                tr.group_size != se.group_size ||
+                tr.act2_packed != act2;
             if (kin_changed) {
                 kin_indices.push_back(idx);
                 tr.x = se.x;
@@ -632,6 +672,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                 tr.social_packed = se.social_packed;
                 tr.dominance_u8 = se.dominance_u8;
                 tr.group_size = se.group_size;
+                tr.act2_packed = act2;
             }
         }
     }
@@ -703,11 +744,12 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         4U + 40U +
         4U + removed_slots.size() * 4U +
         4U + struct_bytes +
-        4U + kin_indices.size() * 44U +
+        4U + kin_indices.size() * 48U +
         4U + static_cast<size_t>(wire_macro_cnt) * 12U +
         4U + snap.latches.size() * 33U +
         4U + snap.social_links.size() * 33U +
-        4U + static_cast<size_t>(wire_micro_cnt) * 8U;
+        4U + static_cast<size_t>(wire_micro_cnt) * 8U +
+        4U + snap.world_effects.size() * 36U;
 
     ByteWriter w(total_size);
 
@@ -752,7 +794,8 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         w.f32(se.com_z);
         w.u8(se.grown_count);
         w.u8(se.bounding_radius_x10);
-        w.u16(0U); // reserved / alignment
+        w.u8(se.pattern_byte);
+        w.u8(0U); // reserved / alignment
         for (uint32_t s = 0; s < se.grown_count; ++s) {
             const SnapshotSegment& ss = snap.segments[se.segment_offset + s];
             w.i8(ss.parent_idx);
@@ -777,7 +820,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         }
     }
 
-    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (44 bytes each)
+    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (48 bytes each)
     w.u32(static_cast<uint32_t>(kin_indices.size()));
     for (uint32_t idx : kin_indices) {
         const SnapshotEntity& se = snap.entities[idx];
@@ -803,6 +846,10 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         w.u8(se.social_packed);
         w.u8(se.dominance_u8);
         w.u16(se.group_size);
+        w.u8(se.ingest_u8);
+        w.u8(se.display_u8);
+        w.u8(se.vocal_u8);
+        w.u8(se.effect_flags);
     }
 
     // Section C_Macro: Continental Macro-Impostor Tier (12 bytes each)
@@ -880,6 +927,25 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
             w.i8(mf.yaw_i8);
             w.u8(mf.guild_phase);
         }
+    }
+
+    // Section G: Active Transient World Effects (36 bytes each)
+    w.u32(static_cast<uint32_t>(snap.world_effects.size()));
+    for (const SnapshotWorldEffect& ef : snap.world_effects) {
+        w.u8(ef.kind);
+        w.u8(ef.flags);
+        w.u8(ef.age_frac_u8);
+        w.u8(ef.r);
+        w.u8(ef.g);
+        w.u8(ef.b);
+        w.u16(0U);
+        w.f32(ef.x);
+        w.f32(ef.y);
+        w.f32(ef.z);
+        w.f32(ef.bx);
+        w.f32(ef.by);
+        w.f32(ef.bz);
+        w.f32(ef.radius);
     }
 
     return std::move(w.buf);
@@ -1193,6 +1259,8 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"hydration\":" << safe_num(pool.hydration[idx])
        << ",\"flags\":" << static_cast<uint32_t>(pool.flags[idx])
        << ",\"latch_type\":" << static_cast<uint32_t>(pool.latch_type[idx])
+       << ",\"stun_ticks\":" << static_cast<uint32_t>(pool.stun_ticks[idx])
+       << ",\"web_ticks\":" << static_cast<uint32_t>(pool.web_ticks[idx])
        << ",\"color\":[" << safe_num(pool.color_r[idx]) << "," << safe_num(pool.color_g[idx])
        << "," << safe_num(pool.color_b[idx]) << "," << safe_num(pool.actuators[idx].color_glow) << "]"
        << ",\"traits\":{"
@@ -1211,6 +1279,9 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"parental_care\":" << safe_num(tr.parental_care)
        << ",\"pack_coordination\":" << safe_num(tr.pack_coordination)
        << ",\"sexual_dimorphism\":" << safe_num(tr.sexual_dimorphism)
+       << ",\"pattern_type\":" << static_cast<uint32_t>(tr.pattern_type)
+       << ",\"pattern_scale\":" << safe_num(tr.pattern_scale)
+       << ",\"pattern_contrast\":" << safe_num(tr.pattern_contrast)
        << ",\"bilateral\":" << (bp.bilateral_symmetry ? "true" : "false")
        << "}"
        << ",\"social\":{"

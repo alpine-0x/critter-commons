@@ -304,7 +304,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
         }
         const uint32_t kin_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(kin_cnt, static_cast<uint32_t>(snap0.entities.size()));
-        off += static_cast<size_t>(kin_cnt) * 44U;
+        off += static_cast<size_t>(kin_cnt) * 48U;
         const uint32_t macro_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(macro_cnt, 0U);
         off += static_cast<size_t>(macro_cnt) * 12U;
@@ -315,6 +315,9 @@ void test_binary_delta_protocol_and_trophic_stats() {
         const uint32_t mf_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(mf_cnt, static_cast<uint32_t>(snap0.micro_fauna.size()));
         off += static_cast<size_t>(mf_cnt) * 8U;
+        const uint32_t ef_cnt = read_le32(kf.data() + off); off += 4;
+        CC_CHECK_EQ(ef_cnt, static_cast<uint32_t>(snap0.world_effects.size()));
+        off += static_cast<size_t>(ef_cnt) * 36U;
         CC_CHECK_EQ(off, kf.size());
     }
 
@@ -380,7 +383,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
             off += 32U + static_cast<size_t>(seg_cnt) * 24U;
         }
         CC_CHECK(saw_selected_in_near);
-        const uint32_t kin_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(kin_cnt) * 44U;
+        const uint32_t kin_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(kin_cnt) * 48U;
         const uint32_t macro_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(macro_cnt) * 12U;
         CC_CHECK(macro_cnt > 0U);
         CC_CHECK_EQ(st_cnt + macro_cnt, static_cast<uint32_t>(snap1.entities.size()));
@@ -546,6 +549,95 @@ void test_god_mode_brushes_and_climate() {
     CC_CHECK_EQ(sim.tick(), 5ULL);
 }
 
+void test_milestone_b_wire_effects_patterns_and_actuators() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 0;
+    cfg.max_entities = 32;
+    cfg.initial_micro_fauna = 0;
+    cfg.enable_ecology = false;
+    cfg.sea_level = 0.0f;
+    cfg.terrain_height_scale = 2.0f;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 2.0f;
+    cfg.num_threads = 1;
+
+    cc::Simulation sim(cfg);
+    cc::EntitySpawnDesc d{};
+    d.x = 200.0f;
+    d.y = 200.0f;
+    d.z = 5.0f;
+    d.use_blueprint = true;
+    d.blueprint = cc::make_abyssal_serpent_blueprint();
+    d.traits = cc::make_abyssal_serpent_traits();
+    d.traits.pattern_type = static_cast<uint8_t>(cc::SkinPatternType::BiolumBands);
+    d.traits.pattern_scale = 0.75f;
+    d.traits.pattern_contrast = 0.85f;
+    d.initial_energy_ratio = 0.9f;
+    d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+    const auto h = sim.spawn_entity(d);
+    const uint32_t idx = sim.entities().resolve_dense(h);
+    auto& pool = sim.entities_mut();
+    pool.actuators[idx].ingest = 0.80f;
+    pool.actuators[idx].display = 0.90f;
+    pool.actuators[idx].shock = 0.95f;
+    pool.stun_ticks[idx] = 0U;
+    pool.web_ticks[idx] = 25U;
+
+    sim.step(); // Triggers Electrogen pulse -> WorldEffectPool gets ElectricPulse!
+    CC_CHECK(sim.world_effects().count() >= 1U);
+
+    const auto snap = cc::capture_frame_snapshot(sim, 1, false, false, 10, 60.0f, false);
+    CC_CHECK_EQ(snap.entities.size(), 1U);
+    CC_CHECK_EQ(snap.entities[0].pattern_byte, cc::pack_skin_pattern_byte(pool.traits[idx]));
+    CC_CHECK(snap.entities[0].ingest_u8 >= 200U);
+    CC_CHECK(snap.entities[0].display_u8 >= 220U);
+    CC_CHECK((snap.entities[0].effect_flags & 2U) != 0U); // webbed bit
+    CC_CHECK(snap.world_effects.size() >= 1U);
+
+    cc::DeltaEncoderState enc;
+    const auto pkt = enc.encode_delta(snap, true);
+
+    // Parse full v3 FrameDelta through Section G and verify exact byte parity
+    size_t off = 44;
+    const uint32_t rem = read_le32(pkt.data() + off); off += 4 + rem * 4U;
+    const uint32_t st_cnt = read_le32(pkt.data() + off); off += 4;
+    CC_CHECK_EQ(st_cnt, 1U);
+    const uint8_t seg_cnt = pkt[off + 28];
+    const uint8_t wire_pat = pkt[off + 30];
+    CC_CHECK_EQ(wire_pat, snap.entities[0].pattern_byte);
+    off += 32U + static_cast<size_t>(seg_cnt) * 24U;
+
+    const uint32_t kin_cnt = read_le32(pkt.data() + off); off += 4;
+    CC_CHECK_EQ(kin_cnt, 1U);
+    CC_CHECK_EQ(pkt[off + 44], snap.entities[0].ingest_u8);
+    CC_CHECK_EQ(pkt[off + 45], snap.entities[0].display_u8);
+    CC_CHECK_EQ(pkt[off + 46], snap.entities[0].vocal_u8);
+    CC_CHECK_EQ(pkt[off + 47], snap.entities[0].effect_flags);
+    off += 48U;
+
+    const uint32_t macro_cnt = read_le32(pkt.data() + off); off += 4 + macro_cnt * 12U;
+    const uint32_t latch_cnt = read_le32(pkt.data() + off); off += 4 + latch_cnt * 33U;
+    const uint32_t sl_cnt = read_le32(pkt.data() + off); off += 4 + sl_cnt * 33U;
+    const uint32_t mf_cnt = read_le32(pkt.data() + off); off += 4 + mf_cnt * 8U;
+    const uint32_t ef_cnt = read_le32(pkt.data() + off); off += 4;
+    CC_CHECK_EQ(ef_cnt, static_cast<uint32_t>(snap.world_effects.size()));
+    CC_CHECK(ef_cnt >= 1U);
+    CC_CHECK_EQ(pkt[off], static_cast<uint8_t>(cc::WorldEffectKind::ElectricPulse));
+    off += static_cast<size_t>(ef_cnt) * 36U;
+    CC_CHECK_EQ(off, pkt.size());
+
+    // Inspector JSON exposes pattern traits & stun/web status
+    const std::string insp = cc::encode_inspector_json(sim, pool.id[idx]);
+    CC_CHECK(insp.find("\"pattern_type\":4") != std::string::npos);
+    CC_CHECK(insp.find("\"pattern_contrast\":") != std::string::npos);
+    CC_CHECK(insp.find("\"stun_ticks\":") != std::string::npos);
+    CC_CHECK(insp.find("\"web_ticks\":") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -555,5 +647,6 @@ int main() {
     CC_RUN_TEST(test_embedded_assets_present);
     CC_RUN_TEST(test_binary_delta_protocol_and_trophic_stats);
     CC_RUN_TEST(test_god_mode_brushes_and_climate);
+    CC_RUN_TEST(test_milestone_b_wire_effects_patterns_and_actuators);
     return cc_test::summary("net_and_protocol");
 }

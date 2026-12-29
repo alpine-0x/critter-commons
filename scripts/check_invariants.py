@@ -143,6 +143,27 @@ def check_entity_pool_soa(errors: list[str]) -> None:
             + ", ".join(missing_copy)
         )
 
+    # WorldEffectPool SoA sync (include/cc/world_effects.hpp <-> src/world_effects.cpp)
+    we_hpp = strip_cpp_comments(read_text("include/cc/world_effects.hpp"))
+    we_cpp = strip_cpp_comments(read_text("src/world_effects.cpp"))
+    we_class = extract_brace_block(we_hpp, r"class\s+WorldEffectPool\s*\{")
+    we_public = we_class.split("private:", 1)[0]
+    we_fields = re.findall(r"std::vector<[^;]+?>\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;", we_public)
+    if not we_fields:
+        errors.append("include/cc/world_effects.hpp: failed to parse WorldEffectPool public SoA vector fields")
+        return
+    we_init = extract_brace_block(we_cpp, r"void\s+WorldEffectPool::init\s*\([^)]*\)\s*\{")
+    we_copy = extract_brace_block(we_cpp, r"void\s+WorldEffectPool::copy_dense_entry\s*\([^)]*\)\s*noexcept\s*\{")
+    we_miss_init = [f for f in we_fields if not re.search(rf"\b{re.escape(f)}\s*\.\s*(assign|resize)\s*\(", we_init)]
+    we_miss_copy = [
+        f for f in we_fields
+        if not re.search(rf"\b{re.escape(f)}\s*\[\s*dst\s*\]\s*=\s*{re.escape(f)}\s*\[\s*src\s*\]", we_copy)
+    ]
+    if we_miss_init:
+        errors.append("WorldEffectPool::init() does not initialize SoA field(s): " + ", ".join(we_miss_init))
+    if we_miss_copy:
+        errors.append("WorldEffectPool::copy_dense_entry() does not copy SoA field(s): " + ", ".join(we_miss_copy))
+
 
 def parse_cpp_enum_entries(text: str, enum_name: str) -> list[tuple[str, int]]:
     body = extract_brace_block(text, rf"enum\s+class\s+{re.escape(enum_name)}\s*:\s*uint8_t\s*\{{")
@@ -217,8 +238,11 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
                 f"Field layer shift mismatch for {cpp_name} vs FIELD_LAYER.{js_name}"
             )
 
-    # 4. Enum table lengths (OrganType, BiomeType, MapPreset, StartOrigin)
+    # 4. Enum table lengths (OrganType, SkinPatternType, WorldEffectKind, BiomeType, MapPreset, StartOrigin)
+    we_hpp = strip_cpp_comments(read_text("include/cc/world_effects.hpp"))
     organ_entries = [e for e in parse_cpp_enum_entries(morph_hpp, "OrganType") if e[0] != "Count"]
+    pattern_entries = [e for e in parse_cpp_enum_entries(morph_hpp, "SkinPatternType") if e[0] != "Count"]
+    effect_entries = [e for e in parse_cpp_enum_entries(we_hpp, "WorldEffectKind") if e[0] != "Count"]
     biome_entries = [e for e in parse_cpp_enum_entries(field_hpp, "BiomeType") if e[0] != "Count"]
     preset_entries = [e for e in parse_cpp_enum_entries(types_hpp, "MapPreset") if e[0] != "Count"]
     origin_entries = [e for e in parse_cpp_enum_entries(types_hpp, "StartOrigin") if e[0] != "Count"]
@@ -235,9 +259,14 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
             return -1
         return len(re.findall(r"\{[^}]+\}", m.group(1)))
 
+    js_we_block = extract_brace_block(proto_js, r"WORLD_EFFECT_KIND\s*=\s*\{")
+    js_we_count = len(re.findall(r"\b[A-Z0-9_]+\s*:\s*\d+", js_we_block))
+
     for label, cpp_n, js_n in [
         ("OrganType vs CELL_NAMES", len(organ_entries), count_js_string_array("CELL_NAMES")),
         ("OrganType vs CELL_COLORS", len(organ_entries), count_js_string_array("CELL_COLORS")),
+        ("SkinPatternType vs SKIN_PATTERN_NAMES", len(pattern_entries), count_js_string_array("SKIN_PATTERN_NAMES")),
+        ("WorldEffectKind vs WORLD_EFFECT_KIND", len(effect_entries), js_we_count),
         ("BiomeType vs BIOME_NAMES", len(biome_entries), count_js_string_array("BIOME_NAMES")),
         ("MapPreset vs MAP_PRESETS", len(preset_entries), count_js_object_array("MAP_PRESETS")),
         ("StartOrigin vs START_ORIGINS", len(origin_entries), count_js_object_array("START_ORIGINS")),

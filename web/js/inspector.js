@@ -1,5 +1,5 @@
 // Deep 3D Creature Inspector, Interactive 3D Limb-Tree Preview & Live Plastic CTRNN Debugger.
-import { BIOME_NAMES, CELL_COLORS, CELL_NAMES, SEX_NAMES, SOCIAL_ROLE_NAMES } from './protocol.js';
+import { BIOME_NAMES, CELL_COLORS, CELL_NAMES, SEX_NAMES, SKIN_PATTERN_NAMES, SOCIAL_ROLE_NAMES } from './protocol.js';
 
 export const BRAIN_SENSOR_COUNT = 59;
 export const BRAIN_DRIVE_COUNT = 5;
@@ -226,6 +226,8 @@ export class CreatureInspector {
     if ((data.flags & 8) !== 0) badges.push('Spore');
     if (data.latch_type === 1) badges.push('Substrate Grip');
     if (data.latch_type === 2) badges.push('Host Parasite');
+    if ((data.stun_ticks || 0) > 0) badges.push(`Stunned (${data.stun_ticks}t)`);
+    if ((data.web_ticks || 0) > 0) badges.push(`Webbed (${data.web_ticks}t)`);
     if (data.vision) {
       const slots = data.vision.slots;
       let pushedSlot = false;
@@ -315,6 +317,7 @@ export class CreatureInspector {
       ['Parent Care', `${((tr.parental_care ?? 0.30) * 100).toFixed(0)}%`],
       ['Pack Coord', `${((tr.pack_coordination ?? 0.30) * 100).toFixed(0)}%`],
       ['Dimorphism', `${((tr.sexual_dimorphism ?? 0.35) * 100).toFixed(0)}%`],
+      ['Skin Pattern', `${SKIN_PATTERN_NAMES[tr.pattern_type || 0] || 'Solid'} (${Math.round((tr.pattern_contrast ?? 0.35) * 100)}%)`],
     ];
     if ((data.wing_area || 0) > 0.1) {
       items.push(['Wing Area', `${data.wing_area.toFixed(1)}`]);
@@ -549,7 +552,13 @@ export class CreatureInspector {
       const flat = Math.max(rx, ry) / Math.max(Math.min(rx, ry), 0.1);
       const shapeTag = hit.type === 12
         ? 'Wing'
-        : (flat > 1.6 ? 'Fin' : (len / Math.max(rx, ry, 0.1) > 2.6 ? 'Leg' : 'Body'));
+        : (hit.type === 15
+          ? (['Silk/Web', 'Ink/Smoke', 'Spit Venom'][hit.param % 3] || 'Launcher')
+          : (hit.type === 13
+            ? (['Alarm', 'Courtship', 'Rally'][hit.param % 3] || 'Vocal')
+            : (hit.type === 17
+              ? 'Crest'
+              : (flat > 1.6 ? 'Fin' : (len / Math.max(rx, ry, 0.1) > 2.6 ? 'Leg' : 'Body')))));
       const ch = GP_CHANNEL_NAMES[hit.gp_ch || 0] || 'CPG';
       const cpgStr = (Math.abs(hit.cpg_amp_pitch || 0) > 0.01 || Math.abs(hit.cpg_amp_yaw || 0) > 0.01)
         ? ` CPG(${(hit.cpg_amp_pitch || 0).toFixed(2)}/${(hit.cpg_amp_yaw || 0).toFixed(2)} @${(hit.cpg_freq || 1).toFixed(1)}x ${ch})`

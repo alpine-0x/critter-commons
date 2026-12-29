@@ -2555,6 +2555,573 @@ void test_3d_spore_sac_pitched_launch_and_terrain_clearance() {
     }
 }
 
+void test_milestone_b_vocal_ear_launcher_electrogen_crest_and_world_effects() {
+    // 1. VocalSac call + AcousticRing + Ear 2.5x hearing range & exact azimuth
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 2.0f;
+        cfg.sensor_radius = 60.0f;
+        cfg.social_radius = 60.0f;
+        cfg.enable_ecology = false;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp_vocal{};
+        bp_vocal.count = 2;
+        bp_vocal.segments[0] = mk_core(4.5f, 1.8f);
+        bp_vocal.segments[1] = mk_seg(0, cc::OrganType::VocalSac, 0.8f, 0.0f, 0.0f, 2.0f, 1.0f);
+        bp_vocal.segments[1].param = 1U; // Courtship
+        bp_vocal = cc::sanitize_blueprint(bp_vocal);
+
+        cc::BodyBlueprint bp_ear{};
+        bp_ear.count = 2;
+        bp_ear.segments[0] = mk_core(4.5f, 1.8f);
+        bp_ear.segments[1] = mk_seg(0, cc::OrganType::Ear, 0.7f, 1.0f, 0.2f, 1.8f, 0.7f);
+        bp_ear = cc::sanitize_blueprint(bp_ear);
+
+        cc::BodyBlueprint bp_noear{};
+        bp_noear.count = 1;
+        bp_noear.segments[0] = mk_core(4.5f, 1.8f);
+        bp_noear = cc::sanitize_blueprint(bp_noear);
+
+        // Call radius for param=1 is 60 * 1.35 = 81u. Put listeners at 130u (beyond 81u, within 81*2.5=202.5u).
+        auto d_call = make_manual_desc(bp_vocal, 100.0f, 256.0f, 0.0f, 0);
+        d_call.species_id = 1;
+        d_call.initial_energy_ratio = 0.9f;
+        auto d_ear = make_manual_desc(bp_ear, 230.0f, 280.0f, 0.0f, 0);
+        d_ear.species_id = 2;
+        auto d_noear = make_manual_desc(bp_noear, 230.0f, 280.0f, 0.0f, 0);
+        d_noear.species_id = 3;
+
+        const auto h_call = sim.spawn_entity(d_call);
+        const auto h_ear = sim.spawn_entity(d_ear);
+        const auto h_noear = sim.spawn_entity(d_noear);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h_call)].vocal = 0.90f;
+
+        sim.step(); // Tick 1: emits AcousticEvent & spawns AcousticRing
+        CC_CHECK(sim.acoustics().count() >= 1U);
+        CC_CHECK(sim.world_effects().count() >= 1U);
+        CC_CHECK_EQ(sim.world_effects().kind[0], static_cast<uint8_t>(cc::WorldEffectKind::AcousticRing));
+        CC_CHECK(pool.vocal_cooldown[pool.resolve_dense(h_call)] > 0U);
+
+        sim.step(); // Tick 2: Phase 1A senses emitted sound
+        const uint32_t ie = pool.resolve_dense(h_ear);
+        const uint32_t ine = pool.resolve_dense(h_noear);
+        CC_CHECK(pool.sensed_sound_intensity[ie] > 0.15f);
+        CC_CHECK_NEAR(pool.sensed_sound_intensity[ine], 0.0f, 1e-5f);
+        // Exact azimuth check for Ear listener: caller is at (-130, -24) relative to (230, 280)
+        const float expected_ang = std::atan2(-24.0f, -130.0f) / cc::kPi;
+        CC_CHECK_NEAR(pool.sensed_sound_ang[ie], expected_ang, 0.02f);
+    }
+
+    // 2. BioLauncher Ink/Smoke (param=1): InkCloud blocks Eye LOS ray and clears on expiration
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.85f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.eye_vision_range = 160.0f;
+        cfg.enable_ecology = false;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp_obs{};
+        bp_obs.count = 2;
+        bp_obs.segments[0] = mk_core(4.5f, 1.8f);
+        bp_obs.segments[1] = mk_seg(0, cc::OrganType::Eye, 1.0f, 0.0f, 0.0f, 1.8f, 0.7f);
+        bp_obs = cc::sanitize_blueprint(bp_obs);
+
+        cc::BodyBlueprint bp_ink{};
+        bp_ink.count = 2;
+        bp_ink.segments[0] = mk_core(4.5f, 1.8f);
+        bp_ink.segments[1] = mk_seg(0, cc::OrganType::BioLauncher, 0.1f, cc::kPi, 0.0f, 2.2f, 0.8f);
+        bp_ink.segments[1].param = 1U; // Ink/Smoke
+        bp_ink = cc::sanitize_blueprint(bp_ink);
+
+        const float swim_z = sim.fields().sea_level_z() - 18.0f;
+        auto d_obs = make_manual_desc(bp_obs, 120.0f, 256.0f, 0.0f, 0);
+        d_obs.species_id = 1;
+        d_obs.z = swim_z;
+        auto d_tgt = make_manual_desc(bp_ink, 210.0f, 256.0f, 0.0f, 0);
+        d_tgt.species_id = 2;
+        d_tgt.z = swim_z;
+        d_tgt.traits.base_r = 1.0f; d_tgt.traits.base_g = 0.1f; d_tgt.traits.base_b = 0.1f;
+        d_tgt.use_traits_color = true;
+        auto d_mid = make_manual_desc(bp_ink, 165.0f, 256.0f, 0.0f, 0);
+        d_mid.species_id = 3;
+        d_mid.z = swim_z;
+        d_mid.initial_energy_ratio = 0.9f;
+
+        const auto h_obs = sim.spawn_entity(d_obs);
+        const auto h_tgt = sim.spawn_entity(d_tgt);
+        const auto h_mid = sim.spawn_entity(d_mid);
+
+        // Before ink: observer sees mid creature at 165
+        sim.step();
+        CC_CHECK(sim.entities().vision[sim.entities().resolve_dense(h_obs)].threat_or_prey.target_class ==
+                 cc::VisionTargetClass::Creature);
+
+        // Mid creature releases InkCloud, then moves aside (y=360) leaving the InkCloud directly between obs and tgt
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h_mid)].launch = 0.95f;
+        sim.step();
+        CC_CHECK_EQ(sim.world_effects().ink_count(), 1U);
+        const uint32_t im = sim.entities().resolve_dense(h_mid);
+        sim.entities_mut().actuators[im].launch = 0.0f;
+        sim.entities_mut().y[im] = 380.0f;
+
+        // Next tick: InkCloud directly between (120,256) and (210,256) MUST occlude Eye LOS!
+        sim.step();
+        CC_CHECK(sim.entities().vision[sim.entities().resolve_dense(h_obs)].threat_or_prey.target_class ==
+                 cc::VisionTargetClass::None);
+
+        // Step past InkCloud's 240-tick lifetime: cloud expires and target is visible again!
+        sim.step_n(242);
+        CC_CHECK_EQ(sim.world_effects().ink_count(), 0U);
+        CC_CHECK(sim.entities().vision[sim.entities().resolve_dense(h_obs)].threat_or_prey.target_class ==
+                 cc::VisionTargetClass::Creature);
+        CC_CHECK_EQ(sim.entities().vision[sim.entities().resolve_dense(h_obs)].threat_or_prey.target_dense,
+                    sim.entities().resolve_dense(h_tgt));
+    }
+
+    // 3. BioLauncher Silk/Web (param=0) slows (4x drag) & tethers target vs unwebbed twin
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 2.0f;
+        cfg.enable_ecology = false;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp_web{};
+        bp_web.count = 2;
+        bp_web.segments[0] = mk_core(4.5f, 1.8f);
+        bp_web.segments[1] = mk_seg(0, cc::OrganType::BioLauncher, 1.0f, 0.0f, 0.0f, 2.2f, 0.8f);
+        bp_web.segments[1].param = 0U; // Silk/Web
+        bp_web = cc::sanitize_blueprint(bp_web);
+
+        const auto bp_runner = cc::make_quadruped_grazer_blueprint();
+        auto d_shoot = make_manual_desc(bp_web, 150.0f, 256.0f, 0.0f, 0);
+        d_shoot.species_id = 1;
+        d_shoot.initial_energy_ratio = 0.9f;
+        auto d_victim = make_manual_desc(bp_runner, 178.0f, 256.0f, 0.0f, 0);
+        d_victim.species_id = 2;
+        auto d_free = make_manual_desc(bp_runner, 178.0f, 340.0f, 0.0f, 0);
+        d_free.species_id = 3;
+
+        const auto h_sh = sim.spawn_entity(d_shoot);
+        const auto h_vic = sim.spawn_entity(d_victim);
+        const auto h_free = sim.spawn_entity(d_free);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(h_sh)].launch = 0.95f;
+        pool.actuators[pool.resolve_dense(h_vic)].gait_drive = 1.0f;
+        pool.actuators[pool.resolve_dense(h_free)].gait_drive = 1.0f;
+
+        // Step until silk projectile hits victim (typically ~10-25 ticks)
+        bool hit = false;
+        for (int t = 0; t < 40; ++t) {
+            sim.step();
+            if (pool.web_ticks[pool.resolve_dense(h_vic)] > 0U) {
+                hit = true;
+                break;
+            }
+        }
+        CC_CHECK(hit);
+        const uint32_t iv = pool.resolve_dense(h_vic);
+        const uint32_t ifree = pool.resolve_dense(h_free);
+        CC_CHECK(pool.web_ticks[iv] > 0U);
+        CC_CHECK_EQ(pool.web_ticks[ifree], 0U);
+        const float x_vic0 = pool.x[iv];
+        const float x_free0 = pool.x[ifree];
+
+        // Over the next 60 ticks while webbed, victim is strongly slowed & tethered vs identical unwebbed twin!
+        sim.step_n(60);
+        const float dx_vic = pool.x[iv] - x_vic0;
+        const float dx_free = pool.x[ifree] - x_free0;
+        CC_CHECK(dx_free > 4.0f);
+        CC_CHECK(dx_vic < dx_free * 0.55f);
+    }
+
+    // 4. BioLauncher Spit Venom (param=2) applies toxin_load scaled by toxin_resistance
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 2.0f;
+        cfg.enable_ecology = false;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp_spit{};
+        bp_spit.count = 2;
+        bp_spit.segments[0] = mk_core(4.5f, 1.8f);
+        bp_spit.segments[1] = mk_seg(0, cc::OrganType::BioLauncher, 1.0f, 0.0f, 0.0f, 2.2f, 0.8f);
+        bp_spit.segments[1].param = 2U; // Spit Venom
+        bp_spit = cc::sanitize_blueprint(bp_spit);
+
+        cc::BodyBlueprint bp_tgt{};
+        bp_tgt.count = 1;
+        bp_tgt.segments[0] = mk_core(5.0f, 2.2f);
+        bp_tgt = cc::sanitize_blueprint(bp_tgt);
+
+        auto d_sp1 = make_manual_desc(bp_spit, 150.0f, 200.0f, 0.0f, 0);
+        d_sp1.species_id = 1;
+        d_sp1.initial_energy_ratio = 0.9f;
+        auto d_t1 = make_manual_desc(bp_tgt, 174.0f, 200.0f, 0.0f, 0);
+        d_t1.species_id = 2;
+        d_t1.traits.toxin_resistance = 0.0f;
+
+        auto d_sp2 = make_manual_desc(bp_spit, 150.0f, 320.0f, 0.0f, 0);
+        d_sp2.species_id = 3;
+        d_sp2.initial_energy_ratio = 0.9f;
+        auto d_t2 = make_manual_desc(bp_tgt, 174.0f, 320.0f, 0.0f, 0);
+        d_t2.species_id = 4;
+        d_t2.traits.toxin_resistance = 0.90f;
+
+        const auto hs1 = sim.spawn_entity(d_sp1);
+        const auto ht1 = sim.spawn_entity(d_t1);
+        const auto hs2 = sim.spawn_entity(d_sp2);
+        const auto ht2 = sim.spawn_entity(d_t2);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(hs1)].launch = 0.95f;
+        pool.actuators[pool.resolve_dense(hs2)].launch = 0.95f;
+
+        sim.step_n(20);
+        const float tox_low_res = pool.toxin_load[pool.resolve_dense(ht1)];
+        const float tox_hi_res = pool.toxin_load[pool.resolve_dense(ht2)];
+        CC_CHECK(tox_low_res > 0.8f);
+        CC_CHECK(tox_hi_res > 0.1f && tox_hi_res < tox_low_res * 0.55f);
+    }
+
+    // 5. Electrogen bio-electric stun pulse: energy drain + stun_ticks + 2x underwater range
+    {
+        auto run_shock_case = [](bool underwater, float target_dist) {
+            cc::WorldConfig cfg = make_open_calm_config();
+            cfg.sea_level = underwater ? 0.85f : 0.0f;
+            cfg.terrain_height_scale = underwater ? 80.0f : 2.0f;
+            cfg.enable_ecology = false;
+            cc::Simulation sim(cfg);
+
+            cc::BodyBlueprint bp_el{};
+            bp_el.count = 2;
+            bp_el.segments[0] = mk_core(4.5f, 1.8f);
+            bp_el.segments[1] = mk_seg(0, cc::OrganType::Electrogen, 0.5f, 0.0f, 0.8f, 2.8f, 1.0f);
+            bp_el = cc::sanitize_blueprint(bp_el);
+
+            cc::BodyBlueprint bp_t{};
+            bp_t.count = 1;
+            bp_t.segments[0] = mk_core(4.5f, 1.8f);
+            bp_t = cc::sanitize_blueprint(bp_t);
+
+            auto d_e = make_manual_desc(bp_el, 200.0f, 256.0f, 0.0f, 0);
+            d_e.species_id = 1;
+            auto d_t = make_manual_desc(bp_t, 200.0f + target_dist, 256.0f, 0.0f, 0);
+            d_t.species_id = 2;
+            d_e.initial_energy_ratio = 0.9f;
+            d_t.initial_energy_ratio = 0.9f;
+            if (underwater) {
+                const float z_uw = sim.fields().sea_level_z() - 20.0f;
+                d_e.z = z_uw;
+                d_t.z = z_uw;
+            }
+            const auto he = sim.spawn_entity(d_e);
+            const auto ht = sim.spawn_entity(d_t);
+            auto& pool = sim.entities_mut();
+            const float e0 = pool.energy[pool.resolve_dense(ht)];
+            pool.actuators[pool.resolve_dense(he)].shock = 0.95f;
+            sim.step();
+            const uint32_t it = pool.resolve_dense(ht);
+            return std::pair<uint16_t, float>{pool.stun_ticks[it], e0 - pool.energy[it]};
+        };
+
+        // At 18u: hits on dry land!
+        const auto [stun_dry_near, drain_dry_near] = run_shock_case(false, 18.0f);
+        CC_CHECK(stun_dry_near >= 30U);
+        CC_CHECK(drain_dry_near > 1.0f);
+
+        // At 36u: misses on dry land (range=24), HITS underwater (2x range=48)!
+        const auto [stun_dry_far, drain_dry_far] = run_shock_case(false, 36.0f);
+        const auto [stun_uw_far, drain_uw_far] = run_shock_case(true, 36.0f);
+        CC_CHECK_EQ(stun_dry_far, 0U);
+        CC_CHECK_NEAR(drain_dry_far, 0.0f, 1e-5f);
+        CC_CHECK(stun_uw_far >= 30U);
+        CC_CHECK(drain_uw_far > 0.5f);
+    }
+
+    // 6. Crest display contrast + SkinPatternType contrast + deep-sea Crest lure attracting Zooplankton
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.sea_level = 0.85f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.eye_vision_range = 160.0f;
+        cfg.enable_ecology = false;
+        cfg.enable_micro_fauna = true;
+        cfg.initial_micro_fauna = 0;
+        cc::Simulation sim(cfg);
+
+        cc::BodyBlueprint bp_obs{};
+        bp_obs.count = 2;
+        bp_obs.segments[0] = mk_core(4.5f, 1.8f);
+        bp_obs.segments[1] = mk_seg(0, cc::OrganType::Eye, 1.0f, 0.0f, 0.0f, 1.8f, 0.7f);
+        bp_obs = cc::sanitize_blueprint(bp_obs);
+
+        cc::BodyBlueprint bp_crest{};
+        bp_crest.count = 2;
+        bp_crest.segments[0] = mk_core(4.5f, 1.8f);
+        bp_crest.segments[1] = mk_seg(0, cc::OrganType::Crest, 0.7f, 0.0f, 0.9f, 2.8f, 1.4f);
+        bp_crest = cc::sanitize_blueprint(bp_crest);
+
+        const float z_uw = sim.fields().sea_level_z() - 20.0f;
+        auto d_o1 = make_manual_desc(bp_obs, 120.0f, 180.0f, 0.0f, 0);
+        d_o1.species_id = 1;
+        d_o1.z = z_uw;
+        auto d_c_camo = make_manual_desc(bp_crest, 185.0f, 180.0f, 0.0f, 0);
+        d_c_camo.species_id = 2;
+        d_c_camo.z = z_uw;
+        d_c_camo.traits.base_r = 0.45f; d_c_camo.traits.base_g = 0.55f; d_c_camo.traits.base_b = 0.48f;
+        d_c_camo.traits.pattern_type = static_cast<uint8_t>(cc::SkinPatternType::Countershaded);
+        d_c_camo.traits.pattern_contrast = 0.90f;
+        d_c_camo.use_traits_color = true;
+
+        auto d_o2 = make_manual_desc(bp_obs, 120.0f, 320.0f, 0.0f, 0);
+        d_o2.species_id = 3;
+        d_o2.z = z_uw;
+        auto d_c_warn = make_manual_desc(bp_crest, 185.0f, 320.0f, 0.0f, 0);
+        d_c_warn.species_id = 4;
+        d_c_warn.z = z_uw;
+        d_c_warn.traits.base_r = 0.45f; d_c_warn.traits.base_g = 0.55f; d_c_warn.traits.base_b = 0.48f;
+        d_c_warn.traits.pattern_type = static_cast<uint8_t>(cc::SkinPatternType::WarningStripes);
+        d_c_warn.traits.pattern_contrast = 0.90f;
+        d_c_warn.use_traits_color = true;
+
+        const auto ho1 = sim.spawn_entity(d_o1);
+        (void)sim.spawn_entity(d_c_camo);
+        const auto ho2 = sim.spawn_entity(d_o2);
+        const auto hc2 = sim.spawn_entity(d_c_warn);
+        sim.entities_mut().actuators[sim.entities().resolve_dense(hc2)].display = 0.95f;
+        sim.entities_mut().actuators[sim.entities().resolve_dense(hc2)].color_glow = 0.90f;
+
+        // Spawn Zooplankton near the glowing deep-sea Crest creature (at 225, 320)
+        CC_CHECK(sim.micro_fauna_mut().spawn(
+            cc::MicroGuild::Zooplankton, 225.0f, 320.0f, z_uw, 0.0f, 0.05f, 1.0f, 0.0f
+        ));
+        sim.micro_fauna_mut().rebuild_spatial_grid(sim.config());
+        const float init_micro_dx = std::abs(sim.micro_fauna().x[0] - 185.0f);
+
+        sim.step_n(25);
+        const float c_camo = sim.entities().vision[sim.entities().resolve_dense(ho1)].threat_or_prey.contrast;
+        const float c_warn = sim.entities().vision[sim.entities().resolve_dense(ho2)].threat_or_prey.contrast;
+        CC_CHECK(c_warn > c_camo + 0.25f);
+        // Zooplankton swam noticeably closer to the glowing Crest lure!
+        const float end_micro_dx = std::abs(sim.micro_fauna().x[0] - sim.entities().x[sim.entities().resolve_dense(hc2)]);
+        CC_CHECK(end_micro_dx < init_micro_dx - 3.0f);
+    }
+
+    // 7. WorldEffectPool capacity bounds & visual reserve + strict matter conservation across active organs
+    {
+        cc::WorldEffectPool we;
+        we.init(64U);
+        uint32_t rings = 0U;
+        for (uint32_t k = 0; k < 100U; ++k) {
+            cc::WorldEffectDesc d{};
+            d.kind = cc::WorldEffectKind::AcousticRing;
+            d.max_age_ticks = 20U;
+            if (we.spawn(d)) ++rings;
+        }
+        // Capacity 64 <= kWorldEffectVisualReserve (64) means visual rings respect reserve; test with 512 capacity:
+        we.init(cc::kMaxWorldEffects);
+        rings = 0U;
+        for (uint32_t k = 0; k < cc::kMaxWorldEffects + 50U; ++k) {
+            cc::WorldEffectDesc d{};
+            d.kind = cc::WorldEffectKind::AcousticRing;
+            d.max_age_ticks = 20U;
+            if (we.spawn(d)) ++rings;
+        }
+        CC_CHECK_EQ(rings, cc::kMaxWorldEffects - cc::kWorldEffectVisualReserve);
+        // Gameplay InkCloud can still fill the reserved slots!
+        cc::WorldEffectDesc ink{};
+        ink.kind = cc::WorldEffectKind::InkCloud;
+        ink.max_age_ticks = 120U;
+        CC_CHECK(we.spawn(ink));
+        CC_CHECK_EQ(we.ink_count(), 1U);
+    }
+
+    // 8. WorldEffectPool::despawn_dense incremental ink_indices_ integrity (no stale LOS block)
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.topology = cc::Topology::Toroidal;
+        cc::WorldEffectPool we;
+        we.init(64U);
+
+        cc::WorldEffectDesc ink{};
+        ink.kind = cc::WorldEffectKind::InkCloud;
+        ink.x = 100.0f; ink.y = 100.0f; ink.z = 10.0f;
+        ink.radius = 12.0f; ink.max_radius = 12.0f; ink.max_age_ticks = 100U;
+        CC_CHECK(we.spawn(ink));
+
+        cc::WorldEffectDesc bolt{};
+        bolt.kind = cc::WorldEffectKind::SilkProjectile;
+        bolt.x = 150.0f; bolt.y = 100.0f; bolt.z = 10.0f;
+        bolt.radius = 10.0f; bolt.max_radius = 10.0f; bolt.max_age_ticks = 60U;
+        CC_CHECK(we.spawn(bolt));
+        CC_CHECK_EQ(we.ink_count(), 1U);
+        CC_CHECK(we.ray_blocked_by_ink({80.0f, 100.0f, 10.0f}, {1.0f, 0.0f, 0.0f}, 40.0f, cfg));
+
+        // Despawn InkCloud at idx 0: SilkProjectile swaps into idx 0.
+        // Without rebuild_ink_index(), ray aimed at SilkProjectile MUST NOT be blocked!
+        we.despawn_dense(0U);
+        CC_CHECK_EQ(we.count(), 1U);
+        CC_CHECK_EQ(we.ink_count(), 0U);
+        CC_CHECK(!we.ray_blocked_by_ink({130.0f, 100.0f, 10.0f}, {1.0f, 0.0f, 0.0f}, 40.0f, cfg));
+
+        // Repeated spawn+despawn > capacity must never overflow or drop ink tracking
+        for (uint32_t iter = 0; iter < 100U; ++iter) {
+            CC_CHECK(we.spawn(ink));
+            CC_CHECK_EQ(we.ink_count(), 1U);
+            CC_CHECK(we.ray_blocked_by_ink({80.0f, 100.0f, 10.0f}, {1.0f, 0.0f, 0.0f}, 40.0f, cfg));
+            we.despawn_dense(we.count() - 1U);
+            CC_CHECK_EQ(we.ink_count(), 0U);
+        }
+    }
+
+    // 9. Toroidal seam wraparound: InkCloud LOS, SilkProjectile wrap + double-web dedup + death cleanup, Electrogen
+    {
+        cc::WorldConfig cfg = make_open_calm_config();
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.sea_level = 0.85f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.eye_vision_range = 160.0f;
+        cfg.enable_ecology = false;
+        cc::Simulation sim(cfg);
+
+        const float swim_z = sim.fields().sea_level_z() - 18.0f;
+
+        // 9a. InkCloud at x=2 blocks Eye LOS from x=505 looking +X toward target at x=18
+        cc::WorldEffectDesc seam_ink{};
+        seam_ink.kind = cc::WorldEffectKind::InkCloud;
+        seam_ink.x = 2.0f; seam_ink.y = 256.0f; seam_ink.z = swim_z;
+        seam_ink.radius = 8.0f; seam_ink.max_radius = 12.0f; seam_ink.max_age_ticks = 120U;
+        CC_CHECK(sim.world_effects_mut().spawn(seam_ink));
+        CC_CHECK(sim.world_effects().ray_blocked_by_ink({505.0f, 256.0f, swim_z}, {1.0f, 0.0f, 0.0f}, 25.0f, cfg));
+        CC_CHECK(sim.world_effects().ray_ink_hit_distance({505.0f, 256.0f, swim_z}, {1.0f, 0.0f, 0.0f}, 25.0f, cfg) < 6.0f);
+
+        // 9b. SilkProjectile crosses toroidal x=0/512 seam, double-web deduplicates WebAnchor,
+        //     and target death cleans up WebAnchor cleanly.
+        cc::BodyBlueprint bp_web{};
+        bp_web.count = 2;
+        bp_web.segments[0] = mk_core(4.5f, 1.8f);
+        bp_web.segments[1] = mk_seg(0, cc::OrganType::BioLauncher, 1.0f, 0.0f, 0.0f, 2.2f, 0.8f);
+        bp_web.segments[1].param = 0U;
+        bp_web = cc::sanitize_blueprint(bp_web);
+
+        cc::BodyBlueprint bp_tgt{};
+        bp_tgt.count = 1;
+        bp_tgt.segments[0] = mk_core(5.0f, 2.2f);
+        bp_tgt = cc::sanitize_blueprint(bp_tgt);
+
+        auto d_s1 = make_manual_desc(bp_web, 504.0f, 128.0f, 0.0f, 0);
+        d_s1.species_id = 1; d_s1.z = swim_z; d_s1.initial_energy_ratio = 0.9f;
+        auto d_s2 = make_manual_desc(bp_web, 28.0f, 128.0f, cc::kPi, 0);
+        d_s2.species_id = 2; d_s2.z = swim_z; d_s2.initial_energy_ratio = 0.9f;
+        auto d_v = make_manual_desc(bp_tgt, 10.0f, 128.0f, 0.0f, 0);
+        d_v.species_id = 3; d_v.z = swim_z; d_v.initial_energy_ratio = 0.9f;
+
+        const auto hs1 = sim.spawn_entity(d_s1);
+        const auto hs2 = sim.spawn_entity(d_s2);
+        const auto hv = sim.spawn_entity(d_v);
+
+        auto& pool = sim.entities_mut();
+        pool.actuators[pool.resolve_dense(hs1)].launch = 0.95f;
+        pool.actuators[pool.resolve_dense(hs2)].launch = 0.95f;
+
+        sim.step_n(25);
+        const uint32_t iv = pool.resolve_dense(hv);
+        CC_CHECK(pool.web_ticks[iv] > 0U);
+        // Exactly ONE WebAnchor for target hv despite TWO SilkProjectiles hitting it!
+        uint32_t anchor_cnt = 0U;
+        for (uint32_t e = 0; e < sim.world_effects().count(); ++e) {
+            if (sim.world_effects().kind[e] == static_cast<uint8_t>(cc::WorldEffectKind::WebAnchor) &&
+                sim.world_effects().target_handle[e] == hv) {
+                ++anchor_cnt;
+                CC_CHECK_NEAR(sim.world_effects().z[e], pool.web_anchor_z[iv], 1e-4f);
+            }
+        }
+        CC_CHECK_EQ(anchor_cnt, 1U);
+
+        // Move webbed target across the toroidal seam and verify elastic tether pulls back across seam!
+        pool.x[iv] = 506.0f;
+        pool.vx[iv] = 0.0f;
+        sim.step();
+        const uint32_t iv2 = pool.resolve_dense(hv);
+        CC_CHECK(pool.vx[iv2] > 0.5f); // Pulls +X across 512 -> 10 seam
+
+        // Kill webbed target: WebAnchor MUST despawn on next tick with zero dangling handles!
+        pool.flags[iv2] = static_cast<uint8_t>(pool.flags[iv2] | cc::kEntityFlagPendingDeath);
+        sim.step();
+        CC_CHECK(!pool.is_alive(hv));
+        uint32_t remaining_anchors = 0U;
+        for (uint32_t e = 0; e < sim.world_effects().count(); ++e) {
+            if (sim.world_effects().kind[e] == static_cast<uint8_t>(cc::WorldEffectKind::WebAnchor)) {
+                ++remaining_anchors;
+            }
+        }
+        CC_CHECK_EQ(remaining_anchors, 0U);
+
+        // 9c. Electrogen shocks across toroidal seam (x=508 -> x=6, dist=10u < 48u)
+        cc::BodyBlueprint bp_el{};
+        bp_el.count = 2;
+        bp_el.segments[0] = mk_core(4.5f, 1.8f);
+        bp_el.segments[1] = mk_seg(0, cc::OrganType::Electrogen, 0.5f, 0.0f, 0.8f, 2.8f, 1.0f);
+        bp_el = cc::sanitize_blueprint(bp_el);
+
+        auto d_el = make_manual_desc(bp_el, 508.0f, 380.0f, 0.0f, 0);
+        d_el.species_id = 4; d_el.z = swim_z; d_el.initial_energy_ratio = 0.9f;
+        auto d_ev = make_manual_desc(bp_tgt, 6.0f, 380.0f, 0.0f, 0);
+        d_ev.species_id = 5; d_ev.z = swim_z; d_ev.initial_energy_ratio = 0.9f;
+        const auto hel = sim.spawn_entity(d_el);
+        const auto hev = sim.spawn_entity(d_ev);
+        pool.actuators[pool.resolve_dense(hel)].shock = 0.95f;
+        sim.step();
+        CC_CHECK(pool.stun_ticks[pool.resolve_dense(hev)] >= 30U);
+    }
+
+    // 10. FastParallel multi-threaded combat stress with active Milestone B organs & strict matter conservation
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 1024.0f;
+        cfg.world_height = 1024.0f;
+        cfg.grid_width = 64;
+        cfg.grid_height = 64;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.seed = 9001ULL;
+        cfg.determinism_mode = cc::DeterminismMode::FastParallel;
+        cfg.num_threads = 4;
+        cfg.initial_entities = 280;
+        cfg.max_entities = 600;
+        cfg.initial_micro_fauna = 400;
+        cfg.enable_ecology = true;
+        cfg.enable_reproduction = true;
+        cfg.enable_social = true;
+
+        cc::Simulation sim(cfg);
+        const double m0 = sim.compute_stats().total_matter;
+        sim.step_n(100);
+        const double m1 = sim.compute_stats().total_matter;
+        const double rel_drift = std::abs(m1 - m0) / std::max(m0, 1.0);
+        CC_CHECK(rel_drift < 1e-3);
+
+        const auto& pool = sim.entities();
+        for (uint32_t i = 0; i < pool.count(); ++i) {
+            CC_CHECK(std::isfinite(pool.x[i]) && std::isfinite(pool.y[i]) && std::isfinite(pool.z[i]));
+            CC_CHECK(std::isfinite(pool.vx[i]) && std::isfinite(pool.vy[i]) && std::isfinite(pool.vz[i]));
+            CC_CHECK(std::isfinite(pool.energy[i]) && pool.energy[i] >= 0.0f);
+            CC_CHECK(pool.stun_ticks[i] <= 120U);
+            CC_CHECK(pool.web_ticks[i] <= 300U);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2581,5 +3148,6 @@ int main() {
     CC_RUN_TEST(test_3d_all_archetype_steering_hopping_and_hydrofoil_dive);
     CC_RUN_TEST(test_3d_dt_invariance_sculpt_anchor_locality_and_corner_latch);
     CC_RUN_TEST(test_3d_spore_sac_pitched_launch_and_terrain_clearance);
+    CC_RUN_TEST(test_milestone_b_vocal_ear_launcher_electrogen_crest_and_world_effects);
     return cc_test::summary("test_cells_and_physics");
 }
