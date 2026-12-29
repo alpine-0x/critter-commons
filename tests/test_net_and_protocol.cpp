@@ -642,6 +642,12 @@ void test_milestone_b_wire_effects_patterns_and_actuators() {
     CC_CHECK(insp.find("\"pattern_contrast\":") != std::string::npos);
     CC_CHECK(insp.find("\"stun_ticks\":") != std::string::npos);
     CC_CHECK(insp.find("\"web_ticks\":") != std::string::npos);
+    CC_CHECK(insp.find("\"mate_pref_ornament\":") != std::string::npos);
+    CC_CHECK(insp.find("\"mate_pref_song\":") != std::string::npos);
+    CC_CHECK(insp.find("\"mate_pref_dominance\":") != std::string::npos);
+    CC_CHECK(insp.find("\"mate_selectivity\":") != std::string::npos);
+    CC_CHECK(insp.find("\"courtship_display_score\":") != std::string::npos);
+    CC_CHECK(insp.find("\"courtship_song_score\":") != std::string::npos);
 }
 
 void test_milestone_c_world_objects_tides_and_protocol() {
@@ -746,6 +752,14 @@ void test_milestone_c_world_objects_tides_and_protocol() {
     CC_CHECK(anal.find("\"eggs\":1") != std::string::npos);
     CC_CHECK(anal.find("\"food_caches\":1") != std::string::npos);
     CC_CHECK(anal.find("\"sea_z\":") != std::string::npos);
+    CC_CHECK(anal.find("\"mean_plastic_delta\":") != std::string::npos);
+    CC_CHECK(anal.find("\"active_acoustics\":") != std::string::npos);
+    CC_CHECK(anal.find("\"active_effects\":") != std::string::npos);
+    CC_CHECK(anal.find("\"courtship_matings\":") != std::string::npos);
+    CC_CHECK(anal.find("\"symbiotic_cleanings\":") != std::string::npos);
+    CC_CHECK(anal.find("\"cultural_imitations\":") != std::string::npos);
+    CC_CHECK(anal.find("\"mean_mate_selectivity\":") != std::string::npos);
+    CC_CHECK(anal.find("\"mean_courtship_score\":") != std::string::npos);
 }
 
 } // namespace

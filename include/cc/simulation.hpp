@@ -106,6 +106,16 @@ struct SimStats {
     double mean_parental_care = 0.0;
     double mean_pack_coordination = 0.0;
     double mean_sexual_dimorphism = 0.0;
+
+    // Cognition, courtship, cultural learning & symbiosis telemetry (Milestone D)
+    double mean_brain_plasticity_delta = 0.0;
+    uint32_t active_acoustic_events = 0;
+    uint32_t active_world_effects = 0;
+    uint64_t total_courtship_matings = 0;
+    uint64_t total_symbiotic_cleanings = 0;
+    uint64_t total_cultural_imitations = 0;
+    double mean_mate_selectivity = 0.0;
+    double mean_courtship_score = 0.0;
 };
 
 struct LiveClimateUpdate {
@@ -160,6 +170,7 @@ struct PendingBirth {
     uint32_t mutation_events = 0;
     bool lay_as_egg = false;
     bool from_egg = false;
+    bool is_courtship_mating = false;
 };
 
 // Deterministic multi-threaded simulation core using a two-phase step:
@@ -317,7 +328,8 @@ private:
         uint32_t count,
         uint32_t worker_slot,
         std::atomic<uint32_t>& reserved_pop,
-        uint64_t& local_contests
+        uint64_t& local_contests,
+        uint64_t& local_cleanings
     ) noexcept;
     void apply_cell_combat_fast(
         uint32_t attacker,
@@ -333,6 +345,11 @@ private:
     void run_abiogenesis_floor();
 
     [[nodiscard]] float compute_entity_dominance(uint32_t dense_idx) const noexcept;
+    [[nodiscard]] float compute_suitor_courtship_score(uint32_t chooser, uint32_t suitor) const noexcept;
+    [[nodiscard]] bool evaluate_mate_choice(uint32_t i, uint32_t j, bool& out_is_courtship) const noexcept;
+    bool try_symbiotic_cleaning(uint32_t cleaner, uint32_t host, float dt) noexcept;
+    void update_entity_courtship_scores(uint32_t i, float dt, bool active) noexcept;
+    void apply_juvenile_social_learning(uint32_t child, uint32_t count, float dt) noexcept;
     [[nodiscard]] VisionSocialRelation classify_social_relation(uint32_t observer, uint32_t target) const noexcept;
     bool try_dominance_spar(
         uint32_t a,
@@ -445,6 +462,9 @@ private:
     uint64_t total_eggs_hatched_ = 0;
     uint64_t total_eggs_eaten_ = 0;
     uint64_t total_carcasses_spawned_ = 0;
+    uint64_t total_courtship_matings_ = 0;
+    uint64_t total_symbiotic_cleanings_ = 0;
+    uint64_t total_cultural_imitations_ = 0;
 };
 
 } // namespace cc

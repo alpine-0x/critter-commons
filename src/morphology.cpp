@@ -679,6 +679,10 @@ PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept {
     t.pattern_scale = sanitize_clamp(raw.pattern_scale, 0.15f, 1.0f, 0.50f);
     t.pattern_contrast = sanitize_clamp(raw.pattern_contrast, 0.0f, 1.0f, 0.35f);
     t.oviparity = sanitize_clamp(raw.oviparity, 0.0f, 1.0f, 0.25f);
+    t.mate_pref_ornament = sanitize_clamp(raw.mate_pref_ornament, 0.0f, 1.0f, 0.35f);
+    t.mate_pref_song = sanitize_clamp(raw.mate_pref_song, 0.0f, 1.0f, 0.35f);
+    t.mate_pref_dominance = sanitize_clamp(raw.mate_pref_dominance, 0.0f, 1.0f, 0.30f);
+    t.mate_selectivity = sanitize_clamp(raw.mate_selectivity, 0.0f, 1.0f, 0.08f);
     return t;
 }
 
@@ -1632,6 +1636,10 @@ PhysiologyTraits make_sky_glider_traits() noexcept {
     t.pattern_scale = 0.40f;
     t.pattern_contrast = 0.42f;
     t.oviparity = 0.88f;
+    t.mate_pref_ornament = 0.55f;
+    t.mate_pref_song = 0.55f;
+    t.mate_pref_dominance = 0.20f;
+    t.mate_selectivity = 0.12f;
     return sanitize_traits(t);
 }
 
@@ -1692,6 +1700,10 @@ PhysiologyTraits make_aerial_raptor_traits() noexcept {
     t.pattern_scale = 0.55f;
     t.pattern_contrast = 0.60f;
     t.oviparity = 0.92f;
+    t.mate_pref_ornament = 0.25f;
+    t.mate_pref_song = 0.20f;
+    t.mate_pref_dominance = 0.70f;
+    t.mate_selectivity = 0.12f;
     return sanitize_traits(t);
 }
 
@@ -1742,6 +1754,10 @@ PhysiologyTraits make_hover_insect_traits() noexcept {
     t.pattern_scale = 0.78f;
     t.pattern_contrast = 0.85f;
     t.oviparity = 0.86f;
+    t.mate_pref_ornament = 0.70f;
+    t.mate_pref_song = 0.20f;
+    t.mate_pref_dominance = 0.15f;
+    t.mate_selectivity = 0.12f;
     return sanitize_traits(t);
 }
 
@@ -1809,6 +1825,10 @@ PhysiologyTraits make_abyssal_serpent_traits() noexcept {
     t.pattern_scale = 0.55f;
     t.pattern_contrast = 0.88f;
     t.oviparity = 0.72f;
+    t.mate_pref_ornament = 0.75f;
+    t.mate_pref_song = 0.15f;
+    t.mate_pref_dominance = 0.35f;
+    t.mate_selectivity = 0.12f;
     return sanitize_traits(t);
 }
 
@@ -1862,6 +1882,10 @@ PhysiologyTraits make_saltatorial_hopper_traits() noexcept {
     t.pattern_scale = 0.55f;
     t.pattern_contrast = 0.62f;
     t.oviparity = 0.25f;
+    t.mate_pref_ornament = 0.25f;
+    t.mate_pref_song = 0.75f;
+    t.mate_pref_dominance = 0.25f;
+    t.mate_selectivity = 0.12f;
     return sanitize_traits(t);
 }
 

@@ -1252,6 +1252,529 @@ void test_milestone_c_query_circle_carry_rock_and_egg_parent_death() {
     }
 }
 
+void test_milestone_d_courtship_social_learning_and_cleaner_symbiosis() {
+    auto make_arena = [](uint64_t seed, cc::DeterminismMode mode) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.map_preset = cc::MapPreset::Archipelago;
+        cfg.seed = seed;
+        cfg.determinism_mode = mode;
+        cfg.num_threads = 4;
+        cfg.max_entities = 256;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.enable_social = true;
+        cfg.social_radius = 120.0f;
+        cfg.social_update_interval_ticks = 600;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 8.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.current_strength = 0.0f;
+        cfg.flow_drag = 0.0f;
+        cfg.basal_energy_burn = 0.02f;
+        cfg.repro_min_age_ticks = 0;
+        cfg.repro_cooldown_ticks = 60;
+        cfg.sexual_energy_cost_scale = 0.50f;
+        cfg.dt = 1.0f / 60.0f;
+        return cfg;
+    };
+
+    for (cc::DeterminismMode mode : {cc::DeterminismMode::StrictBitwise, cc::DeterminismMode::FastParallel}) {
+        // 1. Active Mate Choice & Fisherian Selectivity Bias (Ornament & Song)
+        {
+            // 1A: Ornament-selective female rejects unadorned non-displaying male, accepts flaring Crest male.
+            auto cfg = make_arena(88001ULL + static_cast<uint64_t>(mode), mode);
+            cc::Simulation sim(cfg);
+
+            cc::Genome g_base = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SkyGlider));
+            g_base.traits.oviparity = 0.10f; // Live birth for immediate sexual birth check
+            g_base.traits.repro_energy_ratio = 0.50f;
+            g_base.traits.pattern_contrast = 0.10f;
+
+            // Plain blueprint without Crest (still genetically close enough to mate!)
+            cc::BodyBlueprint plain_bp{};
+            plain_bp.bilateral_symmetry = false;
+            plain_bp.count = 1;
+            plain_bp.segments[0] = g_base.blueprint.segments[0];
+            plain_bp = cc::sanitize_blueprint(plain_bp);
+
+            cc::BodyBlueprint ornate_bp = plain_bp;
+            ornate_bp.count = 2;
+            ornate_bp.segments[1].parent_idx = 0;
+            ornate_bp.segments[1].type = cc::OrganType::Crest;
+            ornate_bp.segments[1].attach_u = 0.8f;
+            ornate_bp.segments[1].attach_pitch = 0.8f;
+            ornate_bp.segments[1].length = 3.0f;
+            ornate_bp.segments[1].radius_x = 1.4f;
+            ornate_bp.segments[1].radius_y = 0.4f;
+            ornate_bp = cc::sanitize_blueprint(ornate_bp);
+
+            // Ensure mating distance allows mating based purely on courtship selectivity
+            auto spawn_bird = [&](float x, cc::BiologicalSex sx, const cc::BodyBlueprint& bp, bool choosy) {
+                cc::EntitySpawnDesc d{};
+                d.x = x;
+                d.y = 250.0f;
+                d.z = sim.fields().sample_height(x, 250.0f) + 5.0f;
+                d.species_id = 11U;
+                d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+                d.use_blueprint = true;
+                d.blueprint = bp;
+                d.use_brain = true;
+                d.brain = g_base.brain;
+                d.traits = g_base.traits;
+                if (choosy) {
+                    d.traits.mate_pref_ornament = 0.92f;
+                    d.traits.mate_pref_song = 0.04f;
+                    d.traits.mate_pref_dominance = 0.04f;
+                    d.traits.mate_selectivity = 0.60f;
+                } else {
+                    d.traits.mate_selectivity = 0.05f;
+                }
+                d.sex = sx;
+                d.initial_energy_ratio = 0.95f;
+                const auto h = sim.spawn_entity(d);
+                CC_CHECK(h.is_valid());
+                sim.entities_mut().actuators[sim.entities().resolve_dense(h)].want_reproduce_sexual = true;
+                return h;
+            };
+
+            const auto h_fem = spawn_bird(250.0f, cc::BiologicalSex::Female, plain_bp, true);
+            const auto h_plain = spawn_bird(253.0f, cc::BiologicalSex::Male, plain_bp, false);
+            sim.step_n(3);
+            CC_CHECK_EQ(sim.compute_stats().total_sexual_births, 0ULL);
+            CC_CHECK_EQ(sim.compute_stats().total_courtship_matings, 0ULL);
+
+            // Despawn plain male; spawn crested displaying male -> accepted!
+            sim.entities_mut().despawn(h_plain);
+            const auto h_ornate = spawn_bird(253.0f, cc::BiologicalSex::Male, ornate_bp, false);
+            const uint32_t io = sim.entities().resolve_dense(h_ornate);
+            sim.entities_mut().actuators[io].display = 1.0f;
+            sim.entities_mut().actuators[io].color_glow = 1.0f;
+            sim.entities_mut().actuators[io].court = 1.0f;
+            // Re-align female position to ensure immediate overlap
+            const uint32_t ifem = sim.entities().resolve_dense(h_fem);
+            sim.entities_mut().x[ifem] = 250.0f;
+            sim.entities_mut().y[ifem] = 250.0f;
+            sim.entities_mut().z[ifem] = sim.entities().z[io];
+
+            sim.step_n(2);
+            const auto st_orn = sim.compute_stats();
+            CC_CHECK(st_orn.total_sexual_births >= 1ULL);
+            CC_CHECK(st_orn.total_courtship_matings >= 1ULL);
+            const uint32_t io2 = sim.entities().resolve_dense(h_ornate);
+            CC_CHECK(io2 != cc::EntityHandle::kInvalidSlot);
+            if (io2 != cc::EntityHandle::kInvalidSlot) {
+                const float disp_peak = sim.entities().courtship_display_score[io2];
+                CC_CHECK(disp_peak > 0.50f);
+
+                // Stop displaying: courtship_display_score must decay smoothly toward 0 (no passive floor!)
+                sim.entities_mut().actuators[io2].display = 0.0f;
+                sim.entities_mut().actuators[io2].color_glow = 0.0f;
+                sim.entities_mut().actuators[io2].court = 0.0f;
+                sim.step_n(240); // 4 seconds at exp(-0.30 * dt) -> drops below 0.30 * disp_peak
+                const uint32_t io3 = sim.entities().resolve_dense(h_ornate);
+                CC_CHECK(io3 != cc::EntityHandle::kInvalidSlot);
+                if (io3 != cc::EntityHandle::kInvalidSlot) {
+                    CC_CHECK(sim.entities().courtship_display_score[io3] < disp_peak * 0.35f);
+                }
+            }
+        }
+
+        // 1A-Cross: Channel isolation — ornament-selective female MUST reject plain VocalSac singer (song != ornament),
+        // and song-selective female MUST reject silent crested displaying male (ornament != song).
+        {
+            auto cfg = make_arena(88005ULL + static_cast<uint64_t>(mode), mode);
+            cc::Simulation sim(cfg);
+
+            cc::Genome g_base = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SaltatorialHopper));
+            g_base.traits.oviparity = 0.10f;
+            g_base.traits.repro_energy_ratio = 0.50f;
+            g_base.traits.pattern_type = 0U;
+            g_base.traits.pattern_contrast = 0.05f;
+
+            // Plain VocalSac blueprint (has VocalSac, NO Crest)
+            cc::BodyBlueprint singer_bp{};
+            singer_bp.bilateral_symmetry = false;
+            singer_bp.count = 2;
+            singer_bp.segments[0] = g_base.blueprint.segments[0];
+            singer_bp.segments[1].parent_idx = 0;
+            singer_bp.segments[1].type = cc::OrganType::VocalSac;
+            singer_bp.segments[1].param = 1U; // Courtship song
+            singer_bp.segments[1].attach_u = 0.6f;
+            singer_bp.segments[1].length = 1.8f;
+            singer_bp.segments[1].radius_x = 0.8f;
+            singer_bp.segments[1].radius_y = 0.8f;
+            singer_bp = cc::sanitize_blueprint(singer_bp);
+
+            cc::EntitySpawnDesc df{};
+            df.x = 250.0f;
+            df.y = 250.0f;
+            df.z = sim.fields().sample_height(250.0f, 250.0f) + 5.0f;
+            df.species_id = 13U;
+            df.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            df.use_blueprint = true;
+            df.blueprint = singer_bp;
+            df.use_brain = true;
+            df.brain = g_base.brain;
+            df.traits = g_base.traits;
+            df.traits.mate_pref_ornament = 0.96f;
+            df.traits.mate_pref_song = 0.02f;
+            df.traits.mate_pref_dominance = 0.02f;
+            df.traits.mate_selectivity = 0.60f;
+            df.sex = cc::BiologicalSex::Female;
+            df.initial_energy_ratio = 0.95f;
+            const auto h_orn_fem = sim.spawn_entity(df);
+
+            cc::EntitySpawnDesc dm = df;
+            dm.x = 253.0f;
+            dm.traits.mate_selectivity = 0.05f;
+            dm.sex = cc::BiologicalSex::Male;
+            const auto h_plain_singer = sim.spawn_entity(dm);
+
+            const uint32_t if0 = sim.entities().resolve_dense(h_orn_fem);
+            const uint32_t im0 = sim.entities().resolve_dense(h_plain_singer);
+            sim.entities_mut().actuators[if0].want_reproduce_sexual = true;
+            sim.entities_mut().actuators[im0].want_reproduce_sexual = true;
+            sim.entities_mut().actuators[im0].vocal = 1.0f; // Sings via VocalSac (param=1), display=0, court=0, glow=0
+
+            sim.step();
+            const uint32_t im1 = sim.entities().resolve_dense(h_plain_singer);
+            CC_CHECK(sim.entities().courtship_song_score[im1] > 0.85f);
+            CC_CHECK(sim.entities().courtship_display_score[im1] < 0.05f); // Song must NOT pollute visual display score!
+
+            // Keep overlapping while song_score is high -> ornament-selective female must STILL reject!
+            const uint32_t if1 = sim.entities().resolve_dense(h_orn_fem);
+            sim.entities_mut().actuators[im1].vocal = 0.0f;
+            sim.entities_mut().x[im1] = sim.entities().x[if1] + 2.0f;
+            sim.entities_mut().y[im1] = sim.entities().y[if1];
+            sim.entities_mut().z[im1] = sim.entities().z[if1];
+            sim.step_n(2);
+            CC_CHECK_EQ(sim.compute_stats().total_sexual_births, 0ULL);
+
+            // Also verify song-selective female REJECTS silent crested flaring male (ornament != song).
+            cc::BodyBlueprint crest_bp = singer_bp;
+            crest_bp.segments[1].type = cc::OrganType::Crest;
+            crest_bp = cc::sanitize_blueprint(crest_bp);
+            cc::EntitySpawnDesc df_song = df;
+            df_song.species_id = 14U;
+            df_song.x = 300.0f;
+            df_song.y = 300.0f;
+            df_song.z = sim.fields().sample_height(300.0f, 300.0f) + 5.0f;
+            df_song.blueprint = crest_bp;
+            df_song.traits.mate_pref_ornament = 0.02f;
+            df_song.traits.mate_pref_song = 0.96f;
+            df_song.traits.mate_pref_dominance = 0.02f;
+            df_song.traits.mate_selectivity = 0.65f;
+            const auto h_song_fem = sim.spawn_entity(df_song);
+            cc::EntitySpawnDesc dm_crest = df_song;
+            dm_crest.x = 302.5f;
+            dm_crest.traits.mate_selectivity = 0.05f;
+            dm_crest.sex = cc::BiologicalSex::Male;
+            const auto h_silent_crest = sim.spawn_entity(dm_crest);
+            const uint32_t isf = sim.entities().resolve_dense(h_song_fem);
+            const uint32_t isc = sim.entities().resolve_dense(h_silent_crest);
+            sim.entities_mut().actuators[isf].want_reproduce_sexual = true;
+            sim.entities_mut().actuators[isc].want_reproduce_sexual = true;
+            sim.entities_mut().actuators[isc].display = 1.0f;
+            sim.entities_mut().actuators[isc].color_glow = 1.0f;
+            sim.entities_mut().actuators[isc].court = 1.0f;
+            sim.step_n(2);
+            CC_CHECK(sim.entities().courtship_display_score[sim.entities().resolve_dense(h_silent_crest)] > 0.60f);
+            CC_CHECK(sim.entities().courtship_song_score[sim.entities().resolve_dense(h_silent_crest)] < 0.05f);
+            CC_CHECK_EQ(sim.compute_stats().total_sexual_births, 0ULL);
+
+            // Also verify high alarm suppresses O_COURT-initiated VocalSac courtship singing.
+            sim.entities_mut().vocal_cooldown[sim.entities().resolve_dense(h_plain_singer)] = 0U;
+            sim.entities_mut().courtship_song_score[sim.entities().resolve_dense(h_plain_singer)] = 0.0f;
+            sim.entities_mut().alarm_level[sim.entities().resolve_dense(h_plain_singer)] = 0.90f;
+            sim.entities_mut().actuators[sim.entities().resolve_dense(h_plain_singer)].vocal = 0.0f;
+            sim.entities_mut().actuators[sim.entities().resolve_dense(h_plain_singer)].court = 0.95f;
+            sim.step();
+            CC_CHECK(sim.entities().courtship_song_score[sim.entities().resolve_dense(h_plain_singer)] < 0.05f);
+        }
+
+        // 1B: Song-selective female rejects silent male, accepts VocalSac courtship singer + score decays smoothly.
+        {
+            auto cfg = make_arena(88010ULL + static_cast<uint64_t>(mode), mode);
+            cc::Simulation sim(cfg);
+
+            cc::Genome g_hop = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SaltatorialHopper));
+            g_hop.traits.oviparity = 0.10f;
+            g_hop.traits.repro_energy_ratio = 0.50f;
+
+            cc::EntitySpawnDesc df{};
+            df.x = 250.0f;
+            df.y = 250.0f;
+            df.z = sim.fields().sample_height(250.0f, 250.0f) + 5.0f;
+            df.species_id = 12U;
+            df.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            df.use_blueprint = true;
+            df.blueprint = g_hop.blueprint;
+            df.use_brain = true;
+            df.brain = g_hop.brain;
+            df.traits = g_hop.traits;
+            df.traits.mate_pref_ornament = 0.02f;
+            df.traits.mate_pref_song = 0.96f;
+            df.traits.mate_pref_dominance = 0.02f;
+            df.traits.mate_selectivity = 0.65f;
+            df.sex = cc::BiologicalSex::Female;
+            df.initial_energy_ratio = 0.95f;
+            const auto h_fem = sim.spawn_entity(df);
+
+            cc::EntitySpawnDesc dm = df;
+            dm.x = 253.0f;
+            dm.traits.mate_selectivity = 0.05f;
+            dm.sex = cc::BiologicalSex::Male;
+            const auto h_mal = sim.spawn_entity(dm);
+
+            auto& pool = sim.entities_mut();
+            pool.actuators[pool.resolve_dense(h_fem)].want_reproduce_sexual = true;
+            pool.actuators[pool.resolve_dense(h_mal)].want_reproduce_sexual = true;
+
+            // Silent male -> rejected!
+            sim.step_n(2);
+            CC_CHECK_EQ(sim.compute_stats().total_sexual_births, 0ULL);
+
+            // Now male sings a courtship call via VocalSac!
+            const uint32_t im = sim.entities().resolve_dense(h_mal);
+            const uint32_t ifem = sim.entities().resolve_dense(h_fem);
+            sim.entities_mut().x[ifem] = 250.0f;
+            sim.entities_mut().y[ifem] = 250.0f;
+            sim.entities_mut().x[im] = 253.0f;
+            sim.entities_mut().y[im] = 250.0f;
+            sim.entities_mut().z[im] = sim.entities().z[ifem];
+            sim.entities_mut().actuators[im].vocal = 1.0f;
+            sim.entities_mut().actuators[im].court = 1.0f;
+
+            // Tick 1: VocalSac fires in commit_world_effects_and_triggers -> song score spikes to 1.0!
+            sim.step();
+            const uint32_t im1 = sim.entities().resolve_dense(h_mal);
+            const float song_peak = sim.entities().courtship_song_score[im1];
+            CC_CHECK(song_peak > 0.85f);
+            CC_CHECK(sim.compute_stats().active_acoustic_events >= 1U);
+            CC_CHECK(sim.compute_stats().active_world_effects >= 1U);
+
+            // Stop singing, keep touching -> song score decays smoothly and mate accepts on next tick!
+            sim.entities_mut().actuators[im1].vocal = 0.0f;
+            sim.entities_mut().actuators[im1].court = 0.0f;
+            const uint32_t ifem1 = sim.entities().resolve_dense(h_fem);
+            sim.entities_mut().x[im1] = sim.entities().x[ifem1] + 2.0f;
+            sim.entities_mut().y[im1] = sim.entities().y[ifem1];
+            sim.entities_mut().z[im1] = sim.entities().z[ifem1];
+            sim.step();
+
+            const uint32_t im2 = sim.entities().resolve_dense(h_mal);
+            CC_CHECK(sim.entities().courtship_song_score[im2] < song_peak);
+            CC_CHECK(sim.entities().courtship_song_score[im2] > 0.50f);
+            CC_CHECK(sim.compute_stats().total_sexual_births >= 1ULL);
+            CC_CHECK(sim.compute_stats().total_courtship_matings >= 1ULL);
+        }
+
+        // 2. Juvenile Social Learning (Cultural Transmission from Parent & Pack Alpha)
+        {
+            auto cfg = make_arena(88020ULL + static_cast<uint64_t>(mode), mode);
+            cfg.social_radius = 100.0f; // 0.4 * social_radius = 40.0
+            cfg.juvenile_bond_max_age_ticks = 600;
+            cc::Simulation sim(cfg);
+
+            cc::Genome g = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::AquaticHunter));
+            // Find one plastic synapse and one non-plastic synapse in the hunter brain.
+            uint32_t plastic_idx = cc::kMaxBrainSynapses;
+            uint32_t fixed_idx = cc::kMaxBrainSynapses;
+            for (uint32_t s = 0; s < g.brain.synapse_count; ++s) {
+                const auto& sy = g.brain.synapses[s];
+                if (cc::synapse_enabled(sy) && sy.plastic_q != 0 && plastic_idx == cc::kMaxBrainSynapses) {
+                    plastic_idx = s;
+                }
+                if (cc::synapse_enabled(sy) && sy.plastic_q == 0 && fixed_idx == cc::kMaxBrainSynapses) {
+                    fixed_idx = s;
+                }
+            }
+            CC_CHECK(plastic_idx < g.brain.synapse_count);
+            CC_CHECK(fixed_idx < g.brain.synapse_count);
+
+            cc::EntitySpawnDesc dp{};
+            dp.x = 200.0f;
+            dp.y = 200.0f;
+            dp.z = sim.fields().sample_height(200.0f, 200.0f) + 5.0f;
+            dp.species_id = 21U;
+            dp.group_id = 77U;
+            dp.family_id = 500U;
+            dp.social_role = cc::SocialRole::Alpha;
+            dp.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            dp.use_blueprint = true;
+            dp.blueprint = g.blueprint;
+            dp.use_brain = true;
+            dp.brain = g.brain;
+            dp.traits = g.traits;
+            dp.initial_energy_ratio = 0.85f;
+            const auto h_parent = sim.spawn_entity(dp);
+
+            // Imprint a strong learned weight shift (-2.0 from base) onto the parent's plastic synapse!
+            const uint32_t ip0 = sim.entities().resolve_dense(h_parent);
+            const float base_w = cc::brain_decode_weight(sim.entities().brain[ip0].synapses[plastic_idx].weight_q);
+            const float target_learned_w = std::clamp(base_w - 2.0f, -cc::kBrainLiveWeightMax, cc::kBrainLiveWeightMax);
+            const float fixed_base_w = cc::brain_decode_weight(sim.entities().brain[ip0].synapses[fixed_idx].weight_q);
+            sim.entities_mut().brain_state[ip0].set_live_weight(plastic_idx, target_learned_w);
+
+            auto spawn_juv = [&](float x, cc::EntityHandle par_h, cc::EntityHandle alpha_h) {
+                cc::EntitySpawnDesc dj = dp;
+                dj.x = x;
+                dj.social_role = cc::SocialRole::Juvenile;
+                dj.family_parent = par_h;
+                dj.initial_grown_segments = 1U;
+                const auto h = sim.spawn_entity(dj);
+                CC_CHECK(h.is_valid());
+                const uint32_t idx = sim.entities().resolve_dense(h);
+                sim.entities_mut().group_alpha[idx] = alpha_h;
+                return h;
+            };
+
+            // Near bonded juvenile (dist = 18 <= 40), far bonded juvenile (dist = 75 > 40),
+            // and orphan juvenile learning from pack Alpha (dist = 20 <= 40, no living family_parent).
+            const auto h_near = spawn_juv(218.0f, h_parent, h_parent);
+            const auto h_far = spawn_juv(275.0f, h_parent, h_parent);
+            const auto h_alpha_juv = spawn_juv(180.0f, cc::kInvalidHandle, h_parent);
+
+            const float w_near_init = sim.entities().brain_state[sim.entities().resolve_dense(h_near)].live_weight(plastic_idx);
+            const float init_gap = std::abs(w_near_init - target_learned_w);
+            CC_CHECK(init_gap > 1.5f);
+
+            sim.step_n(45);
+
+            const uint32_t i_near = sim.entities().resolve_dense(h_near);
+            const uint32_t i_far = sim.entities().resolve_dense(h_far);
+            const uint32_t i_ajuv = sim.entities().resolve_dense(h_alpha_juv);
+            const float w_near_after = sim.entities().brain_state[i_near].live_weight(plastic_idx);
+            const float w_far_after = sim.entities().brain_state[i_far].live_weight(plastic_idx);
+            const float w_ajuv_after = sim.entities().brain_state[i_ajuv].live_weight(plastic_idx);
+            const float w_near_fixed = sim.entities().brain_state[i_near].live_weight(fixed_idx);
+
+            // Near juvenile & alpha-mentored juvenile clearly converged toward mentor's learned delta!
+            CC_CHECK(std::abs(w_near_after - target_learned_w) < init_gap * 0.55f);
+            CC_CHECK(std::abs(w_ajuv_after - target_learned_w) < init_gap * 0.55f);
+            // Far juvenile outside 0.4 * social_radius did NOT assimilate!
+            CC_CHECK_NEAR(w_far_after, w_near_init, 0.02f);
+            // Non-plastic synapse remained completely untouched!
+            CC_CHECK_NEAR(w_near_fixed, fixed_base_w, 1e-3f);
+            const auto st_cult = sim.compute_stats();
+            CC_CHECK(st_cult.total_cultural_imitations >= 20ULL);
+            CC_CHECK(st_cult.mean_brain_plasticity_delta > 0.01);
+        }
+
+        // 3. Cross-Species Cleaner Symbiosis / Mutualism + Negative Guards + Exact Matter Conservation
+        {
+            auto cfg = make_arena(88030ULL + static_cast<uint64_t>(mode), mode);
+            cfg.toxin_decay_rate = 0.01f; // Slow natural detox so cleaner effect stands out sharply
+            cfg.toxin_hp_damage_rate = 0.0f; // Isolate combat HP checks from ambient toxin tick damage
+            cc::Simulation sim(cfg);
+
+            // Large toxin-loaded host (Species 50, aggressive RaptorialPredator with Mouth ingest = 1.0!)
+            cc::Genome g_host = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::RaptorialPredator));
+            cc::EntitySpawnDesc dh{};
+            dh.x = 250.0f;
+            dh.y = 250.0f;
+            dh.z = sim.fields().sample_height(250.0f, 250.0f) + 5.0f;
+            dh.species_id = 50U;
+            dh.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            dh.use_blueprint = true;
+            dh.blueprint = g_host.blueprint;
+            dh.use_brain = true;
+            dh.brain = g_host.brain;
+            dh.traits = g_host.traits;
+            dh.initial_energy_ratio = 0.85f;
+            const auto h_host = sim.spawn_entity(dh);
+
+            // Small low-aggression cleaner of a DIFFERENT species (Species 60, HoverInsect)
+            cc::Genome g_clean = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::HoverInsect));
+            cc::EntitySpawnDesc dc{};
+            dc.x = 253.0f;
+            dc.y = 250.0f;
+            dc.z = dh.z;
+            dc.species_id = 60U;
+            dc.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            dc.use_blueprint = true;
+            dc.blueprint = g_clean.blueprint;
+            dc.use_brain = true;
+            dc.brain = g_clean.brain;
+            dc.traits = g_clean.traits;
+            dc.traits.diet = 0.15f;
+            dc.initial_energy_ratio = 0.50f;
+            const auto h_clean = sim.spawn_entity(dc);
+
+            const uint32_t ih0 = sim.entities().resolve_dense(h_host);
+            const uint32_t ic0 = sim.entities().resolve_dense(h_clean);
+            CC_CHECK(sim.entities().mass[ic0] < sim.entities().mass[ih0] * 0.85f);
+            CC_CHECK(sim.entities().species_id[ic0] != sim.entities().species_id[ih0]);
+
+            sim.entities_mut().toxin_load[ih0] = 10.0f;
+            sim.entities_mut().actuators[ih0].ingest = 1.0f; // Host would normally bite on contact!
+            sim.entities_mut().actuators[ic0].share_care = 0.90f;
+            sim.entities_mut().actuators[ic0].dominance_act = 0.0f;
+            sim.entities_mut().actuators[ic0].venom = 0.0f;
+            sim.entities_mut().actuators[ic0].limb_action = 0.0f;
+
+            const double matter_before = sim.compute_stats().total_matter;
+            const float host_hp_before = sim.entities().hp[ih0];
+            const float clean_hp_before = sim.entities().hp[ic0];
+            const float clean_e_before = sim.entities().energy[ic0];
+
+            for (int t = 0; t < 15; ++t) {
+                const uint32_t ih = sim.entities().resolve_dense(h_host);
+                const uint32_t ic = sim.entities().resolve_dense(h_clean);
+                sim.entities_mut().x[ic] = sim.entities().x[ih] + 2.0f;
+                sim.entities_mut().y[ic] = sim.entities().y[ih];
+                sim.entities_mut().z[ic] = sim.entities().z[ih];
+                sim.step();
+            }
+
+            const auto st_sym = sim.compute_stats();
+            const uint32_t ih1 = sim.entities().resolve_dense(h_host);
+            const uint32_t ic1 = sim.entities().resolve_dense(h_clean);
+            CC_CHECK(st_sym.total_symbiotic_cleanings >= 10ULL);
+            CC_CHECK(sim.entities().toxin_load[ih1] < 8.8f);
+            CC_CHECK(sim.entities().energy[ic1] > clean_e_before);
+            // Zero combat harm & zero host retaliation!
+            CC_CHECK_NEAR(sim.entities().hp[ih1], host_hp_before, 1e-4f);
+            CC_CHECK_NEAR(sim.entities().hp[ic1], clean_hp_before, 1e-4f);
+            CC_CHECK(sim.entities().alarm_level[ih1] < 0.05f);
+            CC_CHECK(!sim.entities().pack_target[ih1].is_valid());
+            // Exact closed-system matter conservation!
+            CC_CHECK(std::abs(st_sym.total_matter - matter_before) < 1e-4);
+
+            // Negative edge cases: turning off share_care OR firing shock/launch must NOT increment cleanings.
+            const uint64_t cleanings_before_neg = st_sym.total_symbiotic_cleanings;
+            sim.entities_mut().actuators[ic1].share_care = 0.10f;
+            sim.entities_mut().x[ic1] = sim.entities().x[ih1] + 2.0f;
+            sim.entities_mut().y[ic1] = sim.entities().y[ih1];
+            sim.entities_mut().z[ic1] = sim.entities().z[ih1];
+            sim.step();
+            CC_CHECK_EQ(sim.compute_stats().total_symbiotic_cleanings, cleanings_before_neg);
+
+            const uint32_t ih2 = sim.entities().resolve_dense(h_host);
+            const uint32_t ic2 = sim.entities().resolve_dense(h_clean);
+            if (ih2 != cc::EntityHandle::kInvalidSlot && ic2 != cc::EntityHandle::kInvalidSlot) {
+                sim.entities_mut().toxin_load[ih2] = 8.0f;
+                sim.entities_mut().actuators[ic2].share_care = 0.90f;
+                sim.entities_mut().actuators[ic2].shock = 0.90f;
+                sim.entities_mut().x[ic2] = sim.entities().x[ih2] + 2.0f;
+                sim.entities_mut().y[ic2] = sim.entities().y[ih2];
+                sim.entities_mut().z[ic2] = sim.entities().z[ih2];
+                sim.step();
+                CC_CHECK_EQ(sim.compute_stats().total_symbiotic_cleanings, cleanings_before_neg);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1263,5 +1786,6 @@ int main() {
     CC_RUN_TEST(test_ecosystem_sustains_population_and_reproduction);
     CC_RUN_TEST(test_milestone_c_world_objects_carrying_shelter_and_conservation);
     CC_RUN_TEST(test_milestone_c_query_circle_carry_rock_and_egg_parent_death);
+    CC_RUN_TEST(test_milestone_d_courtship_social_learning_and_cleaner_symbiosis);
     return cc_test::summary("test_simulation");
 }

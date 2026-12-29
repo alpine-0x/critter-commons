@@ -231,6 +231,12 @@ export class CreatureInspector {
     if (tr.oviparity !== undefined && tr.oviparity >= 0.50) badges.push('Oviparous');
     if ((data.stun_ticks || 0) > 0) badges.push(`Stunned (${data.stun_ticks}t)`);
     if ((data.web_ticks || 0) > 0) badges.push(`Webbed (${data.web_ticks}t)`);
+    const courtPeak = data.social
+      ? Math.max(data.social.courtship_display_score || 0, data.social.courtship_song_score || 0)
+      : 0;
+    if (courtPeak >= 0.25) {
+      badges.push(`Courting ${Math.round(courtPeak * 100)}%`);
+    }
     if (data.vision) {
       const slots = data.vision.slots;
       let pushedSlot = false;
@@ -287,6 +293,7 @@ export class CreatureInspector {
         ['Dominance', `${(soc.dominance_score || 0).toFixed(2)} (${soc.dominance_wins || 0}W)`],
         ['Alarm', `${Math.round((soc.alarm_level || 0) * 100)}%`],
         ['Pack Tgt', mkLink(soc.pack_target_id || 0)],
+        ['Courtship', `D${Math.round((soc.courtship_display_score || 0) * 100)}% S${Math.round((soc.courtship_song_score || 0) * 100)}%`],
       ];
       this.elSocial.innerHTML = socRows
         .map(([k, v]) => `<div class="trait-item"><span>${k}</span><span>${v}</span></div>`)
@@ -320,6 +327,8 @@ export class CreatureInspector {
       ['Parent Care', `${((tr.parental_care ?? 0.30) * 100).toFixed(0)}%`],
       ['Pack Coord', `${((tr.pack_coordination ?? 0.30) * 100).toFixed(0)}%`],
       ['Dimorphism', `${((tr.sexual_dimorphism ?? 0.35) * 100).toFixed(0)}%`],
+      ['Mate Sel', `${((tr.mate_selectivity ?? 0.08) * 100).toFixed(0)}%`],
+      ['Mate Pref', `O${Math.round((tr.mate_pref_ornament ?? 0.35) * 100)} S${Math.round((tr.mate_pref_song ?? 0.35) * 100)} D${Math.round((tr.mate_pref_dominance ?? 0.30) * 100)}`],
       ['Skin Pattern', `${SKIN_PATTERN_NAMES[tr.pattern_type || 0] || 'Solid'} (${Math.round((tr.pattern_contrast ?? 0.35) * 100)}%)`],
     ];
     if ((data.wing_area || 0) > 0.1) {

@@ -205,6 +205,10 @@ struct PhysiologyTraits {
     float pattern_scale = 0.50f;          // [0.15, 1.0]: procedural skin pattern frequency/scale
     float pattern_contrast = 0.35f;       // [0, 1]: procedural skin pattern contrast & aposematic/camo salience
     float oviparity = 0.25f;              // [0, 1]: < 0.50 live birth (viviparous), >= 0.50 lays incubated Egg (oviparous)
+    float mate_pref_ornament = 0.35f;     // [0, 1]: sexual selection weight for Crest flare, glow & skin contrast
+    float mate_pref_song = 0.35f;         // [0, 1]: sexual selection weight for recent VocalSac courtship calls
+    float mate_pref_dominance = 0.30f;    // [0, 1]: sexual selection weight for suitor dominance & vigor
+    float mate_selectivity = 0.08f;       // [0, 1]: minimum weighted courtship score threshold required to accept a suitor
 };
 
 [[nodiscard]] constexpr uint8_t pack_skin_pattern_byte(const PhysiologyTraits& t) noexcept {

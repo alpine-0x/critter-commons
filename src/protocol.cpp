@@ -230,7 +230,7 @@ FrameSnapshot capture_frame_snapshot(
         se.dominance_u8 = quant_u8(pool.dominance_score[i], 0.0f, 18.0f);
         se.group_size = pool.group_size_cached[i];
         se.ingest_u8 = suppress_motion ? 0U : quant_u8(act.ingest, 0.0f, 1.0f);
-        se.display_u8 = suppress_motion ? 0U : quant_u8(act.display, 0.0f, 1.0f);
+        se.display_u8 = suppress_motion ? 0U : quant_u8(std::max(act.display, act.court * 0.85f), 0.0f, 1.0f);
         se.vocal_u8 = suppress_motion ? 0U : quant_u8(
             std::max(act.vocal, pool.vocal_cooldown[i] > 18U ? 0.85f : 0.0f), 0.0f, 1.0f
         );
@@ -1357,6 +1357,10 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"pattern_scale\":" << safe_num(tr.pattern_scale)
        << ",\"pattern_contrast\":" << safe_num(tr.pattern_contrast)
        << ",\"oviparity\":" << safe_num(tr.oviparity)
+       << ",\"mate_pref_ornament\":" << safe_num(tr.mate_pref_ornament)
+       << ",\"mate_pref_song\":" << safe_num(tr.mate_pref_song)
+       << ",\"mate_pref_dominance\":" << safe_num(tr.mate_pref_dominance)
+       << ",\"mate_selectivity\":" << safe_num(tr.mate_selectivity)
        << ",\"bilateral\":" << (bp.bilateral_symmetry ? "true" : "false")
        << "}"
        << ",\"social\":{"
@@ -1374,6 +1378,8 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"dominance_wins\":" << pool.dominance_wins[idx]
        << ",\"alarm_level\":" << safe_num(pool.alarm_level[idx])
        << ",\"pack_target_id\":" << pack_tgt_id
+       << ",\"courtship_display_score\":" << safe_num(pool.courtship_display_score[idx])
+       << ",\"courtship_song_score\":" << safe_num(pool.courtship_song_score[idx])
        << "}"
        << ",\"cells\":[";
 
@@ -1623,6 +1629,14 @@ std::string encode_analytics_json(
        << ",\"mean_parental_care\":" << safe_num(st.mean_parental_care)
        << ",\"mean_pack_coord\":" << safe_num(st.mean_pack_coordination)
        << ",\"mean_dimorphism\":" << safe_num(st.mean_sexual_dimorphism)
+       << ",\"mean_plastic_delta\":" << safe_num(st.mean_brain_plasticity_delta)
+       << ",\"active_acoustics\":" << st.active_acoustic_events
+       << ",\"active_effects\":" << st.active_world_effects
+       << ",\"courtship_matings\":" << st.total_courtship_matings
+       << ",\"symbiotic_cleanings\":" << st.total_symbiotic_cleanings
+       << ",\"cultural_imitations\":" << st.total_cultural_imitations
+       << ",\"mean_mate_selectivity\":" << safe_num(st.mean_mate_selectivity)
+       << ",\"mean_courtship_score\":" << safe_num(st.mean_courtship_score)
        << "}";
     return os.str();
 }

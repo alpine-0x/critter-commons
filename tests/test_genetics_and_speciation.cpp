@@ -824,6 +824,67 @@ void test_blueprint_mutation_and_crossover_edge_cases() {
     }
 }
 
+void test_milestone_d_mate_selection_traits_and_evolution() {
+    // 1. Sanitization of NaN/Inf/out-of-bounds mate-choice traits.
+    {
+        cc::PhysiologyTraits bad{};
+        bad.mate_pref_ornament = std::numeric_limits<float>::quiet_NaN();
+        bad.mate_pref_song = 4.5f;
+        bad.mate_pref_dominance = -2.0f;
+        bad.mate_selectivity = std::numeric_limits<float>::infinity();
+        const cc::PhysiologyTraits clean = cc::sanitize_traits(bad);
+        CC_CHECK(std::isfinite(clean.mate_pref_ornament) && clean.mate_pref_ornament >= 0.0f && clean.mate_pref_ornament <= 1.0f);
+        CC_CHECK_NEAR(clean.mate_pref_song, 1.0f, 1e-6f);
+        CC_CHECK_NEAR(clean.mate_pref_dominance, 0.0f, 1e-6f);
+        CC_CHECK(std::isfinite(clean.mate_selectivity) && clean.mate_selectivity >= 0.0f && clean.mate_selectivity <= 1.0f);
+    }
+
+    // 2. Mutation, crossover, symmetric distance & hash sensitivity for mate-selection traits.
+    {
+        cc::Genome ga = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SkyGlider));
+        cc::Genome gb = ga;
+        gb.traits.mate_pref_ornament = 0.95f;
+        gb.traits.mate_pref_song = 0.05f;
+        gb.traits.mate_pref_dominance = 0.05f;
+        gb.traits.mate_selectivity = 0.90f;
+
+        const float d_ab = cc::compute_traits_distance(ga.traits, gb.traits);
+        const float d_ba = cc::compute_traits_distance(gb.traits, ga.traits);
+        CC_CHECK(d_ab > 0.005f);
+        CC_CHECK_NEAR(d_ab, d_ba, 1e-6f);
+
+        cc::StateHasher ha, hb;
+        cc::hash_genome(ga, ha);
+        cc::hash_genome(gb, hb);
+        CC_CHECK(ha.finish() != hb.finish());
+
+        cc::Rng rng(0xD00D1234ULL);
+        bool orn_changed = false;
+        bool song_changed = false;
+        bool dom_changed = false;
+        bool sel_changed = false;
+        cc::PhysiologyTraits cur = ga.traits;
+        for (int s = 0; s < 60; ++s) {
+            (void)cc::mutate_traits(cur, rng, 0.35f);
+            CC_CHECK(cur.mate_pref_ornament >= 0.0f && cur.mate_pref_ornament <= 1.0f);
+            CC_CHECK(cur.mate_pref_song >= 0.0f && cur.mate_pref_song <= 1.0f);
+            CC_CHECK(cur.mate_pref_dominance >= 0.0f && cur.mate_pref_dominance <= 1.0f);
+            CC_CHECK(cur.mate_selectivity >= 0.0f && cur.mate_selectivity <= 1.0f);
+            if (std::abs(cur.mate_pref_ornament - ga.traits.mate_pref_ornament) > 1e-4f) orn_changed = true;
+            if (std::abs(cur.mate_pref_song - ga.traits.mate_pref_song) > 1e-4f) song_changed = true;
+            if (std::abs(cur.mate_pref_dominance - ga.traits.mate_pref_dominance) > 1e-4f) dom_changed = true;
+            if (std::abs(cur.mate_selectivity - ga.traits.mate_selectivity) > 1e-4f) sel_changed = true;
+        }
+        CC_CHECK(orn_changed && song_changed && dom_changed && sel_changed);
+
+        const cc::PhysiologyTraits crossed = cc::crossover_traits(ga.traits, gb.traits, rng);
+        CC_CHECK(crossed.mate_pref_ornament >= std::min(ga.traits.mate_pref_ornament, gb.traits.mate_pref_ornament) - 1e-6f);
+        CC_CHECK(crossed.mate_pref_ornament <= std::max(ga.traits.mate_pref_ornament, gb.traits.mate_pref_ornament) + 1e-6f);
+        CC_CHECK(crossed.mate_selectivity >= std::min(ga.traits.mate_selectivity, gb.traits.mate_selectivity) - 1e-6f);
+        CC_CHECK(crossed.mate_selectivity <= std::max(ga.traits.mate_selectivity, gb.traits.mate_selectivity) + 1e-6f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -835,5 +896,6 @@ int main() {
     CC_RUN_TEST(test_sexual_reproduction_and_reproductive_isolation);
     CC_RUN_TEST(test_speciation_branching_and_abiogenesis_floor);
     CC_RUN_TEST(test_evolutionary_multithread_determinism);
+    CC_RUN_TEST(test_milestone_d_mate_selection_traits_and_evolution);
     return cc_test::summary("test_genetics_and_speciation");
 }

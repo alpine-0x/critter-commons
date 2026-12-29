@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -1845,6 +1846,180 @@ void test_terrain_sculpt_toroidal_seam_adjacent_and_overflying_carrier_persisten
     }
 }
 
+void test_milestone_d_courtship_traits_scores_and_counters_persistence() {
+    // 1. .ccgenome round-trip preserves all 4 mate-selection traits bit-for-bit.
+    {
+        cc::GenomeFileData gd{};
+        gd.species_id = 91U;
+        gd.generation = 4U;
+        gd.name = "courtship_singer";
+        gd.genome = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SkyGlider));
+        gd.genome.traits.mate_pref_ornament = 0.81f;
+        gd.genome.traits.mate_pref_song = 0.67f;
+        gd.genome.traits.mate_pref_dominance = 0.23f;
+        gd.genome.traits.mate_selectivity = 0.59f;
+        cc::sanitize_genome(gd.genome);
+
+        const auto bytes = cc::serialize_genome(gd);
+        cc::GenomeFileData out{};
+        std::string err;
+        CC_CHECK(cc::deserialize_genome(bytes.data(), bytes.size(), out, &err));
+        CC_CHECK_NEAR(out.genome.traits.mate_pref_ornament, 0.81f, 1e-6f);
+        CC_CHECK_NEAR(out.genome.traits.mate_pref_song, 0.67f, 1e-6f);
+        CC_CHECK_NEAR(out.genome.traits.mate_pref_dominance, 0.23f, 1e-6f);
+        CC_CHECK_NEAR(out.genome.traits.mate_selectivity, 0.59f, 1e-6f);
+    }
+
+    // 2. .ccworld round-trip preserves courtship_display_score, courtship_song_score,
+    //    total_courtship_matings, total_symbiotic_cleanings, total_cultural_imitations,
+    //    and bitwise continuation!
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.seed = 445566ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.max_entities = 128;
+        cfg.initial_entities = 0;
+        cfg.enable_social = true;
+        cfg.social_radius = 120.0f;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 8.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.repro_min_age_ticks = 0;
+        cfg.sexual_energy_cost_scale = 0.5f;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation sim(cfg);
+        cc::Genome g_hop = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SaltatorialHopper));
+        g_hop.traits.oviparity = 0.1f;
+
+        cc::EntitySpawnDesc d1{};
+        d1.x = 250.0f;
+        d1.y = 250.0f;
+        d1.z = sim.fields().sample_height(250.0f, 250.0f) + 5.0f;
+        d1.species_id = 1U;
+        d1.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        d1.use_blueprint = true;
+        d1.blueprint = g_hop.blueprint;
+        d1.use_brain = true;
+        d1.brain = g_hop.brain;
+        d1.traits = g_hop.traits;
+        d1.traits.mate_selectivity = 0.45f;
+        d1.traits.mate_pref_song = 0.85f;
+        d1.sex = cc::BiologicalSex::Female;
+        d1.initial_energy_ratio = 0.95f;
+        const auto hf = sim.spawn_entity(d1);
+
+        cc::EntitySpawnDesc d2 = d1;
+        d2.x = 253.0f;
+        d2.traits.mate_selectivity = 0.05f;
+        d2.sex = cc::BiologicalSex::Male;
+        const auto hm = sim.spawn_entity(d2);
+
+        const uint32_t im0 = sim.entities().resolve_dense(hm);
+        const uint32_t if0 = sim.entities().resolve_dense(hf);
+        sim.entities_mut().actuators[im0].vocal = 1.0f;
+        sim.entities_mut().actuators[im0].court = 1.0f;
+        sim.entities_mut().actuators[im0].display = 1.0f;
+        sim.entities_mut().actuators[im0].color_glow = 1.0f;
+        sim.entities_mut().actuators[im0].want_reproduce_sexual = true;
+        sim.entities_mut().actuators[if0].want_reproduce_sexual = true;
+        sim.step_n(2);
+
+        const uint32_t im1 = sim.entities().resolve_dense(hm);
+        CC_CHECK(sim.entities().courtship_song_score[im1] > 0.5f);
+        CC_CHECK(sim.entities().courtship_display_score[im1] > 0.5f);
+        const cc::SimStats st0 = sim.compute_stats();
+        CC_CHECK(st0.total_courtship_matings >= 1ULL);
+
+        const uint64_t h0 = sim.compute_state_hash();
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (loaded) {
+            CC_CHECK_EQ(loaded->compute_state_hash(), h0);
+            const cc::SimStats st_load = loaded->compute_stats();
+            CC_CHECK_EQ(st_load.total_courtship_matings, st0.total_courtship_matings);
+            CC_CHECK_EQ(st_load.total_symbiotic_cleanings, st0.total_symbiotic_cleanings);
+            CC_CHECK_EQ(st_load.total_cultural_imitations, st0.total_cultural_imitations);
+            const uint32_t im_load = loaded->entities().resolve_dense(hm);
+            CC_CHECK_NEAR(loaded->entities().courtship_display_score[im_load], sim.entities().courtship_display_score[im1], 1e-6f);
+            CC_CHECK_NEAR(loaded->entities().courtship_song_score[im_load], sim.entities().courtship_song_score[im1], 1e-6f);
+
+            sim.step_n(25);
+            loaded->step_n(25);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+        }
+
+        // 3. Adversarial .ccworld bounds validation: out-of-range / NaN courtship scores & mate_selectivity rejected.
+        {
+            auto find_f32_offset = [](const std::vector<uint8_t>& buf, float needle) -> size_t {
+                uint32_t bits = 0U;
+                std::memcpy(&bits, &needle, sizeof(bits));
+                uint8_t pat[4] = {
+                    static_cast<uint8_t>(bits & 0xFFU),
+                    static_cast<uint8_t>((bits >> 8) & 0xFFU),
+                    static_cast<uint8_t>((bits >> 16) & 0xFFU),
+                    static_cast<uint8_t>((bits >> 24) & 0xFFU),
+                };
+                for (size_t off = 32U; off + 4U <= buf.size(); ++off) {
+                    if (std::memcmp(buf.data() + off, pat, 4U) == 0) {
+                        return off;
+                    }
+                }
+                return buf.size();
+            };
+
+            // Create a minimal 1-entity world with unique sentinel floats to locate exact byte offsets.
+            cc::Simulation s_adv(cfg);
+            cc::EntitySpawnDesc da = d1;
+            da.traits.mate_selectivity = 0.61731f;
+            const auto ha = s_adv.spawn_entity(da);
+            const uint32_t ia = s_adv.entities().resolve_dense(ha);
+            s_adv.entities_mut().courtship_display_score[ia] = 0.43197f;
+            s_adv.entities_mut().courtship_song_score[ia] = 0.78241f;
+            const auto adv_bytes = cc::serialize_world(s_adv);
+            const size_t off_sel = find_f32_offset(adv_bytes, 0.61731f);
+            const size_t off_disp = find_f32_offset(adv_bytes, 0.43197f);
+            const size_t off_song = find_f32_offset(adv_bytes, 0.78241f);
+            CC_CHECK(off_sel < adv_bytes.size());
+            CC_CHECK(off_disp < adv_bytes.size());
+            CC_CHECK(off_song < adv_bytes.size());
+
+            auto check_adv_rejected = [&](size_t off, float bad_val) {
+                if (off + 4U > adv_bytes.size()) {
+                    return;
+                }
+                std::vector<uint8_t> bad = adv_bytes;
+                uint32_t bits = 0U;
+                std::memcpy(&bits, &bad_val, sizeof(bits));
+                bad[off + 0U] = static_cast<uint8_t>(bits & 0xFFU);
+                bad[off + 1U] = static_cast<uint8_t>((bits >> 8) & 0xFFU);
+                bad[off + 2U] = static_cast<uint8_t>((bits >> 16) & 0xFFU);
+                bad[off + 3U] = static_cast<uint8_t>((bits >> 24) & 0xFFU);
+                patch_header_checksum(bad);
+                std::string bad_err;
+                CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &bad_err) == nullptr);
+            };
+            check_adv_rejected(off_sel, 1.5f);
+            check_adv_rejected(off_sel, -0.1f);
+            check_adv_rejected(off_disp, 1.25f);
+            check_adv_rejected(off_disp, -0.05f);
+            check_adv_rejected(off_disp, std::numeric_limits<float>::quiet_NaN());
+            check_adv_rejected(off_song, 1.5f);
+            check_adv_rejected(off_song, -0.25f);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1860,5 +2035,6 @@ int main() {
     CC_RUN_TEST(test_milestone_c_world_objects_carrying_and_tides_persistence);
     CC_RUN_TEST(test_terrain_sculpt_over_carrying_entity_and_world_objects_persistence);
     CC_RUN_TEST(test_terrain_sculpt_toroidal_seam_adjacent_and_overflying_carrier_persistence);
+    CC_RUN_TEST(test_milestone_d_courtship_traits_scores_and_counters_persistence);
     return cc_test::summary("test_persistence");
 }

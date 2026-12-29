@@ -789,6 +789,328 @@ float Simulation::compute_entity_dominance(uint32_t i) const noexcept {
     return std::max(0.0f, base + pool_.dominance_elo[i]);
 }
 
+float Simulation::compute_suitor_courtship_score(uint32_t chooser, uint32_t suitor) const noexcept {
+    const PhysiologyTraits& tr_c = pool_.traits[chooser];
+    const PhysiologyTraits& tr_s = pool_.traits[suitor];
+
+    float w_orn = tr_c.mate_pref_ornament;
+    float w_song = tr_c.mate_pref_song;
+    float w_dom = tr_c.mate_pref_dominance;
+    const float w_sum = w_orn + w_song + w_dom;
+    if (w_sum > 1e-4f) {
+        const float inv = 1.0f / w_sum;
+        w_orn *= inv;
+        w_song *= inv;
+        w_dom *= inv;
+    } else {
+        w_orn = 1.0f / 3.0f;
+        w_song = 1.0f / 3.0f;
+        w_dom = 1.0f / 3.0f;
+    }
+
+    // 1. Visual ornament score (active Crest flare, glow & pattern display + modest passive morphology).
+    // Strictly visual — vocal song score is evaluated independently on channel 2.
+    const uint8_t crest_cnt = pool_.body[suitor].type_counts[static_cast<uint8_t>(OrganType::Crest)];
+    const bool has_crest = crest_cnt > 0U;
+    const float disp_now = std::max(
+        pool_.display_cached[suitor],
+        clamp_finite(pool_.actuators[suitor].display, 0.0f, 1.0f)
+    );
+    const float glow_now = std::max(
+        pool_.glow_cached[suitor],
+        clamp_finite(pool_.actuators[suitor].color_glow, 0.0f, 1.0f)
+    );
+    const float court_now = clamp_finite(pool_.actuators[suitor].court, 0.0f, 1.0f);
+    const float disp_effort = std::max(disp_now, court_now);
+    const float crest_scale = has_crest
+        ? (0.75f + 0.25f * std::min<float>(static_cast<float>(crest_cnt), 3.0f))
+        : 0.0f;
+    const float active_crest = has_crest
+        ? std::min(1.0f, disp_effort * crest_scale)
+        : (0.35f * disp_effort);
+    const float glow_sig = glow_now * (0.55f + 0.45f * tr_s.pattern_contrast);
+    const float pat_active = (tr_s.pattern_type != 0U)
+        ? (0.18f * tr_s.pattern_contrast * std::max(disp_effort, glow_now))
+        : 0.0f;
+    const float live_active_orn = std::clamp(
+        0.62f * active_crest + 0.35f * glow_sig + pat_active,
+        0.0f, 1.0f
+    );
+    const float active_orn = std::clamp(
+        std::max(pool_.courtship_display_score[suitor], live_active_orn),
+        0.0f, 1.0f
+    );
+    const float passive_orn = std::clamp(
+        (has_crest ? 0.18f : 0.0f) + 0.14f * tr_s.pattern_contrast,
+        0.0f, 0.32f
+    );
+    const float orn_score = std::clamp(passive_orn + (1.0f - passive_orn) * active_orn, 0.0f, 1.0f);
+
+    // 2. Vocal song score (recent VocalSac courtship calls).
+    const float song_score = std::clamp(pool_.courtship_song_score[suitor], 0.0f, 1.0f);
+
+    // 3. Dominance & vigor score.
+    const float raw_dom = std::atomic_ref<const float>(pool_.dominance_score[suitor]).load(std::memory_order_relaxed);
+    const float eff_dom = (raw_dom > 1e-4f) ? raw_dom : compute_entity_dominance(suitor);
+    const float hp_frac = std::clamp(pool_.hp[suitor] / std::max(pool_.max_hp[suitor], 1e-4f), 0.0f, 1.0f);
+    const float dom_score = std::clamp(0.65f * (eff_dom / (eff_dom + 3.0f)) + 0.35f * hp_frac, 0.0f, 1.0f);
+
+    return std::clamp(w_orn * orn_score + w_song * song_score + w_dom * dom_score, 0.0f, 1.0f);
+}
+
+bool Simulation::evaluate_mate_choice(uint32_t i, uint32_t j, bool& out_is_courtship) const noexcept {
+    out_is_courtship = false;
+    const BiologicalSex sex_i = pool_.sex[i];
+    const BiologicalSex sex_j = pool_.sex[j];
+    const float sel_i = pool_.traits[i].mate_selectivity;
+    const float sel_j = pool_.traits[j].mate_selectivity;
+
+    auto active_court_signal = [&](uint32_t idx) noexcept {
+        return std::max({
+            pool_.courtship_display_score[idx],
+            pool_.courtship_song_score[idx],
+            clamp_finite(pool_.actuators[idx].court, 0.0f, 1.0f),
+            clamp_finite(pool_.actuators[idx].display, 0.0f, 1.0f)
+        });
+    };
+
+    if (sex_i == BiologicalSex::Female && sex_j == BiologicalSex::Male) {
+        const float score = compute_suitor_courtship_score(i, j);
+        if (score + 1e-5f < sel_i) {
+            return false;
+        }
+        out_is_courtship = (sel_i >= 0.20f) || (active_court_signal(j) >= 0.20f);
+        return true;
+    }
+    if (sex_j == BiologicalSex::Female && sex_i == BiologicalSex::Male) {
+        const float score = compute_suitor_courtship_score(j, i);
+        if (score + 1e-5f < sel_j) {
+            return false;
+        }
+        out_is_courtship = (sel_j >= 0.20f) || (active_court_signal(i) >= 0.20f);
+        return true;
+    }
+
+    // Hermaphrodite / symmetric pairs: both mates evaluate each other against their own selectivity.
+    const float score_j = compute_suitor_courtship_score(i, j);
+    if (score_j + 1e-5f < sel_i) {
+        return false;
+    }
+    const float score_i = compute_suitor_courtship_score(j, i);
+    if (score_i + 1e-5f < sel_j) {
+        return false;
+    }
+    out_is_courtship = (std::max(sel_i, sel_j) >= 0.20f) ||
+                       (std::max(active_court_signal(i), active_court_signal(j)) >= 0.20f);
+    return true;
+}
+
+bool Simulation::try_symbiotic_cleaning(uint32_t cleaner, uint32_t host, float dt) noexcept {
+    if (!config_.enable_ecology || cleaner == host) {
+        return false;
+    }
+    if ((pool_.flags[cleaner] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) != 0U ||
+        (pool_.flags[host] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) != 0U) {
+        return false;
+    }
+    if (pool_.body[cleaner].segment_hp[0] <= 0.0f || pool_.body[host].segment_hp[0] <= 0.0f) {
+        return false;
+    }
+    // Cleaner must be smaller than host, willing to care/groom (O_SHARE_CARE > 0.5), and low-aggression.
+    if (pool_.mass[cleaner] > pool_.mass[host] * 0.85f) {
+        return false;
+    }
+    const ActuatorState& c_act = pool_.actuators[cleaner];
+    if (clamp_finite(c_act.share_care, 0.0f, 1.0f) <= 0.50f) {
+        return false;
+    }
+    const bool trying_parasite_latch =
+        EntityPool::mask_has_organ(pool_.organ_mask[cleaner], OrganType::Grip) &&
+        (clamp_finite(c_act.latch, 0.0f, 1.0f) > 0.50f);
+    const bool low_aggression =
+        !trying_parasite_latch &&
+        (pool_.traits[cleaner].diet <= 0.60f) &&
+        (clamp_finite(c_act.dominance_act, 0.0f, 1.0f) <= 0.50f) &&
+        (clamp_finite(c_act.venom, 0.0f, 1.0f) <= 0.50f) &&
+        (clamp_finite(c_act.limb_action, 0.0f, 1.0f) <= 0.50f) &&
+        (clamp_finite(c_act.shock, 0.0f, 1.0f) <= 0.50f) &&
+        (clamp_finite(c_act.launch, 0.0f, 1.0f) <= 0.50f);
+    if (!low_aggression) {
+        return false;
+    }
+    if (pool_.toxin_load[host] <= 0.05f) {
+        return false;
+    }
+
+    // Symbiotic grooming: clear toxin load from the host & grant small bounded metabolic ATP reward
+    // without creating/destroying matter, harming the host, or triggering host retaliation.
+    constexpr float kCleanerToxinClearRate = 6.0f; // Toxin units/sec
+    constexpr float kCleanerAtpPerToxin = 0.55f;   // Bounded metabolic ATP gain per cleared toxin unit
+    const float cleared = std::min(pool_.toxin_load[host], kCleanerToxinClearRate * dt);
+    if (cleared <= 1e-6f) {
+        return false;
+    }
+    pool_.toxin_load[host] = std::max(0.0f, pool_.toxin_load[host] - cleared);
+    const float atp_reward = cleared * kCleanerAtpPerToxin;
+    pool_.energy[cleaner] = std::min(pool_.max_energy[cleaner], pool_.energy[cleaner] + atp_reward);
+
+    // Soothe host & clear any retaliatory pack target lock on the helpful cleaner.
+    pool_.alarm_level[host] = std::max(0.0f, pool_.alarm_level[host] * 0.90f);
+    if (pool_.pack_target[host] == pool_.handle_at(cleaner)) {
+        pool_.pack_target[host] = kInvalidHandle;
+        pool_.pack_target_timer[host] = 0U;
+    }
+    return true;
+}
+
+void Simulation::update_entity_courtship_scores(uint32_t i, float dt, bool active) noexcept {
+    float song = pool_.courtship_song_score[i] * std::exp(-0.22f * dt);
+    if (song < 1e-4f) {
+        song = 0.0f;
+    }
+    pool_.courtship_song_score[i] = std::min(1.0f, song);
+
+    float disp_score = pool_.courtship_display_score[i] * std::exp(-0.30f * dt);
+    if (active) {
+        const ActuatorState& act = pool_.actuators[i];
+        const PhysiologyTraits& tr = pool_.traits[i];
+        const uint8_t crest_cnt = pool_.body[i].type_counts[static_cast<uint8_t>(OrganType::Crest)];
+        const float disp = clamp_finite(act.display, 0.0f, 1.0f);
+        const float glow = clamp_finite(act.color_glow, 0.0f, 1.0f);
+        const float court_drv = clamp_finite(act.court, 0.0f, 1.0f);
+        const float disp_effort = std::max(disp, court_drv);
+        const float crest_scale = (crest_cnt > 0U)
+            ? (0.75f + 0.25f * std::min<float>(static_cast<float>(crest_cnt), 3.0f))
+            : 0.0f;
+        const float crest_sig = (crest_cnt > 0U)
+            ? std::min(1.0f, disp_effort * crest_scale)
+            : (0.35f * disp_effort);
+        const float glow_sig = glow * (0.55f + 0.45f * tr.pattern_contrast);
+        const float pat_sig = (tr.pattern_type != 0U)
+            ? (0.18f * tr.pattern_contrast * std::max(disp_effort, glow))
+            : 0.0f;
+        const float inst_orn = std::clamp(0.62f * crest_sig + 0.35f * glow_sig + pat_sig, 0.0f, 1.0f);
+        disp_score = std::max(disp_score, inst_orn);
+    }
+    pool_.courtship_display_score[i] = (disp_score < 1e-4f) ? 0.0f : std::min(1.0f, disp_score);
+}
+
+void Simulation::apply_juvenile_social_learning(uint32_t child, uint32_t count, float dt) noexcept {
+    if (!config_.enable_social || child >= count) {
+        return;
+    }
+    if ((pool_.flags[child] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) != 0U) {
+        return;
+    }
+    const BrainGenome& c_brain = pool_.brain[child];
+    const uint32_t c_n = std::min<uint32_t>(c_brain.synapse_count, kMaxBrainSynapses);
+    if (c_n == 0U || (c_brain.caches_valid && c_brain.plastic_syn_count == 0U)) {
+        return;
+    }
+
+    const float imitate_lim = 0.40f * config_.social_radius;
+    const float imitate_lim_sq = imitate_lim * imitate_lim;
+    auto is_valid_mentor = [&](uint32_t m) noexcept -> bool {
+        if (m == EntityHandle::kInvalidSlot || m == child || m >= count) {
+            return false;
+        }
+        if ((pool_.flags[m] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) != 0U) {
+            return false;
+        }
+        const BrainGenome& mb = pool_.brain[m];
+        if (mb.synapse_count == 0U || (mb.caches_valid && mb.plastic_syn_count == 0U)) {
+            return false;
+        }
+        const Vec2 dm = shortest_delta_vec(
+            {pool_.x[child], pool_.y[child]},
+            {pool_.x[m], pool_.y[m]},
+            config_.world_width, config_.world_height, config_.topology
+        );
+        return dm.length_sq() <= imitate_lim_sq;
+    };
+
+    uint32_t mentor = pool_.resolve_dense(pool_.family_parent[child]);
+    if (!is_valid_mentor(mentor)) {
+        mentor = (pool_.group_id[child] != 0U)
+            ? pool_.resolve_dense(pool_.group_alpha[child])
+            : EntityHandle::kInvalidSlot;
+        if (!is_valid_mentor(mentor)) {
+            return;
+        }
+    }
+
+    const BrainGenome& m_brain = pool_.brain[mentor];
+    const BrainRuntimeState& m_state = pool_.brain_state[mentor];
+    BrainRuntimeState& c_state = pool_.brain_state[child];
+    const uint32_t m_n = std::min<uint32_t>(m_brain.synapse_count, kMaxBrainSynapses);
+
+    uint32_t ci = c_brain.caches_valid ? std::min<uint32_t>(c_brain.plastic_syn_begin, c_n) : 0U;
+    const uint32_t c_end = c_brain.caches_valid ? std::min<uint32_t>(c_brain.plastic_syn_end, c_n) : c_n;
+    uint32_t mi = m_brain.caches_valid ? std::min<uint32_t>(m_brain.plastic_syn_begin, m_n) : 0U;
+    const uint32_t m_end = m_brain.caches_valid ? std::min<uint32_t>(m_brain.plastic_syn_end, m_n) : m_n;
+
+    const uint32_t c_active_h = std::clamp<uint32_t>(c_brain.active_hidden, kMinActiveHidden, kMaxActiveHidden);
+    const uint32_t m_active_h = std::clamp<uint32_t>(m_brain.active_hidden, kMinActiveHidden, kMaxActiveHidden);
+    auto synapse_touches_inactive_hidden = [](const BrainSynapse& s, uint32_t active_h) noexcept -> bool {
+        if (s.src >= kBrainHiddenBase && (s.src - kBrainHiddenBase) >= active_h) {
+            return true;
+        }
+        if (s.dst >= kBrainHiddenBase && s.dst < kBrainOutputBase && (s.dst - kBrainHiddenBase) >= active_h) {
+            return true;
+        }
+        return false;
+    };
+
+    constexpr float kGammaImitate = 1.25f;
+    const float step_alpha = std::min(1.0f, kGammaImitate * dt);
+    bool learned_any = false;
+
+    while (ci < c_end && mi < m_end) {
+        const BrainSynapse& cs = c_brain.synapses[ci];
+        if (!synapse_enabled(cs) || cs.plastic_q == 0 || synapse_touches_inactive_hidden(cs, c_active_h)) {
+            ++ci;
+            continue;
+        }
+        const BrainSynapse& ms = m_brain.synapses[mi];
+        if (!synapse_enabled(ms) || ms.plastic_q == 0 || synapse_touches_inactive_hidden(ms, m_active_h)) {
+            ++mi;
+            continue;
+        }
+        const uint16_t ck = synapse_key(cs.src, cs.dst);
+        const uint16_t mk = synapse_key(ms.src, ms.dst);
+        if (ck == mk) {
+            const float w_c_base = std::clamp(
+                brain_decode_weight(cs.weight_q), -kBrainLiveWeightMax, kBrainLiveWeightMax
+            );
+            const float w_m_base = std::clamp(
+                brain_decode_weight(ms.weight_q), -kBrainLiveWeightMax, kBrainLiveWeightMax
+            );
+            const float w_c = c_state.live_weight(ci);
+            const float w_m = m_state.live_weight(mi);
+            const float delta_c = w_c - w_c_base;
+            const float delta_m = w_m - w_m_base;
+            const float gap = delta_m - delta_c;
+            if (std::abs(gap) > 1e-4f) {
+                const int16_t prev_q = c_state.live_weights_q[ci];
+                c_state.set_live_weight(ci, w_c + step_alpha * gap);
+                if (c_state.live_weights_q[ci] != prev_q) {
+                    learned_any = true;
+                }
+            }
+            ++ci;
+            ++mi;
+        } else if (ck < mk) {
+            ++ci;
+        } else {
+            ++mi;
+        }
+    }
+
+    if (learned_any) {
+        ++total_cultural_imitations_;
+    }
+}
+
 VisionSocialRelation Simulation::classify_social_relation(uint32_t observer, uint32_t target) const noexcept {
     if (observer >= pool_.count() || target >= pool_.count() ||
         (pool_.flags[target] & kEntityFlagSpore) != 0U) {
@@ -3429,7 +3751,9 @@ void Simulation::phase2_ordered_commit() {
                         if (has_active_contact) {
                             const Genome ga = extract_genome(i);
                             const Genome gb = extract_genome(j);
-                            if (compute_genome_distance(ga, gb) <= config_.mating_distance_threshold) {
+                            bool is_courtship_mating = false;
+                            if (compute_genome_distance(ga, gb) <= config_.mating_distance_threshold &&
+                                evaluate_mate_choice(i, j, is_courtship_mating)) {
                                 const Vec2 delta_ij = shortest_delta_vec(
                                     {pool_.x[i], pool_.y[i]}, {pool_.x[j], pool_.y[j]}, world_w, world_h, topo
                                 );
@@ -3580,6 +3904,7 @@ void Simulation::phase2_ordered_commit() {
                                             pb.desc.biomass = child_bio;
                                             pb.lay_as_egg = config_.enable_world_objects &&
                                                 (0.5f * (pool_.traits[i].oviparity + pool_.traits[j].oviparity) >= 0.50f);
+                                            pb.is_courtship_mating = is_courtship_mating;
                                             pending_births_.push_back(pb);
                                         } else if (from_grid > 0.0f) {
                                             (void)fields_.deposit_detritus(sx, sy, from_grid);
@@ -3596,6 +3921,24 @@ void Simulation::phase2_ordered_commit() {
                 float best_ny = 0.0f;
                 float best_nz = 0.0f;
                 bool sparred_pair = false;
+                bool groomed_pair = false;
+
+                if (!mated_pair && !latched_pair && config_.enable_ecology) {
+                    bool has_live_seg = false;
+                    for (uint32_t m = k; m < group_end; ++m) {
+                        if (pool_.body[i].is_cell_grown(slots[m].cell_a) &&
+                            pool_.body[j].is_cell_grown(slots[m].cell_b) &&
+                            pool_.body[i].segment_hp[slots[m].cell_a] > 0.0f &&
+                            pool_.body[j].segment_hp[slots[m].cell_b] > 0.0f) {
+                            has_live_seg = true;
+                            break;
+                        }
+                    }
+                    if (has_live_seg && (try_symbiotic_cleaning(i, j, dt) || try_symbiotic_cleaning(j, i, dt))) {
+                        groomed_pair = true;
+                        ++total_symbiotic_cleanings_;
+                    }
+                }
 
                 const Quat q_ci = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
                 const Quat q_cj = Quat::from_euler_yxz(pool_.yaw[j], pool_.pitch[j], pool_.roll[j]);
@@ -3604,7 +3947,7 @@ void Simulation::phase2_ordered_commit() {
                 const Vec3 wj_right = q_cj.right();
                 const Vec3 wj_fwd = q_cj.forward();
 
-                if (!mated_pair && !latched_pair && config_.enable_social) {
+                if (!mated_pair && !groomed_pair && !latched_pair && config_.enable_social) {
                     float max_cs = 0.0f;
                     float spar_nx = slots[k].nx;
                     float spar_ny = slots[k].ny;
@@ -3701,8 +4044,8 @@ void Simulation::phase2_ordered_commit() {
                         }
                     }
 
-                    // Symmetric per-segment 3D combat & interaction resolution (skipped while mating or ritualized sparring).
-                    if (!mated_pair && !sparred_pair) {
+                    // Symmetric per-segment 3D combat & interaction resolution (skipped while mating, sparring, or symbiotic grooming).
+                    if (!mated_pair && !sparred_pair && !groomed_pair) {
                         apply_cell_combat(i, c.cell_a, j, c.cell_b, c.nx, c.ny, c.nz, closing_speed, dt);
                         apply_cell_combat(j, c.cell_b, i, c.cell_a, -c.nx, -c.ny, -c.nz, closing_speed, dt);
                     }
@@ -5251,6 +5594,8 @@ void Simulation::phase2_ordered_commit() {
                             }
                         }
                     }
+                    // Cultural transmission: bonded juveniles softly imitate nearby mentor's learned plastic synapses.
+                    apply_juvenile_social_learning(i, count, dt);
                 }
             }
         }
@@ -5262,8 +5607,12 @@ void Simulation::phase2_ordered_commit() {
         } // end if (config_.enable_ecology)
 
         if ((pool_.flags[i] & kEntityFlagPendingDeath) == 0U) {
-            pool_.display_cached[i] = clamp_finite(act.display, 0.0f, 1.0f);
+            pool_.display_cached[i] = std::max(
+                clamp_finite(act.display, 0.0f, 1.0f),
+                clamp_finite(act.court, 0.0f, 1.0f) * 0.85f
+            );
             pool_.glow_cached[i] = clamp_finite(act.color_glow, 0.0f, 1.0f);
+            update_entity_courtship_scores(i, dt, !is_spore && !dormant);
             // Finalize deterministic post-commit 3D world poses so post-step inspection,
             // next-tick narrowphase, and .ccworld save/load reload are 100% bitwise identical.
             sync_entity_poses(i);
@@ -5333,9 +5682,11 @@ void Simulation::phase2_ordered_commit() {
                 const uint32_t omask = pool_.organ_mask[i];
                 const Quat q_ent = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
                 const Vec3 ent_pos{pool_.x[i], pool_.y[i], pool_.z[i]};
+                const bool court_vocal_req =
+                    (clamp_finite(act.court, 0.0f, 1.0f) > 0.55f) && (pool_.alarm_level[i] < 0.35f);
                 if (EntityPool::mask_has_organ(omask, OrganType::VocalSac) &&
                     pool_.vocal_cooldown[i] == 0U &&
-                    clamp_finite(act.vocal, 0.0f, 1.0f) > 0.50f &&
+                    (clamp_finite(act.vocal, 0.0f, 1.0f) > 0.50f || court_vocal_req) &&
                     pool_.energy[i] > 1.2f) {
                     uint8_t vparam = 0U;
                     for (uint32_t k = 0; k < bp.count; ++k) {
@@ -5343,6 +5694,10 @@ void Simulation::phase2_ordered_commit() {
                             vparam = static_cast<uint8_t>(bp.segments[k].param % 3U);
                             break;
                         }
+                    }
+                    if (court_vocal_req &&
+                        clamp_finite(act.vocal, 0.0f, 1.0f) <= 0.50f) {
+                        vparam = 1U; // Courtship song triggered via O_COURT
                     }
                     pending_effect_triggers_.push_back(PendingEffectTrigger{
                         OrganTriggerKind::VocalSac, i, vparam, static_cast<uint8_t>(is_uw ? 1U : 0U),
@@ -5615,7 +5970,8 @@ void Simulation::resolve_contact_pair_fast(
     uint32_t count,
     uint32_t worker_slot,
     std::atomic<uint32_t>& reserved_pop,
-    uint64_t& /*local_contests*/
+    uint64_t& /*local_contests*/,
+    uint64_t& local_cleanings
 ) noexcept {
     const uint32_t j = slots[k].other_dense;
     if (j >= count) {
@@ -5718,7 +6074,9 @@ void Simulation::resolve_contact_pair_fast(
                     pool_.blueprint[i], pool_.traits[i], pool_.brain[i],
                     pool_.blueprint[j], pool_.traits[j], pool_.brain[j]
                 );
-                if (gdist <= config_.mating_distance_threshold) {
+                bool is_courtship_mating = false;
+                if (gdist <= config_.mating_distance_threshold &&
+                    evaluate_mate_choice(i, j, is_courtship_mating)) {
                     const Vec2 delta_ij = shortest_delta_vec(
                         {pool_.x[i], pool_.y[i]}, {pool_.x[j], pool_.y[j]}, world_w, world_h, topo
                     );
@@ -5873,6 +6231,7 @@ void Simulation::resolve_contact_pair_fast(
                                 pb.desc.biomass = child_bio;
                                 pb.lay_as_egg = config_.enable_world_objects &&
                                     (0.5f * (pool_.traits[i].oviparity + pool_.traits[j].oviparity) >= 0.50f);
+                                pb.is_courtship_mating = is_courtship_mating;
                                 tls_pending_births_[worker_slot].push_back(pb);
                             } else {
                                 if (from_grid > 0.0f) {
@@ -5894,6 +6253,24 @@ void Simulation::resolve_contact_pair_fast(
     float best_ny = 0.0f;
     float best_nz = 0.0f;
     bool sparred_pair = false;
+    bool groomed_pair = false;
+
+    if (!mated_pair && !latched_pair && config_.enable_ecology) {
+        bool has_live_seg = false;
+        for (uint32_t m = k; m < group_end; ++m) {
+            if (pool_.body[i].is_cell_grown(slots[m].cell_a) &&
+                pool_.body[j].is_cell_grown(slots[m].cell_b) &&
+                pool_.body[i].segment_hp[slots[m].cell_a] > 0.0f &&
+                pool_.body[j].segment_hp[slots[m].cell_b] > 0.0f) {
+                has_live_seg = true;
+                break;
+            }
+        }
+        if (has_live_seg && (try_symbiotic_cleaning(i, j, dt) || try_symbiotic_cleaning(j, i, dt))) {
+            groomed_pair = true;
+            ++local_cleanings;
+        }
+    }
 
     const Quat q_ci = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
     const Quat q_cj = Quat::from_euler_yxz(pool_.yaw[j], pool_.pitch[j], pool_.roll[j]);
@@ -5902,7 +6279,7 @@ void Simulation::resolve_contact_pair_fast(
     const Vec3 wj_right = q_cj.right();
     const Vec3 wj_fwd = q_cj.forward();
 
-    if (!mated_pair && !latched_pair && config_.enable_social) {
+    if (!mated_pair && !groomed_pair && !latched_pair && config_.enable_social) {
         float max_cs = 0.0f;
         float spar_nx = slots[k].nx;
         float spar_ny = slots[k].ny;
@@ -5998,7 +6375,7 @@ void Simulation::resolve_contact_pair_fast(
             }
         }
 
-        if (!mated_pair && !sparred_pair) {
+        if (!mated_pair && !sparred_pair && !groomed_pair) {
             apply_cell_combat_fast(i, c.cell_a, j, c.cell_b, c.nx, c.ny, c.nz, closing_speed, dt);
             apply_cell_combat_fast(j, c.cell_b, i, c.cell_a, -c.nx, -c.ny, -c.nz, closing_speed, dt);
         }
@@ -6129,6 +6506,7 @@ void Simulation::phase2_fast_parallel_commit() {
 
     if (count < 64U || workers <= 1U) {
         uint64_t local_contests = 0ULL;
+        uint64_t local_cleanings = 0ULL;
         for (uint32_t ent = 0U; ent < count; ++ent) {
             const uint32_t c_cnt = contact_counts_[ent];
             if (c_cnt == 0U) {
@@ -6142,10 +6520,11 @@ void Simulation::phase2_fast_parallel_commit() {
                 while (group_end < c_cnt && slots[group_end].other_dense == j) {
                     ++group_end;
                 }
-                resolve_contact_pair_fast(ent, slots, k, group_end, count, 0U, reserved_pop, local_contests);
+                resolve_contact_pair_fast(ent, slots, k, group_end, count, 0U, reserved_pop, local_contests, local_cleanings);
                 k = group_end;
             }
         }
+        total_symbiotic_cleanings_ += local_cleanings;
     } else {
         for (auto& cv : active_tiles_by_color_) {
             cv.clear();
@@ -6179,6 +6558,7 @@ void Simulation::phase2_fast_parallel_commit() {
             }
             thread_pool_.parallel_for_indexed(0, tiles.size(), 4U, [&](uint32_t slot_idx, size_t tbeg, size_t tend) {
                 uint64_t local_contests = 0ULL;
+                uint64_t local_cleanings = 0ULL;
                 const uint32_t wslot = std::min(slot_idx, static_cast<uint32_t>(tls_pending_births_.size() - 1U));
                 for (size_t ti = tbeg; ti < tend; ++ti) {
                     const uint32_t tidx = tiles[ti];
@@ -6194,11 +6574,14 @@ void Simulation::phase2_fast_parallel_commit() {
                             while (group_end < c_cnt && slots[group_end].other_dense == j) {
                                 ++group_end;
                             }
-                            resolve_contact_pair_fast(ent, slots, k, group_end, count, wslot, reserved_pop, local_contests);
+                            resolve_contact_pair_fast(ent, slots, k, group_end, count, wslot, reserved_pop, local_contests, local_cleanings);
                             k = group_end;
                         }
                     }
                     contact_tile_heads_[tidx] = EntityHandle::kInvalidSlot;
+                }
+                if (local_cleanings > 0ULL) {
+                    std::atomic_ref<uint64_t>(total_symbiotic_cleanings_).fetch_add(local_cleanings, std::memory_order_relaxed);
                 }
             });
         }
@@ -7666,8 +8049,12 @@ void Simulation::phase2_fast_parallel_commit() {
             }
 
             if ((pool_.flags[i] & kEntityFlagPendingDeath) == 0U) {
-                pool_.display_cached[i] = clamp_finite(act.display, 0.0f, 1.0f);
+                pool_.display_cached[i] = std::max(
+                    clamp_finite(act.display, 0.0f, 1.0f),
+                    clamp_finite(act.court, 0.0f, 1.0f) * 0.85f
+                );
                 pool_.glow_cached[i] = clamp_finite(act.color_glow, 0.0f, 1.0f);
+                update_entity_courtship_scores(i, dt, !is_spore && !dormant);
                 if (pose_local_dirty || std::abs(water_blend_now - water_blend_pre) > 1e-3f) {
                     sync_entity_poses(i);
                 }
@@ -7730,9 +8117,11 @@ void Simulation::phase2_fast_parallel_commit() {
                     // Active Milestone B organ triggers queued into worker TLS buffer (zero races).
                     const uint32_t omask = pool_.organ_mask[i];
                     auto& tls_trig = tls_effect_triggers_[wslot];
+                    const bool court_vocal_req =
+                        (clamp_finite(act.court, 0.0f, 1.0f) > 0.55f) && (pool_.alarm_level[i] < 0.35f);
                     if (EntityPool::mask_has_organ(omask, OrganType::VocalSac) &&
                         pool_.vocal_cooldown[i] == 0U &&
-                        clamp_finite(act.vocal, 0.0f, 1.0f) > 0.50f &&
+                        (clamp_finite(act.vocal, 0.0f, 1.0f) > 0.50f || court_vocal_req) &&
                         pool_.energy[i] > 1.2f) {
                         uint8_t vparam = 0U;
                         for (uint32_t k = 0; k < bp.count; ++k) {
@@ -7740,6 +8129,10 @@ void Simulation::phase2_fast_parallel_commit() {
                                 vparam = static_cast<uint8_t>(bp.segments[k].param % 3U);
                                 break;
                             }
+                        }
+                        if (court_vocal_req &&
+                            clamp_finite(act.vocal, 0.0f, 1.0f) <= 0.50f) {
+                            vparam = 1U;
                         }
                         const Quat q_ent = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
                         tls_trig.push_back(PendingEffectTrigger{
@@ -7789,6 +8182,9 @@ void Simulation::phase2_fast_parallel_commit() {
     // Post-2D compact juvenile provisioning pass (<3% of population, <0.05 ms, zero parent-child races!).
     if (config_.enable_social) {
         const uint32_t njuv = juv_cnt.load(std::memory_order_relaxed);
+        if (njuv > 1U) {
+            std::sort(active_juveniles_.begin(), active_juveniles_.begin() + static_cast<ptrdiff_t>(njuv));
+        }
         for (uint32_t ji = 0; ji < njuv; ++ji) {
             const uint32_t i = active_juveniles_[ji];
             if ((pool_.flags[i] & kEntityFlagPendingDeath) != 0U) {
@@ -7859,6 +8255,8 @@ void Simulation::phase2_fast_parallel_commit() {
                     }
                 }
             }
+            // Cultural transmission: bonded juveniles softly imitate nearby mentor's learned plastic synapses.
+            apply_juvenile_social_learning(i, count, dt);
         }
     }
 
@@ -7972,16 +8370,19 @@ void Simulation::commit_world_effects_and_triggers(float dt, float sea_z) noexce
             float pitch_v = 0.85f;
             float rad_mult = 1.45f;
             float cr = 1.0f, cg = 0.42f, cb = 0.35f;
-            if (trig.param == 1U) {
+            if (trig.param == 1U ||
+                (clamp_finite(pool_.actuators[i].court, 0.0f, 1.0f) > 0.55f && pool_.alarm_level[i] < 0.35f)) {
                 sk = SoundKind::Courtship;
                 pitch_v = 0.55f;
                 rad_mult = 1.35f;
                 cr = 0.96f; cg = 0.50f; cb = 0.82f;
+                pool_.courtship_song_score[i] = 1.0f;
             } else if (trig.param == 2U) {
                 sk = SoundKind::Rally;
                 pitch_v = 0.35f;
                 rad_mult = 1.40f;
                 cr = 0.35f; cg = 0.88f; cb = 0.95f;
+                pool_.courtship_song_score[i] = std::max(pool_.courtship_song_score[i], 0.35f);
             }
             const float call_radius = std::max(config_.social_radius, config_.sensor_radius) * rad_mult;
 
@@ -8460,6 +8861,9 @@ void Simulation::commit_pending_birth(PendingBirth& pb) noexcept {
         ed.mutation_events = pb.mutation_events;
         if (world_objects_.spawn(ed, &egg_g).is_valid()) {
             ++total_eggs_laid_;
+            if (pb.is_courtship_mating) {
+                ++total_courtship_matings_;
+            }
             return;
         }
     }
@@ -8520,6 +8924,9 @@ void Simulation::commit_pending_birth(PendingBirth& pb) noexcept {
             ++total_asexual_births_;
         } else {
             ++total_sexual_births_;
+            if (!pb.from_egg && pb.is_courtship_mating) {
+                ++total_courtship_matings_;
+            }
         }
     } else if (pb.desc.biomass > 0.0f) {
         (void)fields_.deposit_detritus(pb.desc.x, pb.desc.y, pb.desc.biomass);
@@ -9409,6 +9816,11 @@ SimStats Simulation::compute_stats() const noexcept {
     stats.total_dominance_contests = total_dominance_contests_;
     stats.total_pack_kills = total_pack_kills_;
     stats.total_parental_feeds = total_parental_feeds_;
+    stats.active_acoustic_events = acoustics_.count();
+    stats.active_world_effects = world_effects_.count();
+    stats.total_courtship_matings = total_courtship_matings_;
+    stats.total_symbiotic_cleanings = total_symbiotic_cleanings_;
+    stats.total_cultural_imitations = total_cultural_imitations_;
 
     const MatterSummary matter = fields_.compute_matter_summary();
     stats.dissolved_nutrient = matter.dissolved_nutrient;
@@ -9431,6 +9843,9 @@ SimStats Simulation::compute_stats() const noexcept {
     double care_sum = 0.0;
     double pack_sum = 0.0;
     double dim_sum = 0.0;
+    double plastic_delta_sum = 0.0;
+    double mate_sel_sum = 0.0;
+    double court_score_sum = 0.0;
     std::vector<uint32_t> seen_groups;
     seen_groups.reserve(pool_.count());
     for (uint32_t i = 0; i < pool_.count(); ++i) {
@@ -9451,6 +9866,9 @@ SimStats Simulation::compute_stats() const noexcept {
         care_sum += static_cast<double>(tr.parental_care);
         pack_sum += static_cast<double>(tr.pack_coordination);
         dim_sum += static_cast<double>(tr.sexual_dimorphism);
+        plastic_delta_sum += static_cast<double>(compute_brain_plasticity_delta(pool_.brain[i], pool_.brain_state[i]));
+        mate_sel_sum += static_cast<double>(tr.mate_selectivity);
+        court_score_sum += static_cast<double>(std::max(pool_.courtship_display_score[i], pool_.courtship_song_score[i]));
 
         if (pool_.group_id[i] != 0U && pool_.group_size_cached[i] >= 2U) {
             ++stats.grouped_entities;
@@ -9569,6 +9987,9 @@ SimStats Simulation::compute_stats() const noexcept {
         stats.mean_parental_care = care_sum * inv_n;
         stats.mean_pack_coordination = pack_sum * inv_n;
         stats.mean_sexual_dimorphism = dim_sum * inv_n;
+        stats.mean_brain_plasticity_delta = plastic_delta_sum * inv_n;
+        stats.mean_mate_selectivity = mate_sel_sum * inv_n;
+        stats.mean_courtship_score = court_score_sum * inv_n;
     }
     stats.global_sunlight = fields_.cycle_state().global_sunlight;
     stats.global_temp_offset = fields_.cycle_state().global_temp_offset;
@@ -10323,6 +10744,9 @@ uint64_t Simulation::compute_state_hash() const noexcept {
     hasher.mix_u64(total_eggs_hatched_);
     hasher.mix_u64(total_eggs_eaten_);
     hasher.mix_u64(total_carcasses_spawned_);
+    hasher.mix_u64(total_courtship_matings_);
+    hasher.mix_u64(total_symbiotic_cleanings_);
+    hasher.mix_u64(total_cultural_imitations_);
     hasher.mix_u32(pool_.count());
 
     for (uint32_t i = 0; i < pool_.count(); ++i) {
@@ -10392,6 +10816,8 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_u8(pool_.social_activity_flags[i]);
         hasher.mix_u32(pool_.spar_partner[i].slot);
         hasher.mix_u32(pool_.spar_partner[i].generation);
+        hasher.mix_f32(pool_.courtship_display_score[i]);
+        hasher.mix_f32(pool_.courtship_song_score[i]);
         hasher.mix_u32(pool_.stun_ticks[i]);
         hasher.mix_u32(pool_.web_ticks[i]);
         hasher.mix_f32(pool_.web_anchor_x[i]);

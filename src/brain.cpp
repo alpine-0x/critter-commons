@@ -1324,6 +1324,8 @@ BrainGenome make_sky_glider_brain() noexcept {
     b.out_bias(O_VOCAL, -0.55f);
     b.syn(D_MATING, O_VOCAL, 1.4f);
     b.syn(D_SOCIAL, O_VOCAL, 1.1f);
+    b.out_bias(O_COURT, -0.45f);
+    b.syn(D_MATING, O_COURT, 1.8f);
     b.out_bias(O_SHARE_CARE, -0.6f);
     b.syn(S_ENERGY, O_SHARE_CARE, 2.2f);
     b.add_standard_repro(-0.85f, -1.25f);
@@ -1433,6 +1435,8 @@ BrainGenome make_hover_insect_brain() noexcept {
     b.gate_syn(H1, O_PHERO0, 1.4f);
     b.out_bias(O_DISPLAY, -0.35f);
     b.syn(D_MATING, O_DISPLAY, 1.6f);
+    b.out_bias(O_COURT, -0.45f);
+    b.syn(D_MATING, O_COURT, 1.8f);
     b.add_standard_repro(-0.75f, -0.95f);
     return b.finish();
 }
@@ -1489,6 +1493,8 @@ BrainGenome make_abyssal_serpent_brain() noexcept {
     b.gate_syn(H2, O_PITCH_JUMP, -1.6f);
     b.gate_syn(H4, O_GLOW, 1.4f);
     b.gate_syn(H4, O_DISPLAY, 1.2f);
+    b.out_bias(O_COURT, -0.45f);
+    b.syn(D_MATING, O_COURT, 1.8f);
     b.gate_syn(H5, O_SHOCK, 2.4f); // Bio-electric stun pulse on close strike
     b.add_standard_repro(-0.90f, -1.35f);
     return b.finish();
@@ -1539,6 +1545,8 @@ BrainGenome make_saltatorial_hopper_brain() noexcept {
     b.out_bias(O_VOCAL, -0.55f);
     b.syn(D_MATING, O_VOCAL, 1.8f);
     b.gate_syn(H0, O_VOCAL, 1.6f);
+    b.out_bias(O_COURT, -0.45f);
+    b.syn(D_MATING, O_COURT, 1.8f);
     b.add_standard_repro(-0.85f, -1.25f);
     return b.finish();
 }

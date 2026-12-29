@@ -350,6 +350,10 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     hasher.mix_f32(t.pattern_scale);
     hasher.mix_f32(t.pattern_contrast);
     hasher.mix_f32(t.oviparity);
+    hasher.mix_f32(t.mate_pref_ornament);
+    hasher.mix_f32(t.mate_pref_song);
+    hasher.mix_f32(t.mate_pref_dominance);
+    hasher.mix_f32(t.mate_selectivity);
 
     hash_brain(genome.brain, hasher);
 }
@@ -639,6 +643,10 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     perturb(tr.pattern_scale, 0.08f);
     perturb(tr.pattern_contrast, 0.09f);
     perturb(tr.oviparity, 0.07f);
+    perturb(tr.mate_pref_ornament, 0.08f);
+    perturb(tr.mate_pref_song, 0.08f);
+    perturb(tr.mate_pref_dominance, 0.08f);
+    perturb(tr.mate_selectivity, 0.07f);
     if (rng.chance(std::min(0.65f, r * 0.55f))) {
         tr.pattern_type = static_cast<uint8_t>(rng.range_u32(kSkinPatternTypeCount));
         ++mutations;
@@ -945,6 +953,10 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
     c.pattern_scale = mix(sa.pattern_scale, sb.pattern_scale);
     c.pattern_contrast = mix(sa.pattern_contrast, sb.pattern_contrast);
     c.oviparity = mix(sa.oviparity, sb.oviparity);
+    c.mate_pref_ornament = mix(sa.mate_pref_ornament, sb.mate_pref_ornament);
+    c.mate_pref_song = mix(sa.mate_pref_song, sb.mate_pref_song);
+    c.mate_pref_dominance = mix(sa.mate_pref_dominance, sb.mate_pref_dominance);
+    c.mate_selectivity = mix(sa.mate_selectivity, sb.mate_selectivity);
     return sanitize_traits(c);
 }
 
@@ -1161,12 +1173,18 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
                         0.25f * std::abs(a.pattern_contrast - b.pattern_contrast) +
                         0.20f * std::abs(a.pattern_scale - b.pattern_scale);
     const float d_ovi = std::abs(a.oviparity - b.oviparity);
+    const float d_court = 0.25f * (
+        std::abs(a.mate_pref_ornament - b.mate_pref_ornament) +
+        std::abs(a.mate_pref_song - b.mate_pref_song) +
+        std::abs(a.mate_pref_dominance - b.mate_pref_dominance) +
+        std::abs(a.mate_selectivity - b.mate_selectivity)
+    );
 
     const float weighted =
-        0.16f * d_diet +
+        0.15f * d_diet +
         0.08f * d_tox +
         0.10f * d_temp +
-        0.16f * d_hab +
+        0.15f * d_hab +
         0.05f * d_buoy +
         0.09f * d_col +
         0.03f * d_grow +
@@ -1179,7 +1197,8 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
         0.03f * d_pack +
         0.02f * d_ovi +
         0.03f * d_dim +
-        0.03f * d_pat;
+        0.03f * d_pat +
+        0.03f * d_court;
     return std::clamp(weighted, 0.0f, 1.5f);
 }
 

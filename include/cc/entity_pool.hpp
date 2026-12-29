@@ -248,6 +248,8 @@ public:
     std::vector<uint16_t> group_size_cached;
     std::vector<uint8_t> social_activity_flags;
     std::vector<EntityHandle> spar_partner;
+    std::vector<float> courtship_display_score;
+    std::vector<float> courtship_song_score;
 
     // Parallel Phase 1 scratch outputs (written only by entity i's worker, read in Phase 2)
     std::vector<float> force_x;

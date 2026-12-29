@@ -346,6 +346,10 @@ void write_traits(BinaryWriter& w, const PhysiologyTraits& t) {
     w.write_f32(t.pattern_scale);
     w.write_f32(t.pattern_contrast);
     w.write_f32(t.oviparity);
+    w.write_f32(t.mate_pref_ornament);
+    w.write_f32(t.mate_pref_song);
+    w.write_f32(t.mate_pref_dominance);
+    w.write_f32(t.mate_selectivity);
 }
 
 bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
@@ -371,7 +375,11 @@ bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
            r.read_u8(t.pattern_type) && t.pattern_type < kSkinPatternTypeCount &&
            r.read_finite_f32(t.pattern_scale) &&
            r.read_finite_f32(t.pattern_contrast) &&
-           r.read_finite_f32(t.oviparity);
+           r.read_finite_f32(t.oviparity) &&
+           r.read_finite_f32(t.mate_pref_ornament) &&
+           r.read_finite_f32(t.mate_pref_song) &&
+           r.read_finite_f32(t.mate_pref_dominance) &&
+           r.read_finite_f32(t.mate_selectivity);
 }
 
 void write_brain(BinaryWriter& w, const BrainGenome& b) {
@@ -939,7 +947,11 @@ bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
            t.pattern_type < kSkinPatternTypeCount &&
            in_range(t.pattern_scale, 0.15f, 1.0f) &&
            in_range(t.pattern_contrast, 0.0f, 1.0f) &&
-           in_range(t.oviparity, 0.0f, 1.0f);
+           in_range(t.oviparity, 0.0f, 1.0f) &&
+           in_range(t.mate_pref_ornament, 0.0f, 1.0f) &&
+           in_range(t.mate_pref_song, 0.0f, 1.0f) &&
+           in_range(t.mate_pref_dominance, 0.0f, 1.0f) &&
+           in_range(t.mate_selectivity, 0.0f, 1.0f);
 }
 
 bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
@@ -1046,6 +1058,9 @@ struct WorldPersistenceAccess {
         w.write_u64(sim.total_eggs_hatched_);
         w.write_u64(sim.total_eggs_eaten_);
         w.write_u64(sim.total_carcasses_spawned_);
+        w.write_u64(sim.total_courtship_matings_);
+        w.write_u64(sim.total_symbiotic_cleanings_);
+        w.write_u64(sim.total_cultural_imitations_);
 
         // 3. EntityPool state (preserving exact generational handle tables & dense layout)
         const EntityPool& p = sim.pool_;
@@ -1143,6 +1158,8 @@ struct WorldPersistenceAccess {
             w.write_u8(p.social_activity_flags[i]);
             w.write_u32(p.spar_partner[i].slot);
             w.write_u32(p.spar_partner[i].generation);
+            w.write_f32(p.courtship_display_score[i]);
+            w.write_f32(p.courtship_song_score[i]);
 
             w.write_u16(p.stun_ticks[i]);
             w.write_u16(p.web_ticks[i]);
@@ -1387,7 +1404,10 @@ struct WorldPersistenceAccess {
             !r.read_u64(sim->total_eggs_laid_) ||
             !r.read_u64(sim->total_eggs_hatched_) ||
             !r.read_u64(sim->total_eggs_eaten_) ||
-            !r.read_u64(sim->total_carcasses_spawned_)) {
+            !r.read_u64(sim->total_carcasses_spawned_) ||
+            !r.read_u64(sim->total_courtship_matings_) ||
+            !r.read_u64(sim->total_symbiotic_cleanings_) ||
+            !r.read_u64(sim->total_cultural_imitations_)) {
             return fail("Truncated simulation counters in .ccworld");
         }
 
@@ -1605,7 +1625,11 @@ struct WorldPersistenceAccess {
                 !r.read_u16(p.group_size_cached[i]) ||
                 !r.read_u8(p.social_activity_flags[i]) ||
                 !r.read_u32(p.spar_partner[i].slot) ||
-                !r.read_u32(p.spar_partner[i].generation)) {
+                !r.read_u32(p.spar_partner[i].generation) ||
+                !r.read_finite_f32(p.courtship_display_score[i]) ||
+                p.courtship_display_score[i] < 0.0f || p.courtship_display_score[i] > 1.0f ||
+                !r.read_finite_f32(p.courtship_song_score[i]) ||
+                p.courtship_song_score[i] < 0.0f || p.courtship_song_score[i] > 1.0f) {
                 return fail("Invalid entity social state in .ccworld");
             }
             if (!r.read_u16(p.stun_ticks[i]) ||

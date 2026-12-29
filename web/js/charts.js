@@ -76,6 +76,8 @@ export class EcologyCharts {
     this.cTrophic = document.getElementById('chart-trophic');
     this.cTraits = document.getElementById('chart-traits');
     this.cSocial = document.getElementById('chart-social');
+    this.cCognition = document.getElementById('chart-cognition');
+    this.cObjects = document.getElementById('chart-objects');
     this.cPhylo = document.getElementById('chart-phylo');
 
     this.legPop = document.getElementById('ch-pop-legend');
@@ -83,6 +85,8 @@ export class EcologyCharts {
     this.legTrophic = document.getElementById('ch-troph-legend');
     this.legTraits = document.getElementById('ch-trait-legend');
     this.legSocial = document.getElementById('ch-social-legend');
+    this.legCognition = document.getElementById('ch-cog-legend');
+    this.legObjects = document.getElementById('ch-obj-legend');
     this.elPhyloSummary = document.getElementById('phylo-summary');
     this.elCladeTbody = document.getElementById('clade-tbody');
   }
@@ -159,6 +163,7 @@ export class EcologyCharts {
       drawLineSeries(ctx, w, h, hist, (s) => s.detritus, '#fb923c', maxV);
       drawLineSeries(ctx, w, h, hist, (s) => s.entity_bio, '#f43f5e', maxV);
       drawLineSeries(ctx, w, h, hist, (s) => s.micro_bio || 0, '#a78bfa', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.world_objects_bio || 0, '#facc15', maxV);
       if (latest) {
         this.legMatter.innerHTML =
           `<span style="color:#38bdf8">N</span> ` +
@@ -166,6 +171,7 @@ export class EcologyCharts {
           `<span style="color:#fb923c">D</span> ` +
           `<span style="color:#f43f5e">Bio</span> ` +
           `<span style="color:#a78bfa">Mic</span> ` +
+          `<span style="color:#facc15">Obj</span> ` +
           `<span style="color:#e2e8f0">Σ=${latest.total_matter.toFixed(0)}</span>`;
       }
     }
@@ -254,6 +260,60 @@ export class EcologyCharts {
           `<span style="color:#fbbf24">α:${latest.alphas || 0}</span> ` +
           `<span style="color:#34d399">Juv:${latest.bonded_juveniles || 0}</span> ` +
           `<span style="color:#f43f5e">Pk:${latest.pack_kills || 0}</span>`;
+      }
+    }
+
+    // 6. Cognition, Plasticity & Courtship (Milestone D)
+    if (this.cCognition) {
+      const { ctx, w, h } = setupCanvas(this.cCognition);
+      let maxV = 1.0;
+      for (const s of hist) {
+        maxV = Math.max(
+          maxV,
+          s.mean_plastic_delta || 0,
+          s.mean_mate_selectivity || 0,
+          s.mean_courtship_score || 0
+        );
+      }
+      drawGrid(ctx, w, h, maxV.toFixed(2));
+      drawLineSeries(ctx, w, h, hist, (s) => s.mean_plastic_delta || 0, '#f59e0b', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.mean_courtship_score || 0, '#f472b6', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.mean_mate_selectivity || 0, '#a78bfa', maxV, true);
+      if (latest && this.legCognition) {
+        this.legCognition.innerHTML =
+          `<span style="color:#f59e0b">Δw:${(latest.mean_plastic_delta || 0).toFixed(2)}</span> ` +
+          `<span style="color:#f472b6">Crt:${latest.courtship_matings || 0}</span> ` +
+          `<span style="color:#a78bfa">Sel:${(latest.mean_mate_selectivity || 0).toFixed(2)}</span> ` +
+          `<span style="color:#34d399">Cult:${latest.cultural_imitations || 0}</span>`;
+      }
+    }
+
+    // 7. World Objects, Active Vocal/Bio Effects & Symbiosis (Milestone C + D)
+    if (this.cObjects) {
+      const { ctx, w, h } = setupCanvas(this.cObjects);
+      let maxV = 8;
+      for (const s of hist) {
+        maxV = Math.max(
+          maxV,
+          s.carcasses || 0,
+          s.eggs || 0,
+          s.active_acoustics || 0,
+          s.active_effects || 0
+        );
+      }
+      maxV *= 1.1;
+      drawGrid(ctx, w, h, Math.round(maxV).toString());
+      drawLineSeries(ctx, w, h, hist, (s) => s.carcasses || 0, '#fb923c', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.eggs || 0, '#facc15', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.active_acoustics || 0, '#38bdf8', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.active_effects || 0, '#e879f9', maxV);
+      if (latest && this.legObjects) {
+        this.legObjects.innerHTML =
+          `<span style="color:#fb923c">Carc:${latest.carcasses || 0}</span> ` +
+          `<span style="color:#facc15">Egg:${latest.eggs || 0}</span> ` +
+          `<span style="color:#38bdf8">Ac:${latest.active_acoustics || 0}</span> ` +
+          `<span style="color:#e879f9">Fx:${latest.active_effects || 0}</span> ` +
+          `<span style="color:#2dd4bf">Cln:${latest.symbiotic_cleanings || 0}</span>`;
       }
     }
   }

@@ -130,6 +130,8 @@ void EntityPool::init(uint32_t capacity) {
     group_size_cached.assign(capacity, 0U);
     social_activity_flags.assign(capacity, 0U);
     spar_partner.assign(capacity, kInvalidHandle);
+    courtship_display_score.assign(capacity, 0.0f);
+    courtship_song_score.assign(capacity, 0.0f);
 
     force_x.assign(capacity, 0.0f);
     force_y.assign(capacity, 0.0f);
@@ -557,6 +559,8 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     group_size_cached[idx] = desc.group_id != 0U ? 1U : 0U;
     social_activity_flags[idx] = 0U;
     spar_partner[idx] = kInvalidHandle;
+    courtship_display_score[idx] = 0.0f;
+    courtship_song_score[idx] = 0.0f;
 
     force_x[idx] = 0.0f;
     force_y[idx] = 0.0f;
@@ -769,6 +773,8 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     group_size_cached[dst] = group_size_cached[src];
     social_activity_flags[dst] = social_activity_flags[src];
     spar_partner[dst] = spar_partner[src];
+    courtship_display_score[dst] = courtship_display_score[src];
+    courtship_song_score[dst] = courtship_song_score[src];
 
     force_x[dst] = force_x[src];
     force_y[dst] = force_y[src];
