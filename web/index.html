@@ -114,6 +114,7 @@
           <button class="ov-btn" data-ov="flow" title="3D River & Ocean Current Vectors">Currents</button>
           <button class="ov-btn" data-ov="phero" title="3-Channel Pheromone RGB Plumes">Pheromones</button>
           <button class="ov-btn active" data-ov="vision" title="Selected Creature 3D Eye Vision Cone & Ray">Vision</button>
+          <button class="ov-btn active" data-ov="social" title="Alpha Crowns, Herd Halos, Family Tethers & Pack Hunt Lines">Social</button>
           <div class="tool-sep-v"></div>
           <button id="btn-topdown" class="ov-btn" title="Snap to Top-Down Overview (V)">Top-Down</button>
           <button id="btn-fit" class="ov-btn" title="Reset 3D Isometric World View (F)">Fit 3D</button>
@@ -182,6 +183,14 @@
             </div>
 
             <div class="card">
+              <div class="card-hdr">
+                <span>Social &amp; Family</span>
+                <span id="insp-social-role" class="tag">Solitary</span>
+              </div>
+              <div id="insp-social" class="traits-grid"></div>
+            </div>
+
+            <div class="card">
               <div class="card-hdr"><span>Habitat & Physiology Traits</span></div>
               <div id="insp-traits" class="traits-grid"></div>
             </div>
@@ -196,7 +205,7 @@
 
             <div class="card">
               <div class="card-hdr">
-                <span>Live 3D GP Register Bank (64)</span>
+                <span>Live 3D GP Register Bank (76)</span>
                 <div class="reg-tabs">
                   <button class="reg-tab active" data-bank="sensors">Sensors</button>
                   <button class="reg-tab" data-bank="memory">Memory</button>
@@ -228,6 +237,11 @@
           <div class="card">
             <div class="card-hdr"><span>Evolved Trait Trends</span><span id="ch-trait-legend" class="muted"></span></div>
             <canvas id="chart-traits" class="chart-canvas" width="340" height="115"></canvas>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr"><span>Social Dynamics</span><span id="ch-social-legend" class="muted"></span></div>
+            <canvas id="chart-social" class="chart-canvas" width="340" height="115"></canvas>
           </div>
 
           <div class="card">
@@ -283,6 +297,7 @@
               <div class="toggle-row">
                 <label><input id="k-ecology" type="checkbox" checked /> Enable Ecology</label>
                 <label><input id="k-repro" type="checkbox" checked /> Enable Reproduction</label>
+                <label><input id="k-social" type="checkbox" checked /> Enable Socialization</label>
               </div>
             </div>
           </div>

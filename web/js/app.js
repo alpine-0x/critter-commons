@@ -9,7 +9,9 @@ const state = new WorldClientState();
 const glCanvas = document.getElementById('gl-canvas');
 const hudCanvas = document.getElementById('hud-canvas');
 const renderer = new WorldRenderer(glCanvas, hudCanvas);
-const inspector = new CreatureInspector();
+const inspector = new CreatureInspector((entityId) => {
+  conn.send({ cmd: 'locate_entity', id: entityId });
+});
 
 let followEntityId = 0;
 let activeTool = 'select';
@@ -71,6 +73,8 @@ function syncClimateSlidersFromWorld(w) {
   setKnob('k-abio', 'kv-abio', w.abiogenesisFloor, (v) => String(Math.round(v)));
   document.getElementById('k-ecology').checked = w.enableEcology;
   document.getElementById('k-repro').checked = w.enableReproduction;
+  const kSocial = document.getElementById('k-social');
+  if (kSocial) kSocial.checked = w.enableSocial !== false;
 
   document.getElementById('nw-seed').value = String(w.seed);
   document.getElementById('nw-size').value = String(Math.round(w.worldWidth));
@@ -365,6 +369,7 @@ function sendClimateKnobs() {
       abiogenesis_floor: parseInt(document.getElementById('k-abio').value, 10),
       enable_ecology: document.getElementById('k-ecology').checked,
       enable_reproduction: document.getElementById('k-repro').checked,
+      enable_social: document.getElementById('k-social').checked,
     });
   }, 60);
 }
@@ -387,6 +392,7 @@ for (const [id, vid, fmt] of knobPairs) {
 }
 document.getElementById('k-ecology').addEventListener('change', sendClimateKnobs);
 document.getElementById('k-repro').addEventListener('change', sendClimateKnobs);
+document.getElementById('k-social').addEventListener('change', sendClimateKnobs);
 
 document.getElementById('btn-cull-50').addEventListener('click', () => {
   conn.send({ cmd: 'cull_fraction', fraction: 0.5 });

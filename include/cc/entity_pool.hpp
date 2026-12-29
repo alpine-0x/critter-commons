@@ -67,6 +67,13 @@ struct EntitySpawnDesc {
     bool use_program = false;
     GpProgram program{};
     uint32_t generation = 0;
+
+    // Social identity & family options.
+    BiologicalSex sex = BiologicalSex::Hermaphrodite;
+    uint32_t group_id = 0;
+    uint32_t family_id = 0;
+    SocialRole social_role = SocialRole::Solitary;
+    EntityHandle family_parent = kInvalidHandle;
 };
 
 // Pre-allocated Structure-of-Arrays (SoA) entity pool with generational handles.
@@ -160,6 +167,25 @@ public:
     std::vector<float> latch_anchor_y;
     std::vector<float> latch_anchor_z;
 
+    // Persistent social identity, hierarchy & family state
+    std::vector<BiologicalSex> sex;
+    std::vector<uint32_t> group_id;
+    std::vector<uint32_t> family_id;
+    std::vector<SocialRole> social_role;
+    std::vector<float> dominance_score;
+    std::vector<float> dominance_elo;
+    std::vector<uint32_t> dominance_wins;
+    std::vector<uint32_t> dominance_cooldown;
+    std::vector<EntityHandle> group_alpha;
+    std::vector<EntityHandle> family_parent;
+    std::vector<EntityHandle> pack_target;
+    std::vector<uint32_t> pack_target_timer;
+    std::vector<float> alarm_level;
+    std::vector<uint16_t> isolation_ticks;
+    std::vector<uint16_t> group_size_cached;
+    std::vector<uint8_t> social_activity_flags;
+    std::vector<EntityHandle> spar_partner;
+
     // Parallel Phase 1 scratch outputs (written only by entity i's worker, read in Phase 2)
     std::vector<float> force_x;
     std::vector<float> force_y;
@@ -189,6 +215,13 @@ public:
     std::vector<uint32_t> neighbor_count;
     std::vector<uint8_t> touched_rock;
     std::vector<uint8_t> touched_entity;
+    std::vector<float> sensed_social_ang;
+    std::vector<float> sensed_social_dist;
+    std::vector<float> sensed_kin_density;
+    std::vector<float> sensed_dom_diff;
+    std::vector<float> sensed_pack_target_ang;
+    std::vector<float> sensed_group_alarm;
+    std::vector<Vec2> sensed_herd_align_dir;
 
 private:
     friend struct WorldPersistenceAccess;

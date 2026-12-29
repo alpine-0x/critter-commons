@@ -262,7 +262,8 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK_EQ(init.size(), 104U + n_cells * 7U);
     CC_CHECK_EQ(init[0], static_cast<uint8_t>(cc::WireMsgType::WorldInit));
     CC_CHECK_EQ(init[1], cc::kWireProtocolVersion);
-    CC_CHECK_EQ(cc::kWireProtocolVersion, 2U);
+    CC_CHECK_EQ(cc::kWireProtocolVersion, 1U);
+    CC_CHECK((init[3] & 4U) != 0U); // enable_social flag bit set
     CC_CHECK_EQ(read_le32(init.data() + 4), 3U);
     CC_CHECK_NEAR(read_f32(init.data() + 32), 0.44f, 1e-5f);
     CC_CHECK_NEAR(read_f32(init.data() + 36), 180.0f, 1e-4f);
@@ -301,9 +302,11 @@ void test_binary_delta_protocol_and_trophic_stats() {
         }
         const uint32_t kin_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(kin_cnt, static_cast<uint32_t>(snap0.entities.size()));
-        off += static_cast<size_t>(kin_cnt) * 40U;
+        off += static_cast<size_t>(kin_cnt) * 48U;
         const uint32_t latch_cnt = read_le32(kf.data() + off); off += 4;
         off += static_cast<size_t>(latch_cnt) * 33U;
+        const uint32_t sl_cnt = read_le32(kf.data() + off); off += 4;
+        off += static_cast<size_t>(sl_cnt) * 33U;
         CC_CHECK_EQ(off, kf.size());
     }
 
@@ -344,6 +347,14 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK(insp.find("\"S_WATER_DEPTH\"") != std::string::npos);
     CC_CHECK(insp.find("\"O_GAIT_DRIVE\"") != std::string::npos);
     CC_CHECK(insp.find("\"O_PITCH_JUMP\"") != std::string::npos);
+    CC_CHECK(insp.find("\"S_SOCIAL_ANG\"") != std::string::npos);
+    CC_CHECK(insp.find("\"O_SOCIAL_COHESION\"") != std::string::npos);
+    CC_CHECK(insp.find("\"social\":{") != std::string::npos);
+    CC_CHECK(insp.find("\"sociability\":") != std::string::npos);
+
+    const std::string anal = cc::encode_analytics_json(st, 60.0f, false, false, 10);
+    CC_CHECK(anal.find("\"active_groups\":") != std::string::npos);
+    CC_CHECK(anal.find("\"mean_sociability\":") != std::string::npos);
 
     // 3D ray picking & 3D point picking
     const auto& pool = sim.entities();

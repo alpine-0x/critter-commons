@@ -127,6 +127,11 @@ void test_mutation_and_crossover_invariants() {
                  g.traits.buoyancy_bias >= -1.0f && g.traits.buoyancy_bias <= 1.0f);
         CC_CHECK(g.traits.mutation_rate >= 0.005f && g.traits.mutation_rate <= 0.45f);
         CC_CHECK(g.traits.offspring_energy_share >= 0.20f && g.traits.offspring_energy_share <= 0.65f);
+        CC_CHECK(std::isfinite(g.traits.sociability) && g.traits.sociability >= 0.0f && g.traits.sociability <= 1.0f);
+        CC_CHECK(std::isfinite(g.traits.dominance_drive) && g.traits.dominance_drive >= 0.0f && g.traits.dominance_drive <= 1.0f);
+        CC_CHECK(std::isfinite(g.traits.parental_care) && g.traits.parental_care >= 0.0f && g.traits.parental_care <= 1.0f);
+        CC_CHECK(std::isfinite(g.traits.pack_coordination) && g.traits.pack_coordination >= 0.0f && g.traits.pack_coordination <= 1.0f);
+        CC_CHECK(std::isfinite(g.traits.sexual_dimorphism) && g.traits.sexual_dimorphism >= 0.0f && g.traits.sexual_dimorphism <= 1.0f);
         if (std::abs(g.traits.aquatic_terrestrial - orig_hab) > 0.02f) saw_hab_change = true;
         if (g.blueprint.count != orig_cnt) saw_size_change = true;
     }

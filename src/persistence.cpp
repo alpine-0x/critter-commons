@@ -337,6 +337,11 @@ void write_traits(BinaryWriter& w, const PhysiologyTraits& t) {
     w.write_f32(t.offspring_energy_share);
     w.write_f32(t.mating_preference);
     w.write_f32(t.mutation_rate);
+    w.write_f32(t.sociability);
+    w.write_f32(t.dominance_drive);
+    w.write_f32(t.parental_care);
+    w.write_f32(t.pack_coordination);
+    w.write_f32(t.sexual_dimorphism);
 }
 
 bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
@@ -353,7 +358,12 @@ bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
            r.read_finite_f32(t.repro_energy_ratio) &&
            r.read_finite_f32(t.offspring_energy_share) &&
            r.read_finite_f32(t.mating_preference) &&
-           r.read_finite_f32(t.mutation_rate);
+           r.read_finite_f32(t.mutation_rate) &&
+           r.read_finite_f32(t.sociability) &&
+           r.read_finite_f32(t.dominance_drive) &&
+           r.read_finite_f32(t.parental_care) &&
+           r.read_finite_f32(t.pack_coordination) &&
+           r.read_finite_f32(t.sexual_dimorphism);
 }
 
 void write_program(BinaryWriter& w, const GpProgram& p) {
@@ -508,6 +518,18 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
     w.write_u32(c.abiogenesis_interval_ticks);
     w.write_u32(c.abiogenesis_batch);
     w.write_bool(c.enable_reproduction);
+
+    w.write_bool(c.enable_social);
+    w.write_f32(c.social_radius);
+    w.write_u32(c.max_group_size);
+    w.write_u32(c.social_update_interval_ticks);
+    w.write_f32(c.pack_flank_damage_bonus);
+    w.write_f32(c.pack_flank_damage_cap);
+    w.write_f32(c.dominance_spar_damage_scale);
+    w.write_u32(c.dominance_cooldown_ticks);
+    w.write_f32(c.parental_feed_rate);
+    w.write_f32(c.parental_biomass_feed_rate);
+    w.write_u32(c.juvenile_bond_max_age_ticks);
 }
 
 bool read_config(BinaryReader& r, WorldConfig& c) {
@@ -618,7 +640,18 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_u32(c.abiogenesis_floor) &&
         r.read_u32(c.abiogenesis_interval_ticks) &&
         r.read_u32(c.abiogenesis_batch) &&
-        r.read_bool(c.enable_reproduction);
+        r.read_bool(c.enable_reproduction) &&
+        r.read_bool(c.enable_social) &&
+        r.read_finite_f32(c.social_radius) &&
+        r.read_u32(c.max_group_size) &&
+        r.read_u32(c.social_update_interval_ticks) &&
+        r.read_finite_f32(c.pack_flank_damage_bonus) &&
+        r.read_finite_f32(c.pack_flank_damage_cap) &&
+        r.read_finite_f32(c.dominance_spar_damage_scale) &&
+        r.read_u32(c.dominance_cooldown_ticks) &&
+        r.read_finite_f32(c.parental_feed_rate) &&
+        r.read_finite_f32(c.parental_biomass_feed_rate) &&
+        r.read_u32(c.juvenile_bond_max_age_ticks);
     if (!ok) return false;
     if (c.max_entities > kMaxSerializedEntities) return false;
     return !c.validate().has_value();
@@ -645,6 +678,10 @@ void write_actuators(BinaryWriter& w, const ActuatorState& a, bool manual_ctrl) 
     w.write_bool(a.want_spore);
     w.write_bool(a.want_reproduce_asexual);
     w.write_bool(a.want_reproduce_sexual);
+    w.write_f32(a.social_cohesion);
+    w.write_f32(a.social_signal);
+    w.write_f32(a.share_care);
+    w.write_f32(a.dominance_act);
 }
 
 bool read_actuators(BinaryReader& r, ActuatorState& a) {
@@ -667,7 +704,11 @@ bool read_actuators(BinaryReader& r, ActuatorState& a) {
         r.read_bool(a.want_dormant) &&
         r.read_bool(a.want_spore) &&
         r.read_bool(a.want_reproduce_asexual) &&
-        r.read_bool(a.want_reproduce_sexual);
+        r.read_bool(a.want_reproduce_sexual) &&
+        r.read_finite_f32(a.social_cohesion) &&
+        r.read_finite_f32(a.social_signal) &&
+        r.read_finite_f32(a.share_care) &&
+        r.read_finite_f32(a.dominance_act);
     a.thrust = a.gait_drive;
     return ok;
 }
@@ -755,7 +796,12 @@ bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
            in_range(t.repro_energy_ratio, 0.35f, 0.98f) &&
            in_range(t.offspring_energy_share, 0.20f, 0.65f) &&
            in_range(t.mating_preference, 0.0f, 1.0f) &&
-           in_range(t.mutation_rate, 0.005f, 0.45f);
+           in_range(t.mutation_rate, 0.005f, 0.45f) &&
+           in_range(t.sociability, 0.0f, 1.0f) &&
+           in_range(t.dominance_drive, 0.0f, 1.0f) &&
+           in_range(t.parental_care, 0.0f, 1.0f) &&
+           in_range(t.pack_coordination, 0.0f, 1.0f) &&
+           in_range(t.sexual_dimorphism, 0.0f, 1.0f);
 }
 
 bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
@@ -853,6 +899,10 @@ struct WorldPersistenceAccess {
         w.write_u64(sim.total_mutations_);
         w.write_u64(sim.total_cells_grown_);
         w.write_u64(sim.total_cells_severed_);
+        w.write_u32(sim.next_group_id_);
+        w.write_u64(sim.total_dominance_contests_);
+        w.write_u64(sim.total_pack_kills_);
+        w.write_u64(sim.total_parental_feeds_);
 
         // 3. EntityPool state (preserving exact generational handle tables & dense layout)
         const EntityPool& p = sim.pool_;
@@ -930,6 +980,28 @@ struct WorldPersistenceAccess {
             w.write_f32(p.latch_anchor_x[i]);
             w.write_f32(p.latch_anchor_y[i]);
             w.write_f32(p.latch_anchor_z[i]);
+
+            w.write_u8(static_cast<uint8_t>(p.sex[i]));
+            w.write_u32(p.group_id[i]);
+            w.write_u32(p.family_id[i]);
+            w.write_u8(static_cast<uint8_t>(p.social_role[i]));
+            w.write_f32(p.dominance_score[i]);
+            w.write_f32(p.dominance_elo[i]);
+            w.write_u32(p.dominance_wins[i]);
+            w.write_u32(p.dominance_cooldown[i]);
+            w.write_u32(p.group_alpha[i].slot);
+            w.write_u32(p.group_alpha[i].generation);
+            w.write_u32(p.family_parent[i].slot);
+            w.write_u32(p.family_parent[i].generation);
+            w.write_u32(p.pack_target[i].slot);
+            w.write_u32(p.pack_target[i].generation);
+            w.write_u32(p.pack_target_timer[i]);
+            w.write_f32(p.alarm_level[i]);
+            w.write_u16(p.isolation_ticks[i]);
+            w.write_u16(p.group_size_cached[i]);
+            w.write_u8(p.social_activity_flags[i]);
+            w.write_u32(p.spar_partner[i].slot);
+            w.write_u32(p.spar_partner[i].generation);
         }
 
         // 4. FieldGrid 3D state
@@ -1037,7 +1109,11 @@ struct WorldPersistenceAccess {
             !r.read_u64(sim->total_abiogenesis_spawns_) ||
             !r.read_u64(sim->total_mutations_) ||
             !r.read_u64(sim->total_cells_grown_) ||
-            !r.read_u64(sim->total_cells_severed_)) {
+            !r.read_u64(sim->total_cells_severed_) ||
+            !r.read_u32(sim->next_group_id_) || sim->next_group_id_ == 0U ||
+            !r.read_u64(sim->total_dominance_contests_) ||
+            !r.read_u64(sim->total_pack_kills_) ||
+            !r.read_u64(sim->total_parental_feeds_)) {
             return fail("Truncated simulation counters in .ccworld");
         }
 
@@ -1232,6 +1308,34 @@ struct WorldPersistenceAccess {
                     return fail("Invalid active latch_local_cell in .ccworld");
                 }
             }
+
+            uint8_t sex_raw = 0;
+            uint8_t role_raw = 0;
+            if (!r.read_u8(sex_raw) || sex_raw >= static_cast<uint8_t>(BiologicalSex::Count) ||
+                !r.read_u32(p.group_id[i]) ||
+                !r.read_u32(p.family_id[i]) ||
+                !r.read_u8(role_raw) || role_raw >= static_cast<uint8_t>(SocialRole::Count) ||
+                !r.read_finite_f32(p.dominance_score[i]) || p.dominance_score[i] < 0.0f ||
+                !r.read_finite_f32(p.dominance_elo[i]) ||
+                !r.read_u32(p.dominance_wins[i]) ||
+                !r.read_u32(p.dominance_cooldown[i]) ||
+                !r.read_u32(p.group_alpha[i].slot) ||
+                !r.read_u32(p.group_alpha[i].generation) ||
+                !r.read_u32(p.family_parent[i].slot) ||
+                !r.read_u32(p.family_parent[i].generation) ||
+                !r.read_u32(p.pack_target[i].slot) ||
+                !r.read_u32(p.pack_target[i].generation) ||
+                !r.read_u32(p.pack_target_timer[i]) ||
+                !r.read_finite_f32(p.alarm_level[i]) || p.alarm_level[i] < 0.0f || p.alarm_level[i] > 1.0f ||
+                !r.read_u16(p.isolation_ticks[i]) ||
+                !r.read_u16(p.group_size_cached[i]) ||
+                !r.read_u8(p.social_activity_flags[i]) ||
+                !r.read_u32(p.spar_partner[i].slot) ||
+                !r.read_u32(p.spar_partner[i].generation)) {
+                return fail("Invalid entity social state in .ccworld");
+            }
+            p.sex[i] = static_cast<BiologicalSex>(sex_raw);
+            p.social_role[i] = static_cast<SocialRole>(role_raw);
         }
 
         // Reject duplicate entity IDs and validate active Host latch target cell indices.

@@ -89,6 +89,24 @@ void EntityPool::init(uint32_t capacity) {
     latch_anchor_y.assign(capacity, 0.0f);
     latch_anchor_z.assign(capacity, 0.0f);
 
+    sex.assign(capacity, BiologicalSex::Hermaphrodite);
+    group_id.assign(capacity, 0U);
+    family_id.assign(capacity, 0U);
+    social_role.assign(capacity, SocialRole::Solitary);
+    dominance_score.assign(capacity, 0.0f);
+    dominance_elo.assign(capacity, 0.0f);
+    dominance_wins.assign(capacity, 0U);
+    dominance_cooldown.assign(capacity, 0U);
+    group_alpha.assign(capacity, kInvalidHandle);
+    family_parent.assign(capacity, kInvalidHandle);
+    pack_target.assign(capacity, kInvalidHandle);
+    pack_target_timer.assign(capacity, 0U);
+    alarm_level.assign(capacity, 0.0f);
+    isolation_ticks.assign(capacity, 0U);
+    group_size_cached.assign(capacity, 0U);
+    social_activity_flags.assign(capacity, 0U);
+    spar_partner.assign(capacity, kInvalidHandle);
+
     force_x.assign(capacity, 0.0f);
     force_y.assign(capacity, 0.0f);
     force_z.assign(capacity, 0.0f);
@@ -117,6 +135,13 @@ void EntityPool::init(uint32_t capacity) {
     neighbor_count.assign(capacity, 0U);
     touched_rock.assign(capacity, 0U);
     touched_entity.assign(capacity, 0U);
+    sensed_social_ang.assign(capacity, 0.0f);
+    sensed_social_dist.assign(capacity, 1.0f);
+    sensed_kin_density.assign(capacity, 0.0f);
+    sensed_dom_diff.assign(capacity, 0.0f);
+    sensed_pack_target_ang.assign(capacity, 0.0f);
+    sensed_group_alarm.assign(capacity, 0.0f);
+    sensed_herd_align_dir.assign(capacity, Vec2{});
 
     dense_to_slot_.assign(capacity, EntityHandle::kInvalidSlot);
     slot_to_dense_.assign(capacity, EntityHandle::kInvalidSlot);
@@ -308,6 +333,28 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     latch_anchor_y[idx] = 0.0f;
     latch_anchor_z[idx] = 0.0f;
 
+    sex[idx] = static_cast<uint8_t>(desc.sex) < static_cast<uint8_t>(BiologicalSex::Count)
+        ? desc.sex
+        : BiologicalSex::Hermaphrodite;
+    group_id[idx] = desc.group_id;
+    family_id[idx] = desc.family_id;
+    social_role[idx] = static_cast<uint8_t>(desc.social_role) < static_cast<uint8_t>(SocialRole::Count)
+        ? desc.social_role
+        : SocialRole::Solitary;
+    dominance_score[idx] = 0.0f;
+    dominance_elo[idx] = 0.0f;
+    dominance_wins[idx] = 0U;
+    dominance_cooldown[idx] = 0U;
+    group_alpha[idx] = kInvalidHandle;
+    family_parent[idx] = desc.family_parent;
+    pack_target[idx] = kInvalidHandle;
+    pack_target_timer[idx] = 0U;
+    alarm_level[idx] = 0.0f;
+    isolation_ticks[idx] = 0U;
+    group_size_cached[idx] = desc.group_id != 0U ? 1U : 0U;
+    social_activity_flags[idx] = 0U;
+    spar_partner[idx] = kInvalidHandle;
+
     force_x[idx] = 0.0f;
     force_y[idx] = 0.0f;
     force_z[idx] = 0.0f;
@@ -336,6 +383,13 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     neighbor_count[idx] = 0U;
     touched_rock[idx] = 0U;
     touched_entity[idx] = 0U;
+    sensed_social_ang[idx] = 0.0f;
+    sensed_social_dist[idx] = 1.0f;
+    sensed_kin_density[idx] = 0.0f;
+    sensed_dom_diff[idx] = 0.0f;
+    sensed_pack_target_ang[idx] = 0.0f;
+    sensed_group_alarm[idx] = 0.0f;
+    sensed_herd_align_dir[idx] = Vec2{};
 
     return EntityHandle{slot, slot_generation_[slot]};
 }
@@ -458,6 +512,24 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     latch_anchor_y[dst] = latch_anchor_y[src];
     latch_anchor_z[dst] = latch_anchor_z[src];
 
+    sex[dst] = sex[src];
+    group_id[dst] = group_id[src];
+    family_id[dst] = family_id[src];
+    social_role[dst] = social_role[src];
+    dominance_score[dst] = dominance_score[src];
+    dominance_elo[dst] = dominance_elo[src];
+    dominance_wins[dst] = dominance_wins[src];
+    dominance_cooldown[dst] = dominance_cooldown[src];
+    group_alpha[dst] = group_alpha[src];
+    family_parent[dst] = family_parent[src];
+    pack_target[dst] = pack_target[src];
+    pack_target_timer[dst] = pack_target_timer[src];
+    alarm_level[dst] = alarm_level[src];
+    isolation_ticks[dst] = isolation_ticks[src];
+    group_size_cached[dst] = group_size_cached[src];
+    social_activity_flags[dst] = social_activity_flags[src];
+    spar_partner[dst] = spar_partner[src];
+
     force_x[dst] = force_x[src];
     force_y[dst] = force_y[src];
     force_z[dst] = force_z[src];
@@ -486,6 +558,13 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     neighbor_count[dst] = neighbor_count[src];
     touched_rock[dst] = touched_rock[src];
     touched_entity[dst] = touched_entity[src];
+    sensed_social_ang[dst] = sensed_social_ang[src];
+    sensed_social_dist[dst] = sensed_social_dist[src];
+    sensed_kin_density[dst] = sensed_kin_density[src];
+    sensed_dom_diff[dst] = sensed_dom_diff[src];
+    sensed_pack_target_ang[dst] = sensed_pack_target_ang[src];
+    sensed_group_alarm[dst] = sensed_group_alarm[src];
+    sensed_herd_align_dir[dst] = sensed_herd_align_dir[src];
 }
 
 } // namespace cc

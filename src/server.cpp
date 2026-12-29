@@ -495,6 +495,26 @@ void SimServer::process_command_locked(
                 send_direct_json(cmd.client_id, "{\"type\":\"located\",\"found\":false}");
             }
         }
+    } else if (action == "locate_entity") {
+        double eid = 0.0;
+        if (get_json_num(obj, "id", eid) && eid >= 1.0) {
+            const uint64_t target_id = static_cast<uint64_t>(std::llround(eid));
+            const uint32_t idx = sim_->find_dense_by_id(target_id);
+            if (idx != EntityHandle::kInvalidSlot) {
+                const uint64_t id = sim_->entities().id[idx];
+                client_selected_entity_[cmd.client_id] = id;
+                std::ostringstream os;
+                os << "{\"type\":\"located\",\"found\":true,\"id\":" << id
+                   << ",\"species_id\":" << sim_->entities().species_id[idx]
+                   << ",\"x\":" << sim_->entities().x[idx]
+                   << ",\"y\":" << sim_->entities().y[idx]
+                   << ",\"z\":" << sim_->entities().z[idx] << "}";
+                send_direct_json(cmd.client_id, os.str());
+                send_direct_json(cmd.client_id, encode_inspector_json(*sim_, id));
+            } else {
+                send_direct_json(cmd.client_id, "{\"type\":\"located\",\"found\":false}");
+            }
+        }
     } else if (action == "sculpt_terrain") {
         double wx = 0.0, wy = 0.0, radius = 64.0, strength = 1.0, delta_opt = 0.0;
         if (get_json_num(obj, "x", wx) && get_json_num(obj, "y", wy)) {
@@ -691,6 +711,7 @@ void SimServer::process_command_locked(
         }
         if (get_json_bool(obj, "enable_ecology", b)) { upd.has_enable_ecology = true; upd.enable_ecology = b; }
         if (get_json_bool(obj, "enable_reproduction", b)) { upd.has_enable_reproduction = true; upd.enable_reproduction = b; }
+        if (get_json_bool(obj, "enable_social", b)) { upd.has_enable_social = true; upd.enable_social = b; }
         sim_->apply_live_climate(upd);
         if (std::abs(sim_->config().current_strength - old_flow) > 1e-4f) {
             terrain_changed = true;

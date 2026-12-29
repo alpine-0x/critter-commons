@@ -119,6 +119,19 @@ struct WorldConfig {
     uint32_t abiogenesis_batch = 2;          // Max primordial seeds spawned per abiogenesis check
     bool enable_reproduction = true;         // Asexual budding & sexual crossover reproduction
 
+    // Socialization: herds, pack hunting, alpha dominance & families
+    bool enable_social = true;
+    float social_radius = 120.0f;                 // Radius for herd/pack cohesion, alarm, and rally
+    uint32_t max_group_size = 24;                 // Soft cap per herd/pack so mega-blobs split cleanly
+    uint32_t social_update_interval_ticks = 10;   // Cadence of deterministic group/alpha maintenance
+    float pack_flank_damage_bonus = 0.18f;        // Extra melee/bite damage per cooperating packmate
+    float pack_flank_damage_cap = 0.60f;          // Max pack flanking multiplier bonus
+    float dominance_spar_damage_scale = 0.20f;    // Non-lethal damage scale during ritualized sparring
+    uint32_t dominance_cooldown_ticks = 360;      // Cooldown ticks between dominance contests
+    float parental_feed_rate = 2.4f;              // Energy/sec transferred from parent to hungry juvenile
+    float parental_biomass_feed_rate = 0.12f;     // Biomass/sec transferred (strictly conserved)
+    uint32_t juvenile_bond_max_age_ticks = 900;   // Max age ticks before offspring becomes independent
+
     [[nodiscard]] std::optional<std::string> validate() const {
         auto is_pos = [](float v) noexcept { return std::isfinite(v) && v > 0.0f; };
         auto is_nonneg = [](float v) noexcept { return std::isfinite(v) && v >= 0.0f; };
@@ -225,6 +238,16 @@ struct WorldConfig {
             abiogenesis_interval_ticks == 0 ||
             abiogenesis_batch == 0) {
             return "genetics, reproduction, and abiogenesis parameters must be finite and valid";
+        }
+        if (!is_nonneg(social_radius) ||
+            max_group_size < 2 ||
+            social_update_interval_ticks == 0 ||
+            !is_nonneg(pack_flank_damage_bonus) ||
+            !is_nonneg(pack_flank_damage_cap) ||
+            !is_nonneg(dominance_spar_damage_scale) || dominance_spar_damage_scale > 1.0f ||
+            !is_nonneg(parental_feed_rate) ||
+            !is_nonneg(parental_biomass_feed_rate)) {
+            return "socialization parameters must be finite and valid";
         }
         return std::nullopt;
     }

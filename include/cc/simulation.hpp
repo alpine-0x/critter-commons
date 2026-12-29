@@ -68,6 +68,23 @@ struct SimStats {
     float day_phase = 0.0f;
     float season_phase = 0.0f;
     std::array<uint32_t, kCellTypeCount> cell_type_counts{};
+
+    // Socialization telemetry
+    uint32_t active_groups = 0;
+    uint32_t grouped_entities = 0;
+    uint32_t alpha_entities = 0;
+    uint32_t bonded_juveniles = 0;
+    uint32_t sex_hermaphrodite = 0;
+    uint32_t sex_male = 0;
+    uint32_t sex_female = 0;
+    uint64_t total_dominance_contests = 0;
+    uint64_t total_pack_kills = 0;
+    uint64_t total_parental_feeds = 0;
+    double mean_sociability = 0.0;
+    double mean_dominance_drive = 0.0;
+    double mean_parental_care = 0.0;
+    double mean_pack_coordination = 0.0;
+    double mean_sexual_dimorphism = 0.0;
 };
 
 struct LiveClimateUpdate {
@@ -89,6 +106,8 @@ struct LiveClimateUpdate {
     bool enable_ecology = true;
     bool has_enable_reproduction = false;
     bool enable_reproduction = true;
+    bool has_enable_social = false;
+    bool enable_social = true;
 };
 
 struct CellContact {
@@ -206,10 +225,22 @@ private:
         float look_ahead,
         uint8_t touched_rock
     ) const noexcept;
+    struct SocialSenseSample {
+        float social_ang = 0.0f;
+        float social_dist = 1.0f;
+        float kin_density = 0.0f;
+        float dom_diff = 0.0f;
+        float pack_target_ang = 0.0f;
+        float group_alarm = 0.0f;
+        Vec2 herd_align_dir{0.0f, 0.0f};
+    };
+
+    [[nodiscard]] SocialSenseSample compute_entity_social_sensors(uint32_t dense_idx) const noexcept;
     [[nodiscard]] VisionReading compute_entity_vision(
         uint32_t dense_idx,
         Vec3 root_pos,
-        Quat root_orient
+        Quat root_orient,
+        float sensed_kin_density
     ) const noexcept;
     [[nodiscard]] std::array<float, kGpSensorCount> build_sensor_inputs(
         uint32_t dense_idx,
@@ -219,6 +250,18 @@ private:
     void phase1_parallel_compute();
     void phase2_ordered_commit();
     void run_abiogenesis_floor();
+
+    [[nodiscard]] float compute_entity_dominance(uint32_t dense_idx) const noexcept;
+    [[nodiscard]] VisionSocialRelation classify_social_relation(uint32_t observer, uint32_t target) const noexcept;
+    bool try_dominance_spar(
+        uint32_t a,
+        uint32_t b,
+        float nx_a_to_b,
+        float ny_a_to_b,
+        float nz_a_to_b,
+        float closing_speed
+    ) noexcept;
+    void update_social_groups() noexcept;
 
     void apply_cell_combat(
         uint32_t attacker,
@@ -250,6 +293,15 @@ private:
     std::vector<float> next_gait_phase_;
     std::vector<uint16_t> cell_occupancy_;
     std::vector<PendingBirth> pending_births_;
+    std::vector<uint32_t> social_id_order_;
+    std::vector<uint32_t> social_group_ids_;
+    std::vector<uint32_t> social_group_sizes_;
+    std::vector<uint32_t> social_group_alpha_dense_;
+    std::vector<float> social_group_alpha_dom_;
+    std::vector<float> social_group_dim_sum_;
+    std::vector<uint8_t> social_group_has_male_;
+    std::vector<uint8_t> sparred_this_tick_;
+    std::vector<uint8_t> pack_hit_this_tick_;
 
     uint64_t tick_ = 0;
     uint64_t total_spawns_ = 0;
@@ -261,6 +313,10 @@ private:
     uint64_t total_mutations_ = 0;
     uint64_t total_cells_grown_ = 0;
     uint64_t total_cells_severed_ = 0;
+    uint32_t next_group_id_ = 1;
+    uint64_t total_dominance_contests_ = 0;
+    uint64_t total_pack_kills_ = 0;
+    uint64_t total_parental_feeds_ = 0;
 };
 
 } // namespace cc

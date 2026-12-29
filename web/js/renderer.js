@@ -910,6 +910,7 @@ export class WorldRenderer {
       flow: false,
       phero: false,
       vision: true,
+      social: true,
     };
 
     this.selectedId = 0;
@@ -1933,6 +1934,8 @@ export class WorldRenderer {
       }
 
       const segCount = fkScratch.count;
+      const isAlpha = ent.socialRole === 4;
+      const alphaScale = isAlpha ? 1.06 : 1.0;
       for (let k = 0; k < segCount; ++k) {
         const seg = segs[k];
         const jx = fkScratch.jointX[k];
@@ -1941,18 +1944,26 @@ export class WorldRenderer {
         const q = fkScratch.worldQuats[k];
         const ot = seg.type < ORGAN_TINT.length ? seg.type : 0;
         const tint = ORGAN_TINT[ot];
-        const sr = lerp(ent.r, tint[0], tint[3]);
-        const sg = lerp(ent.g, tint[1], tint[3]);
-        const sb = lerp(ent.b, tint[2], tint[3]);
+        let sr = lerp(ent.r, tint[0], tint[3]);
+        let sg = lerp(ent.g, tint[1], tint[3]);
+        let sb = lerp(ent.b, tint[2], tint[3]);
+        if (isAlpha && k === 0) {
+          sr = lerp(sr, 1.0, 0.22);
+          sg = lerp(sg, 0.84, 0.22);
+          sb = lerp(sb, 0.24, 0.22);
+        }
         const hp = seg.hp;
-        const glow = ent.glow + (ot === 9 ? 0.15 : 0);
+        const glow = ent.glow + (ot === 9 ? 0.15 : 0) + (isAlpha && k === 0 ? 0.12 : 0);
+        const sLen = seg.length * (k === 0 ? alphaScale : 1.0);
+        const sRx = seg.rx * alphaScale;
+        const sRy = seg.ry * alphaScale;
 
         if (ot === 5) {
           // Eye: stalk + glossy spherical eyeball seated at stalk tip
-          pushCreatureInstance(gl, bBody, jx, jy, jz, seg.length * 0.72, q, seg.rx * 0.68, seg.ry * 0.68, hp, glow, ent.r * 0.85, ent.g * 0.85, ent.b * 0.85, flagsPacked);
-          const eyeR = Math.max(seg.rx, seg.ry) * 0.90;
+          pushCreatureInstance(gl, bBody, jx, jy, jz, sLen * 0.72, q, sRx * 0.68, sRy * 0.68, hp, glow, ent.r * 0.85, ent.g * 0.85, ent.b * 0.85, flagsPacked);
+          const eyeR = Math.max(sRx, sRy) * 0.90;
           const fwd = quatForward(q, this._scratchFwd);
-          const eyeOff = seg.length * 0.72;
+          const eyeOff = sLen * 0.72;
           pushCreatureInstance(
             gl, bEye,
             jx + fwd[0] * eyeOff, jy + fwd[1] * eyeOff, jz + fwd[2] * eyeOff,
@@ -1960,24 +1971,24 @@ export class WorldRenderer {
           );
         } else if (ot === 2) {
           // Spike / Claw
-          pushCreatureInstance(gl, bSpike, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+          pushCreatureInstance(gl, bSpike, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
         } else if (ot === 3) {
           // Armor Carapace Plate
-          pushCreatureInstance(gl, bArmor, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+          pushCreatureInstance(gl, bArmor, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
         } else if (ot === 6) {
           // Photosynthesizer Solar Frond
-          pushCreatureInstance(gl, bFrond, jx, jy, jz, seg.length, q, seg.rx * 1.15, seg.ry * 1.05, hp, glow, sr, sg, sb, flagsPacked);
+          pushCreatureInstance(gl, bFrond, jx, jy, jz, sLen, q, sRx * 1.15, sRy * 1.05, hp, glow, sr, sg, sb, flagsPacked);
         } else {
           // Organic tapered limb/torso segment (vertical fins roll 90 deg around +X to align wide blade with ry)
           const isHorizFin = k > 0 && seg.rx > seg.ry * 1.65 && ot === 4;
           const isVertFin = k > 0 && seg.ry > seg.rx * 1.65 && ot === 4;
           if (isHorizFin) {
-            pushCreatureInstance(gl, bFrond, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+            pushCreatureInstance(gl, bFrond, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
           } else if (isVertFin) {
             const qVert = quatMul(q, this._scratchQRoll, this._scratchQFin);
-            pushCreatureInstance(gl, bFrond, jx, jy, jz, seg.length, qVert, seg.ry, seg.rx, hp, glow, sr, sg, sb, flagsPacked);
+            pushCreatureInstance(gl, bFrond, jx, jy, jz, sLen, qVert, sRy, sRx, hp, glow, sr, sg, sb, flagsPacked);
           } else {
-            pushCreatureInstance(gl, bBody, jx, jy, jz, seg.length, q, seg.rx, seg.ry, hp, glow, sr, sg, sb, flagsPacked);
+            pushCreatureInstance(gl, bBody, jx, jy, jz, sLen, q, sRx, sRy, hp, glow, sr, sg, sb, flagsPacked);
           }
         }
 
@@ -2068,6 +2079,175 @@ export class WorldRenderer {
         ctx.beginPath();
         ctx.arc(p1.x, p1.y, 2.8, 0, Math.PI * 2);
         ctx.fill();
+      }
+    }
+
+    // 2B. 3D Social Overlay: Herd/Pack Halos, Alpha Crowns & Social Links
+    if (this.overlays.social) {
+      const selEnt = this.selectedId > 0 ? state.entities.get(this.selectedId) : null;
+      const selGroupId = (selEnt && selEnt.groupId > 0) ? selEnt.groupId : 0;
+      const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
+
+      // Active Social Links: Family Tethers, Parental Feeding, Pack Hunt Rally & Dominance Spars
+      if (state.socialLinks && state.socialLinks.length > 0) {
+        const pMid = { x: 0, y: 0, ndcZ: 0, visible: false };
+        for (const sl of state.socialLinks) {
+          projectWorldToScreen(sl.ax, sl.ay, sl.az + 2.0, this.viewProj, w, h, p0);
+          projectWorldToScreen(sl.bx, sl.by, sl.bz + 2.0, this.viewProj, w, h, p1);
+          if (!p0.visible || !p1.visible) continue;
+          if ((p0.x < -60 && p1.x < -60) || (p0.x > w + 60 && p1.x > w + 60) ||
+              (p0.y < -60 && p1.y < -60) || (p0.y > h + 60 && p1.y > h + 60)) continue;
+
+          if (sl.type === 1) {
+            // FamilyBond: soft emerald dashed tether
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.70)';
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (sl.type === 4) {
+            // ParentalFeed: bright pulsing lime feed link
+            ctx.strokeStyle = `rgba(163, 230, 53, ${(0.72 + 0.25 * pulse).toFixed(2)})`;
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            const mx = 0.5 * (p0.x + p1.x);
+            const my = 0.5 * (p0.y + p1.y);
+            ctx.fillStyle = '#bef264';
+            ctx.beginPath();
+            ctx.arc(mx, my, 3.0 + pulse * 1.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (sl.type === 2) {
+            // PackHunt: crimson dashed targeting line + reticle
+            ctx.strokeStyle = 'rgba(244, 63, 94, 0.78)';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([6, 4]);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.strokeStyle = 'rgba(251, 113, 133, 0.92)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.arc(p1.x, p1.y, 5.0, 0, Math.PI * 2);
+            ctx.stroke();
+          } else if (sl.type === 3) {
+            // DominanceSpar: amber clash arc & spark
+            const mx = 0.5 * (sl.ax + sl.bx);
+            const my = 0.5 * (sl.ay + sl.by);
+            const mz = 0.5 * (sl.az + sl.bz) + 10.0;
+            projectWorldToScreen(mx, my, mz, this.viewProj, w, h, pMid);
+            ctx.strokeStyle = 'rgba(251, 191, 36, 0.95)';
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            if (pMid.visible) {
+              ctx.quadraticCurveTo(pMid.x, pMid.y, p1.x, p1.y);
+            } else {
+              ctx.lineTo(p1.x, p1.y);
+            }
+            ctx.stroke();
+            if (pMid.visible) {
+              ctx.fillStyle = '#fef08a';
+              ctx.beginPath();
+              ctx.arc(pMid.x, pMid.y, 4.0, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+      }
+
+      // Herd/Pack Halos, Centroid Badges & Alpha Crowns
+      const groupAccum = new Map();
+      const showLabels = this.camera.distance < 1150;
+      const entPos = this._scratchSelPose;
+      for (const ent of state.entities.values()) {
+        const gid = ent.groupId || 0;
+        const role = ent.socialRole || 0;
+        if (gid === 0 && role !== 4) continue;
+        this.getInterpolatedEntityPos(ent, state, nowMs, entPos);
+        const ex = entPos[0], ey = entPos[1], ez = entPos[2];
+        projectWorldToScreen(ex, ey, ez, this.viewProj, w, h, p0);
+        if (!p0.visible || p0.x < -40 || p0.x > w + 40 || p0.y < -40 || p0.y > h + 40) continue;
+
+        const isSelGroup = selGroupId > 0 && gid === selGroupId;
+        const hue = (gid * 137.508) % 360;
+
+        if (gid > 0 && (ent.groupSize || 0) >= 2) {
+          let acc = groupAccum.get(gid);
+          if (!acc) {
+            acc = { sx: 0, sy: 0, sz: 0, n: 0, size: ent.groupSize || 2, hasHunter: false };
+            groupAccum.set(gid, acc);
+          }
+          acc.sx += ex; acc.sy += ey; acc.sz += ez; acc.n += 1;
+          if (role === 3) acc.hasHunter = true;
+
+          // Subtle ground-ring halo per grouped member (brighter for selected creature's group)
+          const ringR = Math.max(5.5, ent.boundingRadius * 1.15);
+          projectWorldToScreen(ex + ringR, ey, ez, this.viewProj, w, h, p1);
+          const screenR = p1.visible ? Math.max(5, Math.min(28, Math.hypot(p1.x - p0.x, p1.y - p0.y))) : 9;
+          ctx.strokeStyle = isSelGroup
+            ? `hsla(${hue.toFixed(0)}, 92%, 66%, 0.78)`
+            : `hsla(${hue.toFixed(0)}, 75%, 60%, 0.34)`;
+          ctx.lineWidth = isSelGroup ? 1.8 : 1.1;
+          ctx.beginPath();
+          ctx.ellipse(p0.x, p0.y + screenR * 0.25, screenR, screenR * 0.55, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Alpha Crown hovering above group leader
+        if (role === 4) {
+          const crownZ = ez + Math.max(6.5, ent.boundingRadius * 1.15) + 3.5;
+          projectWorldToScreen(ex, ey, crownZ, this.viewProj, w, h, p1);
+          if (p1.visible) {
+            const cx = p1.x;
+            const cy = p1.y - 4;
+            ctx.fillStyle = '#fbbf24';
+            ctx.strokeStyle = '#78350f';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(cx - 6, cy + 4);
+            ctx.lineTo(cx - 7, cy - 3);
+            ctx.lineTo(cx - 3, cy + 0.5);
+            ctx.lineTo(cx, cy - 5);
+            ctx.lineTo(cx + 3, cy + 0.5);
+            ctx.lineTo(cx + 7, cy - 3);
+            ctx.lineTo(cx + 6, cy + 4);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      }
+
+      if (showLabels && groupAccum.size > 0) {
+        ctx.font = '600 10px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const [gid, acc] of groupAccum.entries()) {
+          if (acc.n < 2) continue;
+          const cx = acc.sx / acc.n;
+          const cy = acc.sy / acc.n;
+          const cz = acc.sz / acc.n + 16.0;
+          projectWorldToScreen(cx, cy, cz, this.viewProj, w, h, p0);
+          if (!p0.visible || p0.x < 20 || p0.x > w - 20 || p0.y < 20 || p0.y > h - 20) continue;
+          const hue = (gid * 137.508) % 360;
+          const lbl = `${acc.hasHunter ? 'Pack' : 'Herd'} #${gid} (${acc.size})`;
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = 'rgba(7, 13, 21, 0.72)';
+          ctx.fillRect(p0.x - tw * 0.5 - 4, p0.y - 7, tw + 8, 14);
+          ctx.strokeStyle = `hsla(${hue.toFixed(0)}, 85%, 64%, 0.72)`;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(p0.x - tw * 0.5 - 4, p0.y - 7, tw + 8, 14);
+          ctx.fillStyle = `hsl(${hue.toFixed(0)}, 90%, 78%)`;
+          ctx.fillText(lbl, p0.x, p0.y);
+        }
       }
     }
 

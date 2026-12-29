@@ -1,7 +1,8 @@
 // Deep 3D Creature Inspector, Interactive 3D Limb-Tree Preview & GP Bytecode Debugger.
-import { BIOME_NAMES, CELL_COLORS, CELL_NAMES } from './protocol.js';
+import { BIOME_NAMES, CELL_COLORS, CELL_NAMES, SEX_NAMES, SOCIAL_ROLE_NAMES } from './protocol.js';
 
 const VISION_CLASS_NAMES = ['None', 'Creature', 'Spore', 'Rock', 'Food'];
+const VISION_REL_NAMES = ['None', 'Kin', 'Groupmate', 'Alpha', 'Prey/Threat'];
 const GP_CHANNEL_NAMES = ['CPG', 'Pitch/Hop', 'Action'];
 
 function distPointToSeg2D(px, py, ax, ay, bx, by) {
@@ -14,7 +15,8 @@ function distPointToSeg2D(px, py, ax, ay, bx, by) {
 }
 
 export class CreatureInspector {
-  constructor() {
+  constructor(onLocateEntity = null) {
+    this.onLocateEntity = onLocateEntity;
     this.elEmpty = document.getElementById('insp-empty');
     this.elBody = document.getElementById('insp-body');
     this.elSwatch = document.getElementById('insp-swatch');
@@ -23,6 +25,8 @@ export class CreatureInspector {
     this.elGen = document.getElementById('insp-gen');
     this.elSub = document.getElementById('insp-sub');
     this.elBadges = document.getElementById('insp-badges');
+    this.elSocial = document.getElementById('insp-social');
+    this.elSocialRoleBadge = document.getElementById('insp-social-role');
     this.elTraits = document.getElementById('insp-traits');
     this.elGpMeta = document.getElementById('insp-gp-meta');
     this.elGpCode = document.getElementById('insp-gp-code');
@@ -172,9 +176,48 @@ export class CreatureInspector {
     if (data.latch_type === 2) badges.push('Host Parasite');
     if (data.vision && data.vision.target_class > 0) {
       const cls = VISION_CLASS_NAMES[data.vision.target_class] || 'Unknown';
-      badges.push(`Sees ${cls} d=${data.vision.distance.toFixed(2)}`);
+      const rel = data.vision.social_rel > 0 ? ` (${VISION_REL_NAMES[data.vision.social_rel] || ''})` : '';
+      badges.push(`Sees ${cls}${rel} d=${data.vision.distance.toFixed(2)}`);
     }
     this.elBadges.innerHTML = badges.map((b) => `<span class="tag">${b}</span>`).join('');
+
+    // Social & Family Card
+    if (this.elSocial) {
+      const soc = data.social || {};
+      const sexLabel = soc.sex_name || SEX_NAMES[soc.sex || 0] || 'Hermaphrodite';
+      const roleLabel = soc.role_name || SOCIAL_ROLE_NAMES[soc.role || 0] || 'Solitary';
+      if (this.elSocialRoleBadge) {
+        this.elSocialRoleBadge.textContent = roleLabel;
+        this.elSocialRoleBadge.className = `tag role-badge role-${roleLabel.toLowerCase()}`;
+      }
+      const mkLink = (eid) => (eid > 0
+        ? `<button class="entity-link" data-eid="${eid}" title="Locate Creature #${eid}">#${eid}</button>`
+        : '—');
+      const grpStr = soc.group_id > 0 ? `#${soc.group_id} (${soc.group_size || 1})` : 'Solitary';
+      const famStr = soc.family_id > 0 ? `#${soc.family_id}` : '—';
+      const socRows = [
+        ['Sex', sexLabel],
+        ['Group', grpStr],
+        ['Alpha', mkLink(soc.alpha_id || 0)],
+        ['Family', famStr],
+        ['Parent', mkLink(soc.family_parent_id || 0)],
+        ['Offspring', String(soc.offspring_count || 0)],
+        ['Dominance', `${(soc.dominance_score || 0).toFixed(2)} (${soc.dominance_wins || 0}W)`],
+        ['Alarm', `${Math.round((soc.alarm_level || 0) * 100)}%`],
+        ['Pack Tgt', mkLink(soc.pack_target_id || 0)],
+      ];
+      this.elSocial.innerHTML = socRows
+        .map(([k, v]) => `<div class="trait-item"><span>${k}</span><span>${v}</span></div>`)
+        .join('');
+      this.elSocial.querySelectorAll('.entity-link').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const eid = Number(btn.dataset.eid);
+          if (eid > 0 && this.onLocateEntity) {
+            this.onLocateEntity(eid);
+          }
+        });
+      });
+    }
 
     // Physiology & Habitat Traits
     const dietLabel = tr.diet < 0.3 ? 'Herb' : (tr.diet < 0.65 ? 'Omni' : 'Carn');
@@ -190,6 +233,11 @@ export class CreatureInspector {
       ['Clutch', `${(tr.offspring_energy_share * 100).toFixed(0)}%`],
       ['Repro Thr', `${(tr.repro_energy_ratio * 100).toFixed(0)}%`],
       ['Symmetry', tr.bilateral ? 'Bilateral' : 'Asym'],
+      ['Sociability', `${((tr.sociability ?? 0.35) * 100).toFixed(0)}%`],
+      ['Dom Drive', `${((tr.dominance_drive ?? 0.35) * 100).toFixed(0)}%`],
+      ['Parent Care', `${((tr.parental_care ?? 0.30) * 100).toFixed(0)}%`],
+      ['Pack Coord', `${((tr.pack_coordination ?? 0.30) * 100).toFixed(0)}%`],
+      ['Dimorphism', `${((tr.sexual_dimorphism ?? 0.35) * 100).toFixed(0)}%`],
     ];
     this.elTraits.innerHTML = items
       .map(([k, v]) => `<div class="trait-item"><span>${k}</span><span>${v}</span></div>`)
@@ -422,9 +470,9 @@ export class CreatureInspector {
   }
 
   _renderRegs(regs) {
-    let lo = 0, hi = 32;
-    if (this.activeBank === 'memory') { lo = 32; hi = 48; }
-    else if (this.activeBank === 'outputs') { lo = 48; hi = 64; }
+    let lo = 0, hi = 40;
+    if (this.activeBank === 'memory') { lo = 40; hi = 56; }
+    else if (this.activeBank === 'outputs') { lo = 56; hi = 76; }
 
     const slice = regs.slice(lo, hi);
     const html = slice.map((r) => {

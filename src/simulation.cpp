@@ -157,6 +157,9 @@ Simulation::Simulation(const WorldConfig& config)
 
     // Build initial spatial index so callers inspecting before first step see valid data.
     spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count());
+    if (config_.enable_social) {
+        update_social_groups();
+    }
 }
 
 Simulation::Simulation(const WorldConfig& config, UninitializedTag)
@@ -190,6 +193,15 @@ void Simulation::init_scratch_buffers() {
         0U
     );
     pending_births_.reserve(config_.max_entities);
+    social_id_order_.reserve(config_.max_entities);
+    social_group_ids_.reserve(config_.max_entities);
+    social_group_sizes_.reserve(config_.max_entities);
+    social_group_alpha_dense_.reserve(config_.max_entities);
+    social_group_alpha_dom_.reserve(config_.max_entities);
+    social_group_dim_sum_.reserve(config_.max_entities);
+    social_group_has_male_.reserve(config_.max_entities);
+    sparred_this_tick_.assign(config_.max_entities, 0U);
+    pack_hit_this_tick_.assign(config_.max_entities, 0U);
 }
 
 void Simulation::spawn_initial_population() {
@@ -292,6 +304,14 @@ void Simulation::spawn_initial_population() {
     const Genome aquatic_seed = make_aquatic_origin_seed_genome();
     const bool is_aquatic_origin = (config_.start_origin == StartOrigin::AquaticOrigin);
 
+    struct SeedCluster {
+        float x = 0.0f;
+        float y = 0.0f;
+        uint32_t remaining = 0U;
+    };
+    std::array<SeedCluster, kArchetypeCount> seed_clusters{};
+    std::array<uint32_t, kArchetypeCount> sex_counters{};
+
     for (uint32_t i = 0; i < config_.initial_entities; ++i) {
         uint32_t arch_idx = 0;
         if (!is_aquatic_origin) {
@@ -323,18 +343,57 @@ void Simulation::spawn_initial_population() {
         float px = rng.uniform_f32(margin, config_.world_width - margin);
         float py = rng.uniform_f32(margin, config_.world_height - margin);
         const auto& sunlit_water = !shallows_indices.empty() ? shallows_indices : water_indices;
-        if (is_aquatic_origin) {
-            (void)pick_from_bucket(rng.chance(0.75f) ? sunlit_water : water_indices, px, py);
-        } else if (arch_idx == static_cast<uint32_t>(ArchetypeKind::KelpAutotroph)) {
-            (void)pick_from_bucket(sunlit_water, px, py);
-        } else if (arch_idx == static_cast<uint32_t>(ArchetypeKind::AquaticGrazer)) {
-            (void)pick_from_bucket(rng.chance(0.75f) ? sunlit_water : water_indices, px, py);
-        } else if (at < 0.30f) {
-            (void)pick_from_bucket(rng.chance(0.50f) ? sunlit_water : water_indices, px, py);
-        } else if (at <= 0.65f) {
-            (void)pick_from_bucket(shore_indices, px, py);
-        } else {
-            (void)pick_from_bucket(land_indices, px, py);
+
+        bool placed_in_cluster = false;
+        if (!is_aquatic_origin && config_.enable_social && chosen_g.traits.sociability >= 0.45f) {
+            SeedCluster& cl = seed_clusters[arch_idx];
+            if (cl.remaining > 0U) {
+                const float jitter_r = std::min(36.0f, 0.35f * config_.social_radius);
+                for (int attempt = 0; attempt < 8; ++attempt) {
+                    const float ca = rng.uniform_f32(-kPi, kPi);
+                    const float cd = rng.uniform_f32(8.0f, std::max(10.0f, jitter_r));
+                    const float raw_x = cl.x + std::cos(ca) * cd;
+                    const float raw_y = cl.y + std::sin(ca) * cd;
+                    if (config_.topology == Topology::Bounded &&
+                        (raw_x < margin || raw_x > config_.world_width - margin ||
+                         raw_y < margin || raw_y > config_.world_height - margin)) {
+                        continue;
+                    }
+                    const float cx = apply_topology_coord(raw_x, config_.world_width, config_.topology);
+                    const float cy = apply_topology_coord(raw_y, config_.world_height, config_.topology);
+                    if (fields_.is_rock_at(cx, cy)) {
+                        continue;
+                    }
+                    const float wd = sea_z - fields_.sample_height(cx, cy);
+                    const bool habitat_ok = (at < 0.30f) ? (wd > 1.0f) : ((at > 0.65f) ? (wd <= 1.0f) : true);
+                    if (habitat_ok) {
+                        px = cx;
+                        py = cy;
+                        --cl.remaining;
+                        placed_in_cluster = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!placed_in_cluster) {
+            if (is_aquatic_origin) {
+                (void)pick_from_bucket(rng.chance(0.75f) ? sunlit_water : water_indices, px, py);
+            } else if (arch_idx == static_cast<uint32_t>(ArchetypeKind::KelpAutotroph)) {
+                (void)pick_from_bucket(sunlit_water, px, py);
+            } else if (arch_idx == static_cast<uint32_t>(ArchetypeKind::AquaticGrazer)) {
+                (void)pick_from_bucket(rng.chance(0.75f) ? sunlit_water : water_indices, px, py);
+            } else if (at < 0.30f) {
+                (void)pick_from_bucket(rng.chance(0.50f) ? sunlit_water : water_indices, px, py);
+            } else if (at <= 0.65f) {
+                (void)pick_from_bucket(shore_indices, px, py);
+            } else {
+                (void)pick_from_bucket(land_indices, px, py);
+            }
+            if (!is_aquatic_origin && config_.enable_social && chosen_g.traits.sociability >= 0.45f) {
+                seed_clusters[arch_idx] = SeedCluster{px, py, 2U + rng.range_u32(4U)};
+            }
         }
 
         const float ang = rng.uniform_f32(-kPi, kPi);
@@ -385,6 +444,13 @@ void Simulation::spawn_initial_population() {
         tr.base_b = std::clamp(tr.base_b + rng.uniform_f32(-0.08f, 0.08f), 0.0f, 1.0f);
         desc.traits = sanitize_traits(tr);
 
+        if (desc.traits.sexual_dimorphism < 0.25f) {
+            desc.sex = BiologicalSex::Hermaphrodite;
+        } else {
+            const uint32_t sc = sex_counters[arch_idx]++;
+            desc.sex = ((sc & 1U) == 0U) ? BiologicalSex::Male : BiologicalSex::Female;
+        }
+
         (void)spawn_entity(desc);
     }
 }
@@ -403,6 +469,7 @@ EntityHandle Simulation::spawn_entity(EntitySpawnDesc desc) {
                 pool_.z[idx] = terr_z + clearance;
             }
             sync_entity_poses(idx);
+            pool_.dominance_score[idx] = compute_entity_dominance(idx);
 
             const Genome g = extract_genome(idx);
             const uint32_t sid = phylogeny_.ensure_species_registered(
@@ -528,13 +595,71 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
     const float clk = static_cast<float>(pool_.age_ticks[i]) * 0.05f;
     s[S_CLOCK_SIN] = std::sin(clk);
     s[S_CLOCK_COS] = std::cos(clk);
+
+    s[S_SOCIAL_ANG] = pool_.sensed_social_ang[i];
+    s[S_SOCIAL_DIST] = pool_.sensed_social_dist[i];
+    s[S_KIN_DENSITY] = pool_.sensed_kin_density[i];
+    s[S_VIS_REL] = static_cast<float>(vis.social_rel);
+    s[S_DOM_DIFF] = pool_.sensed_dom_diff[i];
+    s[S_PACK_TGT_ANG] = pool_.sensed_pack_target_ang[i];
+    s[S_ALARM] = std::max(pool_.alarm_level[i], pool_.sensed_group_alarm[i]);
+    s[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[i]);
     return s;
+}
+
+float Simulation::compute_entity_dominance(uint32_t i) const noexcept {
+    if (i >= pool_.count()) {
+        return 0.0f;
+    }
+    const auto& tc = pool_.body[i].type_counts;
+    const float wep =
+        static_cast<float>(tc[static_cast<uint8_t>(OrganType::Spike)]) +
+        0.50f * static_cast<float>(tc[static_cast<uint8_t>(OrganType::Venom)]) +
+        0.35f * static_cast<float>(tc[static_cast<uint8_t>(OrganType::Mouth)]);
+    const float arm =
+        static_cast<float>(tc[static_cast<uint8_t>(OrganType::Armor)]) +
+        0.25f * static_cast<float>(tc[static_cast<uint8_t>(OrganType::Grip)]);
+    const float hp_frac = pool_.hp[i] / std::max(pool_.max_hp[i], 1e-4f);
+    const bool mature =
+        (pool_.social_role[i] != SocialRole::Juvenile) &&
+        (pool_.age_ticks[i] >= config_.repro_min_age_ticks ||
+         pool_.body[i].grown_count >= std::max<uint8_t>(2U, static_cast<uint8_t>(pool_.blueprint[i].count / 2U)));
+    const PhysiologyTraits& tr = pool_.traits[i];
+    const float base = compute_intrinsic_dominance(
+        pool_.mass[i], wep, arm, hp_frac, mature, pool_.sex[i], tr.dominance_drive, tr.sexual_dimorphism
+    );
+    return std::max(0.0f, base + pool_.dominance_elo[i]);
+}
+
+VisionSocialRelation Simulation::classify_social_relation(uint32_t observer, uint32_t target) const noexcept {
+    if (observer >= pool_.count() || target >= pool_.count() ||
+        (pool_.flags[target] & kEntityFlagSpore) != 0U) {
+        return VisionSocialRelation::None;
+    }
+    if (pool_.family_id[observer] != 0U && pool_.family_id[observer] == pool_.family_id[target]) {
+        return VisionSocialRelation::Kin;
+    }
+    if (pool_.resolve_dense(pool_.family_parent[observer]) == target ||
+        pool_.resolve_dense(pool_.family_parent[target]) == observer) {
+        return VisionSocialRelation::Kin;
+    }
+    if (pool_.group_id[observer] != 0U && pool_.group_id[observer] == pool_.group_id[target]) {
+        return (pool_.social_role[target] == SocialRole::Alpha)
+            ? VisionSocialRelation::Alpha
+            : VisionSocialRelation::Groupmate;
+    }
+    if (pool_.species_id[observer] == pool_.species_id[target] &&
+        pool_.social_role[target] == SocialRole::Alpha) {
+        return VisionSocialRelation::Alpha;
+    }
+    return VisionSocialRelation::PreyOrThreat;
 }
 
 VisionReading Simulation::compute_entity_vision(
     uint32_t i,
     Vec3 root_pos,
-    Quat root_orient
+    Quat root_orient,
+    float sensed_kin_density
 ) const noexcept {
     VisionReading vis{};
     const BodyBlueprint& bp_i = pool_.blueprint[i];
@@ -729,10 +854,14 @@ VisionReading Simulation::compute_entity_vision(
             const float dr_c = tr_c - bg_r;
             const float dg_c = tg_c - bg_g;
             const float db_c = tb_c - bg_b;
-            const float contrast = std::clamp(
+            const float contrast_raw = std::clamp(
                 std::sqrt(dr_c * dr_c + dg_c * dg_c + db_c * db_c) * kInvSqrt3,
                 0.0f, 1.0f
             );
+            // Herd vigilance / dilution bonus: >= 3 nearby groupmates/kin grants +15% contrast detection.
+            const float contrast = (config_.enable_social && sensed_kin_density >= 0.50f)
+                ? std::min(1.0f, contrast_raw * 1.15f)
+                : contrast_raw;
             const float eff_range = max_range * (0.25f + 0.75f * contrast);
 
             for (uint32_t e = 0; e < num_eyes; ++e) {
@@ -774,11 +903,189 @@ VisionReading Simulation::compute_entity_vision(
                 vis.target_class = ((pool_.flags[j] & kEntityFlagSpore) != 0U)
                     ? VisionTargetClass::Spore
                     : VisionTargetClass::Creature;
+                vis.social_rel = classify_social_relation(i, j);
+                vis.target_dominance = pool_.dominance_score[j];
                 vis.target_dense = j;
             }
         }
     );
     return vis;
+}
+
+Simulation::SocialSenseSample Simulation::compute_entity_social_sensors(uint32_t i) const noexcept {
+    SocialSenseSample out{};
+    const uint32_t count = pool_.count();
+    if (i >= count) {
+        return out;
+    }
+    const bool is_spore = (pool_.flags[i] & kEntityFlagSpore) != 0U;
+    const bool social_on = config_.enable_social && !is_spore;
+    const float social_r = social_on ? config_.social_radius : 0.0f;
+    if (!social_on || social_r <= 0.0f) {
+        return out;
+    }
+
+    const float* xs = pool_.x.data();
+    const float* ys = pool_.y.data();
+    const float* zs = pool_.z.data();
+    const float* radii = pool_.radius.data();
+    const float px = xs[i];
+    const float py = ys[i];
+    const float pz = zs[i];
+    const float ang = pool_.yaw[i];
+    const float social_r_sq = social_r * social_r;
+    const uint32_t my_gid = pool_.group_id[i];
+    const uint32_t my_fid = pool_.family_id[i];
+    const uint32_t my_sid = pool_.species_id[i];
+    const float my_care = pool_.traits[i].parental_care;
+
+    uint32_t kin_mate_cnt = 0U;
+    float herd_sum_dx = 0.0f;
+    float herd_sum_dy = 0.0f;
+    float herd_wt_sum = 0.0f;
+    float align_sum_x = 0.0f;
+    float align_sum_y = 0.0f;
+    float max_group_alarm = 0.0f;
+    float best_rival_dist_sq = std::numeric_limits<float>::infinity();
+    uint32_t best_rival_idx = EntityHandle::kInvalidSlot;
+    float best_rival_dom = 0.0f;
+    float best_child_dist_sq = std::numeric_limits<float>::infinity();
+    float best_child_dx = 0.0f;
+    float best_child_dy = 0.0f;
+    uint32_t best_child_idx = EntityHandle::kInvalidSlot;
+
+    spatial_hash_.query_circle(
+        px, py, social_r, xs, ys, radii, true,
+        [&](uint32_t j, float dx, float dy, float dist_sq) {
+            if (j == i) {
+                return;
+            }
+            const float dz = zs[j] - pz;
+            const float dist3_sq = dist_sq + dz * dz;
+            if (dist3_sq > social_r_sq ||
+                (pool_.flags[j] & (kEntityFlagSpore | kEntityFlagDormant)) != 0U) {
+                return;
+            }
+            const bool same_grp = (my_gid != 0U && pool_.group_id[j] == my_gid);
+            const bool same_fam = (my_fid != 0U && pool_.family_id[j] == my_fid);
+            const bool same_sp = (pool_.species_id[j] == my_sid);
+            if (same_grp || same_fam) {
+                ++kin_mate_cnt;
+                const float d_xy = std::sqrt(dist_sq);
+                const float atten = 1.0f - 0.5f * std::min(1.0f, d_xy / std::max(social_r, 1.0f));
+                const float al = pool_.alarm_level[j] * atten;
+                if (al > max_group_alarm) {
+                    max_group_alarm = al;
+                }
+            }
+            if (same_grp) {
+                const float wt = (pool_.social_role[j] == SocialRole::Alpha) ? 2.0f : 1.0f;
+                herd_sum_dx += dx * wt;
+                herd_sum_dy += dy * wt;
+                herd_wt_sum += wt;
+                align_sum_x += std::cos(pool_.yaw[j]) * wt;
+                align_sum_y += std::sin(pool_.yaw[j]) * wt;
+            }
+            if (same_fam && my_care >= 0.30f &&
+                pool_.social_role[j] == SocialRole::Juvenile &&
+                pool_.resolve_dense(pool_.family_parent[j]) == i) {
+                const bool child_needs =
+                    (pool_.alarm_level[j] > 0.25f) ||
+                    (pool_.energy[j] < 0.72f * pool_.max_energy[j]);
+                if (child_needs &&
+                    (dist3_sq < best_child_dist_sq ||
+                     (dist3_sq == best_child_dist_sq && j < best_child_idx))) {
+                    best_child_dist_sq = dist3_sq;
+                    best_child_dx = dx;
+                    best_child_dy = dy;
+                    best_child_idx = j;
+                }
+            }
+            if ((same_grp || same_sp) && pool_.social_role[j] != SocialRole::Juvenile &&
+                (pool_.social_role[j] == SocialRole::Alpha || pool_.traits[j].dominance_drive >= 0.30f)) {
+                if (dist3_sq < best_rival_dist_sq ||
+                    (dist3_sq == best_rival_dist_sq && j < best_rival_idx)) {
+                    best_rival_dist_sq = dist3_sq;
+                    best_rival_idx = j;
+                    best_rival_dom = pool_.dominance_score[j];
+                }
+            }
+        }
+    );
+
+    bool has_anchor = false;
+    float anc_dx = 0.0f;
+    float anc_dy = 0.0f;
+    if (pool_.social_role[i] == SocialRole::Juvenile) {
+        const uint32_t p = pool_.resolve_dense(pool_.family_parent[i]);
+        if (p != EntityHandle::kInvalidSlot && p != i && p < count) {
+            const Vec2 dp = shortest_delta_vec(
+                {px, py}, {xs[p], ys[p]},
+                config_.world_width, config_.world_height, config_.topology
+            );
+            anc_dx = dp.x;
+            anc_dy = dp.y;
+            has_anchor = true;
+        }
+    }
+    if (!has_anchor && best_child_idx != EntityHandle::kInvalidSlot) {
+        anc_dx = best_child_dx;
+        anc_dy = best_child_dy;
+        has_anchor = true;
+    }
+    if (!has_anchor && herd_wt_sum > 0.0f) {
+        anc_dx = herd_sum_dx / herd_wt_sum;
+        anc_dy = herd_sum_dy / herd_wt_sum;
+        has_anchor = true;
+    }
+    if (!has_anchor && my_gid != 0U) {
+        const uint32_t a = pool_.resolve_dense(pool_.group_alpha[i]);
+        if (a != EntityHandle::kInvalidSlot && a != i && a < count) {
+            const Vec2 da = shortest_delta_vec(
+                {px, py}, {xs[a], ys[a]},
+                config_.world_width, config_.world_height, config_.topology
+            );
+            anc_dx = da.x;
+            anc_dy = da.y;
+            has_anchor = true;
+        }
+    }
+
+    if (has_anchor) {
+        const float ad = std::hypot(anc_dx, anc_dy);
+        out.social_ang = (ad > 1e-4f)
+            ? (wrap_angle(std::atan2(anc_dy, anc_dx) - ang) / kPi)
+            : 0.0f;
+        out.social_dist = std::clamp(ad / social_r, 0.0f, 1.0f);
+    }
+    out.kin_density = std::min(1.0f, static_cast<float>(kin_mate_cnt) / 6.0f);
+    const float alen = std::hypot(align_sum_x, align_sum_y);
+    out.herd_align_dir = (alen > 1e-4f)
+        ? Vec2{align_sum_x / alen, align_sum_y / alen}
+        : Vec2{0.0f, 0.0f};
+    out.group_alarm = std::clamp(max_group_alarm, 0.0f, 1.0f);
+    out.dom_diff = (best_rival_idx != EntityHandle::kInvalidSlot)
+        ? std::tanh((best_rival_dom - pool_.dominance_score[i]) * 0.25f)
+        : 0.0f;
+
+    uint32_t tgt_idx = pool_.resolve_dense(pool_.pack_target[i]);
+    if ((tgt_idx == EntityHandle::kInvalidSlot || tgt_idx == i || tgt_idx >= count) && my_gid != 0U) {
+        const uint32_t a = pool_.resolve_dense(pool_.group_alpha[i]);
+        if (a != EntityHandle::kInvalidSlot && a < count) {
+            tgt_idx = pool_.resolve_dense(pool_.pack_target[a]);
+        }
+    }
+    if (tgt_idx != EntityHandle::kInvalidSlot && tgt_idx != i && tgt_idx < count) {
+        const Vec2 dtgt = shortest_delta_vec(
+            {px, py}, {xs[tgt_idx], ys[tgt_idx]},
+            config_.world_width, config_.world_height, config_.topology
+        );
+        const float td = std::hypot(dtgt.x, dtgt.y);
+        if (td > 1e-4f && td <= 2.5f * social_r) {
+            out.pack_target_ang = wrap_angle(std::atan2(dtgt.y, dtgt.x) - ang) / kPi;
+        }
+    }
+    return out;
 }
 
 bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& out) const noexcept {
@@ -797,9 +1104,10 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     const Vec3 root_pos{px, py, pz};
     const Quat q_root = Quat::from_euler_yxz(ang, pool_.pitch[dense_idx], pool_.roll[dense_idx]);
 
-    // Sample live environmental fields and 3D Eye vision without mutating pool_
+    // Sample live environmental fields, social neighborhood, and 3D Eye vision without mutating pool_
     // so live GP inspection works identically before step(), after step(), and right after .ccworld reload.
-    const VisionReading vis = compute_entity_vision(dense_idx, root_pos, q_root);
+    const SocialSenseSample soc = compute_entity_social_sensors(dense_idx);
+    const VisionReading vis = compute_entity_vision(dense_idx, root_pos, q_root, soc.kin_density);
     const Vec2 flow = fields_.sample_flow(px, py);
     const std::array<Vec2, 3> pgrad = {{
         fields_.sample_pheromone_gradient(0, px, py),
@@ -849,6 +1157,15 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     sensors[S_CLOCK_SIN] = std::sin(clk);
     sensors[S_CLOCK_COS] = std::cos(clk);
 
+    sensors[S_SOCIAL_ANG] = soc.social_ang;
+    sensors[S_SOCIAL_DIST] = soc.social_dist;
+    sensors[S_KIN_DENSITY] = soc.kin_density;
+    sensors[S_VIS_REL] = static_cast<float>(vis.social_rel);
+    sensors[S_DOM_DIFF] = soc.dom_diff;
+    sensors[S_PACK_TGT_ANG] = soc.pack_target_ang;
+    sensors[S_ALARM] = std::max(pool_.alarm_level[dense_idx], soc.group_alarm);
+    sensors[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[dense_idx]);
+
     auto mem_copy = pool_.brain_mem[dense_idx];
     std::array<float, kGpOutputCount> outputs{};
     (void)execute_gp_program(pool_.brain[dense_idx], sensors, mem_copy, outputs, &out);
@@ -862,6 +1179,11 @@ void Simulation::step() {
     run_abiogenesis_floor();
     ++tick_;
     fields_.step(tick_, config_.dt, &thread_pool_);
+    if (config_.enable_social && config_.social_update_interval_ticks > 0U &&
+        (tick_ % config_.social_update_interval_ticks) == 0ULL) {
+        spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count());
+        update_social_groups();
+    }
 }
 
 void Simulation::step_n(uint64_t steps) {
@@ -982,15 +1304,37 @@ void Simulation::phase1_parallel_compute() {
                 }
             }
 
-            // 2. Spatial neighbor broadphase + 3D segment-vs-segment narrowphase contact detection (j > i).
+            // 2. Spatial neighbor broadphase + social sensing + 3D segment-vs-segment narrowphase contact detection (j > i).
             float best_dist_sq = std::numeric_limits<float>::infinity();
             uint32_t best_nb = EntityHandle::kInvalidSlot;
             uint32_t nb_count = 0U;
 
+            const bool social_on = config_.enable_social && !is_spore;
+            const float social_r = social_on ? config_.social_radius : 0.0f;
+            const float social_r_sq = social_r * social_r;
+            const uint32_t my_gid = pool_.group_id[i];
+            const uint32_t my_fid = pool_.family_id[i];
+            const uint32_t my_sid = pool_.species_id[i];
+            const float my_care = pool_.traits[i].parental_care;
+            uint32_t kin_mate_cnt = 0U;
+            float herd_sum_dx = 0.0f;
+            float herd_sum_dy = 0.0f;
+            float herd_wt_sum = 0.0f;
+            float align_sum_x = 0.0f;
+            float align_sum_y = 0.0f;
+            float max_group_alarm = 0.0f;
+            float best_rival_dist_sq = std::numeric_limits<float>::infinity();
+            uint32_t best_rival_idx = EntityHandle::kInvalidSlot;
+            float best_rival_dom = 0.0f;
+            float best_child_dist_sq = std::numeric_limits<float>::infinity();
+            float best_child_dx = 0.0f;
+            float best_child_dy = 0.0f;
+            uint32_t best_child_idx = EntityHandle::kInvalidSlot;
+
             CellContact* my_contacts = contacts_.data() + static_cast<size_t>(i) * kMaxContactsPerEntity;
             uint32_t my_contact_cnt = 0U;
 
-            const float query_r = std::max(sensor_r, r_i);
+            const float query_r = std::max({sensor_r, r_i, social_r});
             spatial_hash_.query_circle(
                 px, py, query_r, xs, ys, radii, true,
                 [&](uint32_t j, float dx, float dy, float dist_sq) {
@@ -1006,6 +1350,54 @@ void Simulation::phase1_parallel_compute() {
                             (dist3_sq == best_dist_sq && j < best_nb)) {
                             best_dist_sq = dist3_sq;
                             best_nb = j;
+                        }
+                    }
+
+                    if (social_on && social_r > 0.0f && dist3_sq <= social_r_sq &&
+                        (pool_.flags[j] & (kEntityFlagSpore | kEntityFlagDormant)) == 0U) {
+                        const bool same_grp = (my_gid != 0U && pool_.group_id[j] == my_gid);
+                        const bool same_fam = (my_fid != 0U && pool_.family_id[j] == my_fid);
+                        const bool same_sp = (pool_.species_id[j] == my_sid);
+                        if (same_grp || same_fam) {
+                            ++kin_mate_cnt;
+                            const float d_xy = std::sqrt(dist_sq);
+                            const float atten = 1.0f - 0.5f * std::min(1.0f, d_xy / std::max(social_r, 1.0f));
+                            const float al = pool_.alarm_level[j] * atten;
+                            if (al > max_group_alarm) {
+                                max_group_alarm = al;
+                            }
+                        }
+                        if (same_grp) {
+                            const float wt = (pool_.social_role[j] == SocialRole::Alpha) ? 2.0f : 1.0f;
+                            herd_sum_dx += dx * wt;
+                            herd_sum_dy += dy * wt;
+                            herd_wt_sum += wt;
+                            align_sum_x += std::cos(pool_.yaw[j]) * wt;
+                            align_sum_y += std::sin(pool_.yaw[j]) * wt;
+                        }
+                        if (same_fam && my_care >= 0.30f &&
+                            pool_.social_role[j] == SocialRole::Juvenile &&
+                            pool_.resolve_dense(pool_.family_parent[j]) == i) {
+                            const bool child_needs =
+                                (pool_.alarm_level[j] > 0.25f) ||
+                                (pool_.energy[j] < 0.72f * pool_.max_energy[j]);
+                            if (child_needs &&
+                                (dist3_sq < best_child_dist_sq ||
+                                 (dist3_sq == best_child_dist_sq && j < best_child_idx))) {
+                                best_child_dist_sq = dist3_sq;
+                                best_child_dx = dx;
+                                best_child_dy = dy;
+                                best_child_idx = j;
+                            }
+                        }
+                        if ((same_grp || same_sp) && pool_.social_role[j] != SocialRole::Juvenile &&
+                            (pool_.social_role[j] == SocialRole::Alpha || pool_.traits[j].dominance_drive >= 0.30f)) {
+                            if (dist3_sq < best_rival_dist_sq ||
+                                (dist3_sq == best_rival_dist_sq && j < best_rival_idx)) {
+                                best_rival_dist_sq = dist3_sq;
+                                best_rival_idx = j;
+                                best_rival_dom = pool_.dominance_score[j];
+                            }
                         }
                     }
 
@@ -1141,8 +1533,101 @@ void Simulation::phase1_parallel_compute() {
             pool_.nearest_neighbor_dense[i] = best_nb;
             pool_.neighbor_count[i] = nb_count;
 
+            // Commit per-entity Phase 1A social sensing scratch outputs.
+            if (social_on && social_r > 0.0f) {
+                bool has_anchor = false;
+                float anc_dx = 0.0f;
+                float anc_dy = 0.0f;
+
+                if (pool_.social_role[i] == SocialRole::Juvenile) {
+                    const uint32_t p = pool_.resolve_dense(pool_.family_parent[i]);
+                    if (p != EntityHandle::kInvalidSlot && p != i && p < count) {
+                        const Vec2 dp = shortest_delta_vec(
+                            {px, py}, {xs[p], ys[p]},
+                            config_.world_width, config_.world_height, config_.topology
+                        );
+                        anc_dx = dp.x;
+                        anc_dy = dp.y;
+                        has_anchor = true;
+                    }
+                }
+                if (!has_anchor && best_child_idx != EntityHandle::kInvalidSlot) {
+                    anc_dx = best_child_dx;
+                    anc_dy = best_child_dy;
+                    has_anchor = true;
+                }
+                if (!has_anchor && herd_wt_sum > 0.0f) {
+                    anc_dx = herd_sum_dx / herd_wt_sum;
+                    anc_dy = herd_sum_dy / herd_wt_sum;
+                    has_anchor = true;
+                }
+                if (!has_anchor && my_gid != 0U) {
+                    const uint32_t a = pool_.resolve_dense(pool_.group_alpha[i]);
+                    if (a != EntityHandle::kInvalidSlot && a != i && a < count) {
+                        const Vec2 da = shortest_delta_vec(
+                            {px, py}, {xs[a], ys[a]},
+                            config_.world_width, config_.world_height, config_.topology
+                        );
+                        anc_dx = da.x;
+                        anc_dy = da.y;
+                        has_anchor = true;
+                    }
+                }
+
+                if (has_anchor) {
+                    const float ad = std::hypot(anc_dx, anc_dy);
+                    pool_.sensed_social_ang[i] = (ad > 1e-4f)
+                        ? (wrap_angle(std::atan2(anc_dy, anc_dx) - ang) / kPi)
+                        : 0.0f;
+                    pool_.sensed_social_dist[i] = std::clamp(ad / social_r, 0.0f, 1.0f);
+                } else {
+                    pool_.sensed_social_ang[i] = 0.0f;
+                    pool_.sensed_social_dist[i] = 1.0f;
+                }
+                pool_.sensed_kin_density[i] = std::min(1.0f, static_cast<float>(kin_mate_cnt) / 6.0f);
+                const float alen = std::hypot(align_sum_x, align_sum_y);
+                pool_.sensed_herd_align_dir[i] = (alen > 1e-4f)
+                    ? Vec2{align_sum_x / alen, align_sum_y / alen}
+                    : Vec2{0.0f, 0.0f};
+                pool_.sensed_group_alarm[i] = std::clamp(max_group_alarm, 0.0f, 1.0f);
+                pool_.sensed_dom_diff[i] = (best_rival_idx != EntityHandle::kInvalidSlot)
+                    ? std::tanh((best_rival_dom - pool_.dominance_score[i]) * 0.25f)
+                    : 0.0f;
+
+                EntityHandle tgt_h = pool_.pack_target[i];
+                uint32_t tgt_idx = pool_.resolve_dense(tgt_h);
+                if ((tgt_idx == EntityHandle::kInvalidSlot || tgt_idx == i || tgt_idx >= count) && my_gid != 0U) {
+                    const uint32_t a = pool_.resolve_dense(pool_.group_alpha[i]);
+                    if (a != EntityHandle::kInvalidSlot && a < count) {
+                        tgt_idx = pool_.resolve_dense(pool_.pack_target[a]);
+                    }
+                }
+                if (tgt_idx != EntityHandle::kInvalidSlot && tgt_idx != i && tgt_idx < count) {
+                    const Vec2 dtgt = shortest_delta_vec(
+                        {px, py}, {xs[tgt_idx], ys[tgt_idx]},
+                        config_.world_width, config_.world_height, config_.topology
+                    );
+                    const float td = std::hypot(dtgt.x, dtgt.y);
+                    if (td > 1e-4f && td <= 2.5f * social_r) {
+                        pool_.sensed_pack_target_ang[i] = wrap_angle(std::atan2(dtgt.y, dtgt.x) - ang) / kPi;
+                    } else {
+                        pool_.sensed_pack_target_ang[i] = 0.0f;
+                    }
+                } else {
+                    pool_.sensed_pack_target_ang[i] = 0.0f;
+                }
+            } else {
+                pool_.sensed_social_ang[i] = 0.0f;
+                pool_.sensed_social_dist[i] = 1.0f;
+                pool_.sensed_kin_density[i] = 0.0f;
+                pool_.sensed_dom_diff[i] = 0.0f;
+                pool_.sensed_pack_target_ang[i] = 0.0f;
+                pool_.sensed_group_alarm[i] = 0.0f;
+                pool_.sensed_herd_align_dir[i] = Vec2{0.0f, 0.0f};
+            }
+
             // 3. 3D Eye directional vision cones with heightfield ridge & rock LOS occlusion.
-            pool_.vision[i] = compute_entity_vision(i, root_pos, q_i);
+            pool_.vision[i] = compute_entity_vision(i, root_pos, q_i, pool_.sensed_kin_density[i]);
 
             // 4. Linear GP Register-Based Bytecode VM execution (skipped when manual override is set).
             ActuatorState act = pool_.actuators[i];
@@ -1201,8 +1686,8 @@ void Simulation::phase1_parallel_compute() {
             const bool manual_ctrl = (ent_flags & kEntityFlagManualControl) != 0U;
             const ActuatorState& act = pool_.actuators[i];
             const float raw_drive = (std::abs(act.gait_drive) > 1e-6f || !manual_ctrl) ? act.gait_drive : act.thrust;
-            const float drive_cmd = clamp_finite(raw_drive, -1.0f, 1.0f);
-            const float turn_cmd = clamp_finite(act.turn, -1.0f, 1.0f);
+            float drive_cmd = clamp_finite(raw_drive, -1.0f, 1.0f);
+            float turn_cmd = clamp_finite(act.turn, -1.0f, 1.0f);
             const float pitch_jump_cmd = clamp_finite(act.pitch_jump, -1.0f, 1.0f);
             const float limb_act_cmd = clamp_finite(act.limb_action, -1.0f, 1.0f);
             const bool eff_dormant = (!is_spore) && act.want_dormant;
@@ -1210,6 +1695,49 @@ void Simulation::phase1_parallel_compute() {
             const BodyBlueprint& bp_i = pool_.blueprint[i];
             BodyState& body_i = pool_.body[i];
             const PhysiologyTraits& tr = pool_.traits[i];
+
+            // Hybrid social steering modulation (strictly skipped for manual-control entities and hazards).
+            if (config_.enable_social && !manual_ctrl && !is_spore && !eff_dormant &&
+                pool_.sensed_slope_fwd[i] < 0.45f) {
+                float social_turn = 0.0f;
+                float social_drive = 0.0f;
+
+                if (pool_.social_role[i] == SocialRole::Juvenile &&
+                    pool_.is_alive(pool_.family_parent[i]) &&
+                    pool_.sensed_social_dist[i] > 0.14f) {
+                    social_turn += 0.55f * std::clamp(pool_.sensed_social_ang[i] * 2.2f, -1.0f, 1.0f);
+                    if (drive_cmd < 0.55f) {
+                        social_drive += (0.55f - drive_cmd) * 0.65f;
+                    }
+                } else if (pool_.group_id[i] != 0U && tr.sociability >= 0.28f && act.social_cohesion > 0.10f) {
+                    const float coh = tr.sociability * std::clamp(act.social_cohesion, 0.0f, 1.0f);
+                    if (pool_.sensed_social_dist[i] > 0.35f) {
+                        social_turn += 0.38f * coh * std::clamp(pool_.sensed_social_ang[i] * 2.0f, -1.0f, 1.0f);
+                    }
+                    const Vec2 adir = pool_.sensed_herd_align_dir[i];
+                    if (adir.x * adir.x + adir.y * adir.y > 0.25f) {
+                        const float align_diff = wrap_angle(std::atan2(adir.y, adir.x) - yaw_i);
+                        social_turn += 0.22f * coh * std::clamp(align_diff, -1.0f, 1.0f);
+                    }
+                }
+
+                if (pool_.alarm_level[i] > 0.35f && tr.diet < 0.45f) {
+                    if (drive_cmd < 0.85f) {
+                        social_drive += (0.85f - drive_cmd) * 0.65f;
+                    }
+                }
+
+                if (tr.diet >= 0.55f && tr.pack_coordination >= 0.30f &&
+                    std::abs(pool_.sensed_pack_target_ang[i]) > 0.001f) {
+                    const float flank_sign = ((pool_.id[i] & 1ULL) != 0ULL) ? 1.0f : -1.0f;
+                    const float flank_off = (pool_.sensed_kin_density[i] > 0.0f) ? (flank_sign * 0.11f) : 0.0f;
+                    const float tgt_ang = std::clamp(pool_.sensed_pack_target_ang[i] + flank_off, -1.0f, 1.0f);
+                    social_turn += 0.40f * tr.pack_coordination * std::clamp(tgt_ang * 2.0f, -1.0f, 1.0f);
+                }
+
+                turn_cmd = std::clamp(turn_cmd + std::clamp(social_turn, -0.65f, 0.65f), -1.0f, 1.0f);
+                drive_cmd = std::clamp(drive_cmd + std::clamp(social_drive, -0.35f, 0.45f), -1.0f, 1.0f);
+            }
             const uint32_t bp_cnt_i = bp_i.count;
             const float m = pool_.mass[i];
             const float core_r = std::max(0.5f, segment_bounding_radius(bp_i.segments[0]));
@@ -1536,6 +2064,135 @@ void Simulation::phase1_parallel_compute() {
     });
 }
 
+bool Simulation::try_dominance_spar(
+    uint32_t a,
+    uint32_t b,
+    float nx_a_to_b,
+    float ny_a_to_b,
+    float nz_a_to_b,
+    float closing_speed
+) noexcept {
+    if (!config_.enable_social || !config_.enable_ecology) {
+        return false;
+    }
+    if (sparred_this_tick_[a] != 0U || sparred_this_tick_[b] != 0U) {
+        return false;
+    }
+    const uint8_t fa = pool_.flags[a];
+    const uint8_t fb = pool_.flags[b];
+    constexpr uint8_t kBlocked = kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore;
+    if ((fa & kBlocked) != 0U || (fb & kBlocked) != 0U) {
+        return false;
+    }
+    if (pool_.social_role[a] == SocialRole::Juvenile || pool_.social_role[b] == SocialRole::Juvenile) {
+        return false;
+    }
+    if (pool_.dominance_cooldown[a] != 0U || pool_.dominance_cooldown[b] != 0U) {
+        return false;
+    }
+    // Keep manual-control physics unit tests isolated unless explicitly opting into dominance_act.
+    const bool manual_a = (fa & kEntityFlagManualControl) != 0U;
+    const bool manual_b = (fb & kEntityFlagManualControl) != 0U;
+    if ((manual_a && pool_.actuators[a].dominance_act <= 0.40f) ||
+        (manual_b && pool_.actuators[b].dominance_act <= 0.40f)) {
+        return false;
+    }
+    const bool same_grp = (pool_.group_id[a] != 0U && pool_.group_id[a] == pool_.group_id[b]);
+    const bool same_sp = (pool_.species_id[a] == pool_.species_id[b]);
+    if (!same_grp && !same_sp) {
+        return false;
+    }
+    if (pool_.family_id[a] != 0U && pool_.family_id[a] == pool_.family_id[b]) {
+        return false;
+    }
+    if (pool_.hp[a] <= 0.50f * pool_.max_hp[a] || pool_.hp[b] <= 0.50f * pool_.max_hp[b]) {
+        return false;
+    }
+    const bool willing_a = (pool_.traits[a].dominance_drive >= 0.35f) || (pool_.actuators[a].dominance_act > 0.40f);
+    const bool willing_b = (pool_.traits[b].dominance_drive >= 0.35f) || (pool_.actuators[b].dominance_act > 0.40f);
+    if (!willing_a || !willing_b) {
+        return false;
+    }
+    const bool has_male = (pool_.sex[a] == BiologicalSex::Male || pool_.sex[b] == BiologicalSex::Male);
+    const bool non_dimorphic = (pool_.traits[a].sexual_dimorphism < 0.25f && pool_.traits[b].sexual_dimorphism < 0.25f);
+    if (!has_male && !non_dimorphic && !same_grp) {
+        return false;
+    }
+    const bool leadership_stakes =
+        (pool_.social_role[a] == SocialRole::Alpha || pool_.social_role[b] == SocialRole::Alpha) ||
+        (pool_.traits[a].dominance_drive >= 0.45f && pool_.traits[b].dominance_drive >= 0.45f) ||
+        (pool_.actuators[a].dominance_act > 0.40f && pool_.actuators[b].dominance_act > 0.40f);
+    if (!leadership_stakes) {
+        return false;
+    }
+
+    const float dom_a = compute_entity_dominance(a);
+    const float dom_b = compute_entity_dominance(b);
+    pool_.dominance_score[a] = dom_a;
+    pool_.dominance_score[b] = dom_b;
+
+    const float spk_a = static_cast<float>(pool_.body[a].type_counts[static_cast<uint8_t>(OrganType::Spike)]);
+    const float spk_b = static_cast<float>(pool_.body[b].type_counts[static_cast<uint8_t>(OrganType::Spike)]);
+    const float power_a = dom_a + closing_speed * 0.15f + 0.5f * spk_a;
+    const float power_b = dom_b + closing_speed * 0.15f + 0.5f * spk_b;
+
+    const uint32_t winner = (power_a > power_b || (power_a == power_b && pool_.id[a] < pool_.id[b])) ? a : b;
+    const uint32_t loser = (winner == a) ? b : a;
+
+    // Non-lethal ritualized spar damage (strictly keeps Core HP >= 35% of Core max HP).
+    const float base_spar_dmg = config_.spike_base_damage * config_.dominance_spar_damage_scale;
+    for (uint32_t ent : {a, b}) {
+        const float core_max = (pool_.blueprint[ent].count == 1U)
+            ? pool_.body[ent].total_max_hp
+            : segment_max_hp(pool_.blueprint[ent].segments[0]);
+        const float hp_floor = 0.35f * core_max;
+        const float dmg = (ent == loser) ? base_spar_dmg : (0.5f * base_spar_dmg);
+        if (pool_.body[ent].segment_hp[0] > hp_floor && dmg > 0.0f) {
+            pool_.body[ent].segment_hp[0] = std::max(hp_floor, pool_.body[ent].segment_hp[0] - dmg);
+            body_dirty_[ent] = 1U;
+        }
+    }
+
+    // Ritualized knockback separation impulse.
+    const float knock = 14.0f;
+    pool_.vx[a] -= nx_a_to_b * knock;
+    pool_.vy[a] -= ny_a_to_b * knock;
+    pool_.vz[a] -= nz_a_to_b * knock * 0.25f;
+    pool_.vx[b] += nx_a_to_b * knock;
+    pool_.vy[b] += ny_a_to_b * knock;
+    pool_.vz[b] += nz_a_to_b * knock * 0.25f;
+
+    pool_.dominance_elo[winner] = std::min(12.0f, pool_.dominance_elo[winner] + 2.5f);
+    ++pool_.dominance_wins[winner];
+    pool_.dominance_cooldown[winner] = std::max(1U, config_.dominance_cooldown_ticks / 2U);
+
+    pool_.dominance_elo[loser] = std::max(-4.0f, pool_.dominance_elo[loser] - 1.5f);
+    pool_.dominance_cooldown[loser] = std::max(1U, config_.dominance_cooldown_ticks);
+
+    pool_.dominance_score[winner] = compute_entity_dominance(winner);
+    pool_.dominance_score[loser] = compute_entity_dominance(loser);
+
+    // Immediate Alpha crown transfer if the reigning group Alpha was defeated.
+    if (same_grp && pool_.social_role[loser] == SocialRole::Alpha) {
+        pool_.social_role[winner] = SocialRole::Alpha;
+        pool_.social_role[loser] = (pool_.traits[loser].diet >= 0.55f && pool_.traits[loser].pack_coordination >= 0.35f)
+            ? SocialRole::Hunter
+            : SocialRole::Follower;
+        const EntityHandle win_h = pool_.handle_at(winner);
+        pool_.group_alpha[winner] = win_h;
+        pool_.group_alpha[loser] = win_h;
+    }
+
+    pool_.social_activity_flags[a] = static_cast<uint8_t>(pool_.social_activity_flags[a] | kSocialActivitySparring);
+    pool_.social_activity_flags[b] = static_cast<uint8_t>(pool_.social_activity_flags[b] | kSocialActivitySparring);
+    pool_.spar_partner[a] = pool_.handle_at(b);
+    pool_.spar_partner[b] = pool_.handle_at(a);
+    sparred_this_tick_[a] = 1U;
+    sparred_this_tick_[b] = 1U;
+    ++total_dominance_contests_;
+    return true;
+}
+
 void Simulation::apply_cell_combat(
     uint32_t attacker,
     uint8_t att_cell,
@@ -1564,6 +2221,21 @@ void Simulation::apply_cell_combat(
         return;
     }
 
+    // Kin & groupmate friendly-fire protection.
+    if (config_.enable_social) {
+        if (pool_.family_id[attacker] != 0U && pool_.family_id[attacker] == pool_.family_id[defender]) {
+            return;
+        }
+        if (pool_.resolve_dense(pool_.family_parent[attacker]) == defender ||
+            pool_.resolve_dense(pool_.family_parent[defender]) == attacker) {
+            return;
+        }
+        if (pool_.group_id[attacker] != 0U && pool_.group_id[attacker] == pool_.group_id[defender] &&
+            pool_.traits[attacker].sociability >= 0.28f) {
+            return;
+        }
+    }
+
     const SegmentGene& att_gene = pool_.blueprint[attacker].segments[att_cell];
     const SegmentGene& def_gene = pool_.blueprint[defender].segments[def_cell];
     const OrganSpec& def_spec = organ_spec(def_gene.type);
@@ -1575,6 +2247,80 @@ void Simulation::apply_cell_combat(
         ? (1.0f + 0.35f * clamp_finite(att_act.limb_action, 0.0f, 1.0f))
         : 1.0f;
 
+    // Pack hunting flanking synergy bonus for Spike & Mouth melee attacks.
+    float pack_dmg_mult = 1.0f;
+    if (config_.enable_social && (att_gene.type == OrganType::Spike || att_gene.type == OrganType::Mouth) &&
+        pool_.group_id[attacker] != 0U && att_tr.pack_coordination >= 0.30f &&
+        (def_flags & kEntityFlagSpore) == 0U) {
+        const uint32_t att_gid = pool_.group_id[attacker];
+        const float def_x = pool_.x[defender];
+        const float def_y = pool_.y[defender];
+        const float flank_r = 2.8f * (pool_.radius[defender] + pool_.radius[attacker]);
+        uint32_t extra_packmates = 0U;
+        bool has_rear_flank = false;
+        const float att_dir_len = std::hypot(nx_att_to_def, ny_att_to_def);
+        const float att_dx_n = (att_dir_len > 1e-5f) ? (nx_att_to_def / att_dir_len) : 1.0f;
+        const float att_dy_n = (att_dir_len > 1e-5f) ? (ny_att_to_def / att_dir_len) : 0.0f;
+
+        spatial_hash_.query_circle(
+            def_x, def_y, flank_r, pool_.x.data(), pool_.y.data(), pool_.radius.data(), true,
+            [&](uint32_t m, float dx, float dy, float dist_sq) {
+                if (m == attacker || m == defender) {
+                    return;
+                }
+                if (pool_.group_id[m] != att_gid || pool_.traits[m].pack_coordination < 0.30f) {
+                    return;
+                }
+                if ((pool_.flags[m] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) != 0U) {
+                    return;
+                }
+                const float lim = 2.8f * (pool_.radius[defender] + pool_.radius[m]);
+                if (dist_sq > lim * lim) {
+                    return;
+                }
+                ++extra_packmates;
+                const float d = std::sqrt(dist_sq);
+                if (d > 1e-4f) {
+                    // Vector from mate m -> defender is (-dx/d, -dy/d) since query dx = x[m] - def_x.
+                    const float mdx = -dx / d;
+                    const float mdy = -dy / d;
+                    if (mdx * att_dx_n + mdy * att_dy_n < -0.15f) {
+                        has_rear_flank = true;
+                    }
+                }
+            }
+        );
+
+        if (extra_packmates > 0U) {
+            const float raw_bonus =
+                static_cast<float>(extra_packmates) * config_.pack_flank_damage_bonus +
+                (has_rear_flank ? 0.10f : 0.0f);
+            pack_dmg_mult = 1.0f + std::min(config_.pack_flank_damage_cap, raw_bonus);
+            pack_hit_this_tick_[defender] = 1U;
+        }
+    }
+
+    auto on_melee_hit_social = [&]() noexcept {
+        if (!config_.enable_social) {
+            return;
+        }
+        pool_.alarm_level[defender] = 1.0f;
+        if (att_tr.diet >= 0.50f && att_tr.pack_coordination >= 0.30f && (def_flags & kEntityFlagSpore) == 0U) {
+            pool_.pack_target[attacker] = pool_.handle_at(defender);
+            pool_.pack_target_timer[attacker] = 180U;
+        }
+        // Parental defense: if a bonded juvenile is attacked, alert its parent and target the attacker.
+        if (pool_.social_role[defender] == SocialRole::Juvenile) {
+            const uint32_t p = pool_.resolve_dense(pool_.family_parent[defender]);
+            if (p != EntityHandle::kInvalidSlot && p != attacker && p != defender &&
+                (pool_.flags[p] & (kEntityFlagPendingDeath | kEntityFlagDormant | kEntityFlagSpore)) == 0U) {
+                pool_.alarm_level[p] = 1.0f;
+                pool_.pack_target[p] = pool_.handle_at(attacker);
+                pool_.pack_target_timer[p] = 120U;
+            }
+        }
+    };
+
     if (att_gene.type == OrganType::Spike) {
         const Quat q_att = Quat::from_euler_yxz(pool_.yaw[attacker], pool_.pitch[attacker], pool_.roll[attacker]);
         const Vec3 world_dir = (q_att * pool_.body[attacker].poses[att_cell].local_orient).forward().normalized({1.0f, 0.0f, 0.0f});
@@ -1585,18 +2331,19 @@ void Simulation::apply_cell_combat(
 
         const float mass_scale = std::sqrt(std::max(0.25f, pool_.mass[attacker]));
         const float raw_dmg = (config_.spike_base_damage + closing_speed * config_.spike_velocity_damage) *
-                              mass_scale * align * strike_boost * std::min(1.0f, dt * 12.0f + 0.25f);
+                              mass_scale * align * strike_boost * pack_dmg_mult * std::min(1.0f, dt * 12.0f + 0.25f);
         const float final_dmg = raw_dmg * dmg_mult;
         if (final_dmg > 0.0f) {
             pool_.body[defender].segment_hp[def_cell] =
                 std::max(0.0f, pool_.body[defender].segment_hp[def_cell] - final_dmg);
             body_dirty_[defender] = 1U;
+            on_melee_hit_social();
         }
     } else if (att_gene.type == OrganType::Mouth) {
         const float ingest = clamp_finite(att_act.ingest, 0.0f, 1.0f);
         if (ingest > 0.05f) {
             const float carn_eff = 0.20f + 0.80f * att_tr.diet;
-            const float raw_bite = config_.mouth_bite_rate * ingest * carn_eff * strike_boost * dt;
+            const float raw_bite = config_.mouth_bite_rate * ingest * carn_eff * strike_boost * pack_dmg_mult * dt;
             const float final_bite = raw_bite * dmg_mult;
             const float before_hp = pool_.body[defender].segment_hp[def_cell];
             const float dealt = std::min(before_hp, final_bite);
@@ -1607,6 +2354,7 @@ void Simulation::apply_cell_combat(
                     pool_.max_energy[attacker],
                     pool_.energy[attacker] + dealt * config_.mouth_bite_energy_gain * carn_eff
                 );
+                on_melee_hit_social();
             }
             // Defensive poison: biting a Venom segment poisons the attacker!
             if (def_gene.type == OrganType::Venom) {
@@ -1657,6 +2405,8 @@ void Simulation::phase2_ordered_commit() {
 
     std::fill(body_dirty_.begin(), body_dirty_.begin() + count, 0U);
     std::fill(mated_this_tick_.begin(), mated_this_tick_.begin() + count, 0U);
+    std::fill(sparred_this_tick_.begin(), sparred_this_tick_.begin() + count, 0U);
+    std::fill(pack_hit_this_tick_.begin(), pack_hit_this_tick_.begin() + count, 0U);
     std::fill(sep_dx_.begin(), sep_dx_.begin() + count, 0.0f);
     std::fill(sep_dy_.begin(), sep_dy_.begin() + count, 0.0f);
     std::fill(sep_dz_.begin(), sep_dz_.begin() + count, 0.0f);
@@ -1667,6 +2417,8 @@ void Simulation::phase2_ordered_commit() {
     for (uint32_t i = 0; i < count; ++i) {
         pool_.touched_rock[i] = 0U;
         pool_.touched_entity[i] = 0U;
+        pool_.social_activity_flags[i] = 0U;
+        pool_.spar_partner[i] = kInvalidHandle;
         if ((pool_.flags[i] & kEntityFlagSpore) == 0U) {
             if (pool_.actuators[i].want_dormant) {
                 pool_.flags[i] = static_cast<uint8_t>(pool_.flags[i] | kEntityFlagDormant);
@@ -1710,11 +2462,46 @@ void Simulation::phase2_ordered_commit() {
                     pool_.repro_cooldown[i] == 0U && pool_.repro_cooldown[j] == 0U &&
                     pool_.age_ticks[i] >= config_.repro_min_age_ticks &&
                     pool_.age_ticks[j] >= config_.repro_min_age_ticks &&
+                    (!config_.enable_social || are_sexes_compatible(pool_.sex[i], pool_.sex[j])) &&
                     (pool_.count() + pending_births_.size()) < pool_.capacity()) {
                     const float sex_scale = config_.sexual_energy_cost_scale;
                     // mating_preference [0..1] smoothly biases sexual energy readiness around neutral 0.50.
-                    const float sex_bias_i = 1.0f - 0.20f * (pool_.traits[i].mating_preference - 0.5f);
-                    const float sex_bias_j = 1.0f - 0.20f * (pool_.traits[j].mating_preference - 0.5f);
+                    float sex_bias_i = 1.0f - 0.20f * (pool_.traits[i].mating_preference - 0.5f);
+                    float sex_bias_j = 1.0f - 0.20f * (pool_.traits[j].mating_preference - 0.5f);
+                    bool alpha_mating_ok = true;
+                    if (config_.enable_social &&
+                        ((pool_.sex[i] == BiologicalSex::Female && pool_.sex[j] == BiologicalSex::Male) ||
+                         (pool_.sex[j] == BiologicalSex::Female && pool_.sex[i] == BiologicalSex::Male))) {
+                        const uint32_t fem = (pool_.sex[i] == BiologicalSex::Female) ? i : j;
+                        const uint32_t mal = (fem == i) ? j : i;
+                        float& mal_bias = (mal == i) ? sex_bias_i : sex_bias_j;
+                        if (pool_.group_id[fem] != 0U) {
+                            const uint32_t alpha_idx = pool_.resolve_dense(pool_.group_alpha[fem]);
+                            if (alpha_idx != EntityHandle::kInvalidSlot && alpha_idx < count &&
+                                pool_.sex[alpha_idx] == BiologicalSex::Male) {
+                                if (mal == alpha_idx) {
+                                    mal_bias *= 0.88f;
+                                } else {
+                                    const Vec2 dfa = shortest_delta_vec(
+                                        {pool_.x[fem], pool_.y[fem]},
+                                        {pool_.x[alpha_idx], pool_.y[alpha_idx]},
+                                        world_w, world_h, topo
+                                    );
+                                    const float dist_fa = std::hypot(dfa.x, dfa.y);
+                                    if (dist_fa <= config_.social_radius) {
+                                        const bool challenger_ok =
+                                            (pool_.dominance_score[mal] >= 0.70f * pool_.dominance_score[alpha_idx]) ||
+                                            (dist_fa > 0.65f * config_.social_radius);
+                                        if (!challenger_ok) {
+                                            alpha_mating_ok = false;
+                                        } else {
+                                            mal_bias *= 1.45f;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const float req_i = std::max(
                         config_.repro_min_energy * sex_scale * sex_bias_i,
                         pool_.max_energy[i] * pool_.traits[i].repro_energy_ratio * sex_scale * sex_bias_i
@@ -1723,7 +2510,7 @@ void Simulation::phase2_ordered_commit() {
                         config_.repro_min_energy * sex_scale * sex_bias_j,
                         pool_.max_energy[j] * pool_.traits[j].repro_energy_ratio * sex_scale * sex_bias_j
                     );
-                    if (pool_.energy[i] >= req_i && pool_.energy[j] >= req_j) {
+                    if (alpha_mating_ok && pool_.energy[i] >= req_i && pool_.energy[j] >= req_j) {
                         bool has_active_contact = false;
                         for (uint32_t m = k; m < group_end; ++m) {
                             if (pool_.body[i].is_segment_grown(slots[m].cell_a) &&
@@ -1852,6 +2639,34 @@ void Simulation::phase2_ordered_commit() {
                                             pb.desc.traits = child_g.traits;
                                             pb.desc.use_traits_color = true;
                                             pb.desc.parent_id = primary_is_i ? pool_.id[i] : pool_.id[j];
+                                            pb.desc.sex = (child_g.traits.sexual_dimorphism < 0.25f)
+                                                ? BiologicalSex::Hermaphrodite
+                                                : (mate_rng.chance(0.5f) ? BiologicalSex::Male : BiologicalSex::Female);
+                                            if (config_.enable_social) {
+                                                uint32_t care_p = EntityHandle::kInvalidSlot;
+                                                if (pool_.sex[i] == BiologicalSex::Female && pool_.traits[i].parental_care >= 0.25f) {
+                                                    care_p = i;
+                                                } else if (pool_.sex[j] == BiologicalSex::Female && pool_.traits[j].parental_care >= 0.25f) {
+                                                    care_p = j;
+                                                } else {
+                                                    const uint32_t p1 = primary_is_i ? i : j;
+                                                    const uint32_t p2 = primary_is_i ? j : i;
+                                                    if (pool_.traits[p1].parental_care >= 0.25f) {
+                                                        care_p = p1;
+                                                    } else if (pool_.traits[p2].parental_care >= 0.25f) {
+                                                        care_p = p2;
+                                                    }
+                                                }
+                                                if (care_p != EntityHandle::kInvalidSlot) {
+                                                    if (pool_.family_id[care_p] == 0U) {
+                                                        pool_.family_id[care_p] = static_cast<uint32_t>(pool_.id[care_p]);
+                                                    }
+                                                    pb.desc.family_id = pool_.family_id[care_p];
+                                                    pb.desc.family_parent = pool_.handle_at(care_p);
+                                                    pb.desc.group_id = pool_.group_id[care_p];
+                                                    pb.desc.social_role = SocialRole::Juvenile;
+                                                }
+                                            }
                                             const bool parent_auto =
                                                 (pool_.body[i].type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U) ||
                                                 (pool_.body[j].type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U);
@@ -1873,6 +2688,7 @@ void Simulation::phase2_ordered_commit() {
                 float best_nx = 0.0f;
                 float best_ny = 0.0f;
                 float best_nz = 0.0f;
+                bool sparred_pair = false;
 
                 const Quat q_ci = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
                 const Quat q_cj = Quat::from_euler_yxz(pool_.yaw[j], pool_.pitch[j], pool_.roll[j]);
@@ -1880,6 +2696,33 @@ void Simulation::phase2_ordered_commit() {
                 const Vec3 wi_fwd = q_ci.forward();
                 const Vec3 wj_right = q_cj.right();
                 const Vec3 wj_fwd = q_cj.forward();
+
+                if (!mated_pair && !latched_pair && config_.enable_social) {
+                    float max_cs = 0.0f;
+                    float spar_nx = slots[k].nx;
+                    float spar_ny = slots[k].ny;
+                    float spar_nz = slots[k].nz;
+                    bool has_valid_c = false;
+                    for (uint32_t m = k; m < group_end; ++m) {
+                        const CellContact& c = slots[m];
+                        if (!pool_.body[i].is_cell_grown(c.cell_a) || !pool_.body[j].is_cell_grown(c.cell_b)) {
+                            continue;
+                        }
+                        has_valid_c = true;
+                        const Vec3 n3{c.nx, c.ny, c.nz};
+                        const float rv_n = (Vec3{pool_.vx[j] - pool_.vx[i], pool_.vy[j] - pool_.vy[i], pool_.vz[j] - pool_.vz[i]}).dot(n3);
+                        const float cs = std::max(0.0f, -rv_n);
+                        if (cs >= max_cs) {
+                            max_cs = cs;
+                            spar_nx = c.nx;
+                            spar_ny = c.ny;
+                            spar_nz = c.nz;
+                        }
+                    }
+                    if (has_valid_c) {
+                        sparred_pair = try_dominance_spar(i, j, spar_nx, spar_ny, spar_nz, max_cs);
+                    }
+                }
 
                 for (uint32_t m = k; m < group_end; ++m) {
                     const CellContact& c = slots[m];
@@ -1951,8 +2794,8 @@ void Simulation::phase2_ordered_commit() {
                         }
                     }
 
-                    // Symmetric per-segment 3D combat & interaction resolution (skipped while mating).
-                    if (!mated_pair) {
+                    // Symmetric per-segment 3D combat & interaction resolution (skipped while mating or ritualized sparring).
+                    if (!mated_pair && !sparred_pair) {
                         apply_cell_combat(i, c.cell_a, j, c.cell_b, c.nx, c.ny, c.nz, closing_speed, dt);
                         apply_cell_combat(j, c.cell_b, i, c.cell_a, -c.nx, -c.ny, -c.nz, closing_speed, dt);
                     }
@@ -3114,6 +3957,18 @@ void Simulation::phase2_ordered_commit() {
                             pb.desc.traits = child_g.traits;
                             pb.desc.use_traits_color = true;
                             pb.desc.parent_id = pool_.id[i];
+                            pb.desc.sex = (child_g.traits.sexual_dimorphism < 0.25f)
+                                ? BiologicalSex::Hermaphrodite
+                                : (asex_rng.chance(0.5f) ? BiologicalSex::Male : BiologicalSex::Female);
+                            if (config_.enable_social && tr.parental_care >= 0.25f) {
+                                if (pool_.family_id[i] == 0U) {
+                                    pool_.family_id[i] = static_cast<uint32_t>(pool_.id[i]);
+                                }
+                                pb.desc.family_id = pool_.family_id[i];
+                                pb.desc.family_parent = pool_.handle_at(i);
+                                pb.desc.group_id = pool_.group_id[i];
+                                pb.desc.social_role = SocialRole::Juvenile;
+                            }
                             const bool parent_auto =
                                 (b.type_counts[static_cast<uint8_t>(OrganType::Photosynthesizer)] > 0U);
                             const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
@@ -3219,6 +4074,139 @@ void Simulation::phase2_ordered_commit() {
             }
         }
 
+        // Social timers, alarm propagation, pack target broadcast & strictly matter-conserving parental care.
+        if (config_.enable_social) {
+            if (sparred_this_tick_[i] == 0U && pool_.dominance_cooldown[i] > 0U) {
+                --pool_.dominance_cooldown[i];
+            }
+            if (pool_.pack_target_timer[i] > 0U) {
+                --pool_.pack_target_timer[i];
+                if (pool_.pack_target_timer[i] == 0U) {
+                    pool_.pack_target[i] = kInvalidHandle;
+                }
+            }
+            if (pool_.dominance_elo[i] != 0.0f) {
+                pool_.dominance_elo[i] *= std::exp(-0.02f * dt);
+                if (std::abs(pool_.dominance_elo[i]) < 1e-4f) {
+                    pool_.dominance_elo[i] = 0.0f;
+                }
+            }
+
+            // Alarm decay, herd alarm pickup, and visual predator threat spike.
+            float al = pool_.alarm_level[i] * std::exp(-0.45f * dt);
+            al = std::max(al, pool_.sensed_group_alarm[i] * 0.80f);
+            if (!is_spore && !dormant) {
+                if (act.social_signal > 0.55f && tr.diet < 0.50f) {
+                    al = std::max(al, 0.75f);
+                }
+                const VisionReading& vis_i = pool_.vision[i];
+                if (vis_i.target_class == VisionTargetClass::Creature &&
+                    vis_i.social_rel == VisionSocialRelation::PreyOrThreat &&
+                    vis_i.target_dense < count) {
+                    if (tr.diet < 0.45f && pool_.traits[vis_i.target_dense].diet > 0.65f) {
+                        al = 1.0f;
+                    }
+                    if (tr.diet >= 0.50f && tr.pack_coordination >= 0.30f &&
+                        (!pool_.is_alive(pool_.pack_target[i]) || pool_.pack_target_timer[i] < 60U)) {
+                        pool_.pack_target[i] = pool_.handle_at(vis_i.target_dense);
+                        pool_.pack_target_timer[i] = 120U;
+                    }
+                }
+            }
+            pool_.alarm_level[i] = (al < 1e-4f) ? 0.0f : std::min(1.0f, al);
+
+            // Propagate Alpha's pack target to nearby coordinating packmates.
+            if (!is_spore && !dormant && pool_.group_id[i] != 0U &&
+                tr.pack_coordination >= 0.30f && !pool_.is_alive(pool_.pack_target[i])) {
+                const uint32_t alpha_idx = pool_.resolve_dense(pool_.group_alpha[i]);
+                if (alpha_idx != EntityHandle::kInvalidSlot && alpha_idx < count &&
+                    alpha_idx != i && pool_.is_alive(pool_.pack_target[alpha_idx])) {
+                    const Vec2 da = shortest_delta_vec(
+                        {pool_.x[i], pool_.y[i]}, {pool_.x[alpha_idx], pool_.y[alpha_idx]},
+                        world_w, world_h, topo
+                    );
+                    const float lim = 1.4f * config_.social_radius;
+                    if (da.length_sq() <= lim * lim) {
+                        pool_.pack_target[i] = pool_.pack_target[alpha_idx];
+                        pool_.pack_target_timer[i] = std::min(pool_.pack_target_timer[alpha_idx], 120U);
+                    }
+                }
+            }
+
+            // Parental provisioning (strictly matter-conserving) & juvenile maturation.
+            if (pool_.social_role[i] == SocialRole::Juvenile) {
+                const bool matured =
+                    (pool_.age_ticks[i] >= config_.juvenile_bond_max_age_ticks) ||
+                    (b.grown_count >= bp.count && pool_.age_ticks[i] >= config_.repro_min_age_ticks);
+                if (matured) {
+                    pool_.social_role[i] = (pool_.group_id[i] != 0U)
+                        ? ((tr.diet >= 0.55f && tr.pack_coordination >= 0.35f) ? SocialRole::Hunter : SocialRole::Follower)
+                        : SocialRole::Solitary;
+                    pool_.family_parent[i] = kInvalidHandle;
+                } else {
+                    const uint32_t p = pool_.resolve_dense(pool_.family_parent[i]);
+                    if (p == EntityHandle::kInvalidSlot || p == i || p >= count ||
+                        (pool_.flags[p] & kEntityFlagPendingDeath) != 0U) {
+                        pool_.family_parent[i] = kInvalidHandle;
+                    } else if (config_.enable_ecology && !is_spore && !dormant &&
+                               (pool_.flags[p] & (kEntityFlagDormant | kEntityFlagSpore)) == 0U) {
+                        const Vec2 dp = shortest_delta_vec(
+                            {pool_.x[i], pool_.y[i]}, {pool_.x[p], pool_.y[p]},
+                            world_w, world_h, topo
+                        );
+                        const float feed_lim = 3.8f * (pool_.radius[p] + pool_.radius[i]);
+                        if (dp.length_sq() <= feed_lim * feed_lim) {
+                            const bool parent_willing =
+                                (pool_.traits[p].parental_care >= 0.28f) ||
+                                (pool_.actuators[p].share_care > 0.35f);
+                            const bool parent_has_surplus = (pool_.energy[p] > 0.52f * pool_.max_energy[p]);
+                            const bool juv_needs_e = (pool_.energy[i] < 0.72f * pool_.max_energy[i]);
+                            const bool juv_needs_b =
+                                (pool_.biomass[i] < b.living_biomass + 0.50f) &&
+                                (pool_.biomass[i] < b.max_biomass);
+                            if (parent_willing && parent_has_surplus && (juv_needs_e || juv_needs_b)) {
+                                float dE = 0.0f;
+                                if (juv_needs_e) {
+                                    const float parent_sur_e = std::max(0.0f, pool_.energy[p] - 0.48f * pool_.max_energy[p]);
+                                    const float juv_need_e = std::max(0.0f, 0.80f * pool_.max_energy[i] - pool_.energy[i]);
+                                    dE = std::min({
+                                        config_.parental_feed_rate * (0.5f + pool_.traits[p].parental_care) * dt,
+                                        parent_sur_e,
+                                        juv_need_e
+                                    });
+                                }
+                                float dB = 0.0f;
+                                if (juv_needs_b) {
+                                    const float parent_sur_b = std::max(0.0f, pool_.biomass[p] - pool_.body[p].living_biomass);
+                                    const float juv_room_b = std::max(
+                                        0.0f,
+                                        std::min(b.max_biomass, b.living_biomass + 0.55f) - pool_.biomass[i]
+                                    );
+                                    dB = std::min({config_.parental_biomass_feed_rate * dt, parent_sur_b, juv_room_b});
+                                }
+                                if (dE > 1e-6f || dB > 1e-6f) {
+                                    pool_.energy[p] -= dE;
+                                    pool_.energy[i] = std::min(pool_.max_energy[i], pool_.energy[i] + dE * 0.95f);
+                                    // Exact zero-drift closed-system biomass transfer:
+                                    pool_.biomass[p] -= dB;
+                                    pool_.biomass[i] += dB;
+                                    if ((pool_.social_activity_flags[p] & kSocialActivityFeeding) == 0U) {
+                                        ++total_parental_feeds_;
+                                    }
+                                    pool_.social_activity_flags[p] = static_cast<uint8_t>(
+                                        pool_.social_activity_flags[p] | kSocialActivityFeeding
+                                    );
+                                    pool_.social_activity_flags[i] = static_cast<uint8_t>(
+                                        pool_.social_activity_flags[i] | kSocialActivityFeeding
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Death check: Core destroyed or starved.
         if (pool_.energy[i] <= 0.0f || b.segment_hp[0] <= 0.0f || pool_.hp[i] <= 0.0f) {
             pool_.flags[i] = static_cast<uint8_t>(pool_.flags[i] | kEntityFlagPendingDeath);
@@ -3238,6 +4226,9 @@ void Simulation::phase2_ordered_commit() {
     for (uint32_t rev = count; rev > 0U; --rev) {
         const uint32_t i = rev - 1U;
         if ((pool_.flags[i] & kEntityFlagPendingDeath) != 0U) {
+            if (pack_hit_this_tick_[i] != 0U) {
+                ++total_pack_kills_;
+            }
             if (pool_.biomass[i] > 0.0f) {
                 (void)fields_.deposit_detritus(pool_.x[i], pool_.y[i], pool_.biomass[i]);
             }
@@ -3272,6 +4263,7 @@ void Simulation::phase2_ordered_commit() {
                     pool_.z[idx] = terr_z + clearance;
                 }
                 sync_entity_poses(idx);
+                pool_.dominance_score[idx] = compute_entity_dominance(idx);
 
                 const Genome child_g = extract_genome(idx);
                 const uint32_t assigned_sid = phylogeny_.classify_offspring(
@@ -3294,6 +4286,325 @@ void Simulation::phase2_ordered_commit() {
         } else if (pb.desc.biomass > 0.0f) {
             // Defensive fallback: return offspring biomass to detritus if pool unexpectedly full.
             (void)fields_.deposit_detritus(pb.desc.x, pb.desc.y, pb.desc.biomass);
+        }
+    }
+}
+
+void Simulation::update_social_groups() noexcept {
+    const uint32_t count = pool_.count();
+    if (count == 0U || !config_.enable_social) {
+        return;
+    }
+
+    // 1. Refresh dominance scores for all living entities and build canonical ascending entity-ID order.
+    social_id_order_.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        pool_.dominance_score[i] = compute_entity_dominance(i);
+        social_id_order_[i] = i;
+    }
+    std::sort(social_id_order_.begin(), social_id_order_.end(), [&](uint32_t a, uint32_t b) noexcept {
+        return pool_.id[a] < pool_.id[b];
+    });
+
+    // Helper: collect sorted unique active group IDs and their sizes into pre-allocated scratch buffers.
+    auto rebuild_group_size_table = [&]() noexcept {
+        social_group_ids_.clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t g = pool_.group_id[i];
+            if (g != 0U) {
+                social_group_ids_.push_back(g);
+            }
+        }
+        std::sort(social_group_ids_.begin(), social_group_ids_.end());
+        social_group_ids_.erase(
+            std::unique(social_group_ids_.begin(), social_group_ids_.end()),
+            social_group_ids_.end()
+        );
+        const size_t ng = social_group_ids_.size();
+        social_group_sizes_.assign(ng, 0U);
+        social_group_alpha_dom_.assign(ng, -1.0f);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t g = pool_.group_id[i];
+            if (g == 0U) {
+                continue;
+            }
+            const auto it = std::lower_bound(social_group_ids_.begin(), social_group_ids_.end(), g);
+            if (it != social_group_ids_.end() && *it == g) {
+                const size_t idx = static_cast<size_t>(it - social_group_ids_.begin());
+                ++social_group_sizes_[idx];
+                if (pool_.dominance_score[i] > social_group_alpha_dom_[idx]) {
+                    social_group_alpha_dom_[idx] = pool_.dominance_score[i];
+                }
+            }
+        }
+    };
+
+    auto find_group_slot = [&](uint32_t gid) noexcept -> size_t {
+        if (gid == 0U) {
+            return social_group_ids_.size();
+        }
+        const auto it = std::lower_bound(social_group_ids_.begin(), social_group_ids_.end(), gid);
+        if (it != social_group_ids_.end() && *it == gid) {
+            return static_cast<size_t>(it - social_group_ids_.begin());
+        }
+        return social_group_ids_.size();
+    };
+
+    rebuild_group_size_table();
+
+    const float social_r = config_.social_radius;
+    const float social_r_sq = social_r * social_r;
+    const float keep_r = 1.25f * social_r;
+    const float keep_r_sq = keep_r * keep_r;
+    const uint32_t max_grp = std::max(2U, config_.max_group_size);
+    const uint32_t step_inc = std::max(1U, config_.social_update_interval_ticks);
+    const float* xs = pool_.x.data();
+    const float* ys = pool_.y.data();
+    const float* radii = pool_.radius.data();
+
+    // 2. Canonical-order group join, split, and isolation dissolution.
+    for (uint32_t ord = 0; ord < count; ++ord) {
+        const uint32_t i = social_id_order_[ord];
+        const uint8_t fl = pool_.flags[i];
+        const bool ineligible =
+            ((fl & (kEntityFlagSpore | kEntityFlagDormant | kEntityFlagPendingDeath)) != 0U) ||
+            (pool_.traits[i].sociability < 0.28f);
+        if (ineligible) {
+            if (pool_.social_role[i] != SocialRole::Juvenile) {
+                const uint32_t old_g = pool_.group_id[i];
+                if (old_g != 0U) {
+                    const size_t slot = find_group_slot(old_g);
+                    if (slot < social_group_sizes_.size() && social_group_sizes_[slot] > 0U) {
+                        --social_group_sizes_[slot];
+                    }
+                }
+                pool_.group_id[i] = 0U;
+                pool_.group_alpha[i] = kInvalidHandle;
+                pool_.group_size_cached[i] = 0U;
+                pool_.social_role[i] = SocialRole::Solitary;
+                pool_.isolation_ticks[i] = 0U;
+            }
+            continue;
+        }
+
+        // Preserve isolation for manual-control entities unless explicitly pre-assigned a group.
+        if ((fl & kEntityFlagManualControl) != 0U && pool_.group_id[i] == 0U) {
+            continue;
+        }
+
+        // Bonded juveniles inherit their living parent's group automatically.
+        if (pool_.social_role[i] == SocialRole::Juvenile) {
+            const uint32_t p = pool_.resolve_dense(pool_.family_parent[i]);
+            if (p != EntityHandle::kInvalidSlot && p < count && pool_.group_id[p] != 0U) {
+                const uint32_t old_g = pool_.group_id[i];
+                const uint32_t new_g = pool_.group_id[p];
+                if (old_g != new_g) {
+                    if (old_g != 0U) {
+                        const size_t os = find_group_slot(old_g);
+                        if (os < social_group_sizes_.size() && social_group_sizes_[os] > 0U) {
+                            --social_group_sizes_[os];
+                        }
+                    }
+                    pool_.group_id[i] = new_g;
+                    const size_t ns = find_group_slot(new_g);
+                    if (ns < social_group_sizes_.size()) {
+                        ++social_group_sizes_[ns];
+                    }
+                }
+                pool_.isolation_ticks[i] = 0U;
+                continue;
+            }
+        }
+
+        const uint32_t my_gid = pool_.group_id[i];
+        const uint32_t my_sid = pool_.species_id[i];
+        bool near_my_group = false;
+        uint32_t best_join_gid = 0U;
+        float best_join_dom = -1.0f;
+        uint32_t best_solo = EntityHandle::kInvalidSlot;
+        float best_solo_dist_sq = std::numeric_limits<float>::infinity();
+
+        if (social_r > 0.0f) {
+            spatial_hash_.query_circle(
+                xs[i], ys[i], keep_r, xs, ys, radii, true,
+                [&](uint32_t j, float /*dx*/, float /*dy*/, float dist_sq) {
+                    if (j == i || j >= count) {
+                        return;
+                    }
+                    if (pool_.species_id[j] != my_sid || pool_.traits[j].sociability < 0.28f) {
+                        return;
+                    }
+                    if ((pool_.flags[j] & (kEntityFlagSpore | kEntityFlagDormant | kEntityFlagPendingDeath)) != 0U) {
+                        return;
+                    }
+                    if ((pool_.flags[j] & kEntityFlagManualControl) != 0U && pool_.group_id[j] == 0U) {
+                        return;
+                    }
+                    const uint32_t j_gid = pool_.group_id[j];
+                    if (my_gid != 0U && j_gid == my_gid && dist_sq <= keep_r_sq) {
+                        near_my_group = true;
+                    }
+                    if (dist_sq > social_r_sq) {
+                        return;
+                    }
+                    if (j_gid != 0U && j_gid != my_gid) {
+                        const size_t slot = find_group_slot(j_gid);
+                        if (slot < social_group_sizes_.size() && social_group_sizes_[slot] < max_grp) {
+                            const float gdom = social_group_alpha_dom_[slot];
+                            if (gdom > best_join_dom ||
+                                (gdom == best_join_dom && (best_join_gid == 0U || j_gid < best_join_gid))) {
+                                best_join_dom = gdom;
+                                best_join_gid = j_gid;
+                            }
+                        }
+                    } else if (j_gid == 0U) {
+                        if (dist_sq < best_solo_dist_sq ||
+                            (dist_sq == best_solo_dist_sq &&
+                             (best_solo == EntityHandle::kInvalidSlot || pool_.id[j] < pool_.id[best_solo]))) {
+                            best_solo_dist_sq = dist_sq;
+                            best_solo = j;
+                        }
+                    }
+                }
+            );
+        }
+
+        if (my_gid != 0U) {
+            const size_t my_slot = find_group_slot(my_gid);
+            const uint32_t my_sz = (my_slot < social_group_sizes_.size()) ? social_group_sizes_[my_slot] : 0U;
+            if (near_my_group && my_sz >= 2U) {
+                pool_.isolation_ticks[i] = 0U;
+            } else {
+                const uint32_t iso = std::min<uint32_t>(65000U, static_cast<uint32_t>(pool_.isolation_ticks[i]) + step_inc);
+                pool_.isolation_ticks[i] = static_cast<uint16_t>(iso);
+                const uint32_t dissolve_lim = (my_sz <= 1U) ? 60U : 120U;
+                if (iso >= dissolve_lim) {
+                    if (my_slot < social_group_sizes_.size() && social_group_sizes_[my_slot] > 0U) {
+                        --social_group_sizes_[my_slot];
+                    }
+                    pool_.group_id[i] = 0U;
+                    pool_.isolation_ticks[i] = 0U;
+                }
+            }
+        }
+
+        if (pool_.group_id[i] == 0U) {
+            if (best_join_gid != 0U) {
+                const size_t slot = find_group_slot(best_join_gid);
+                if (slot < social_group_sizes_.size() && social_group_sizes_[slot] < max_grp) {
+                    pool_.group_id[i] = best_join_gid;
+                    ++social_group_sizes_[slot];
+                    if (pool_.dominance_score[i] > social_group_alpha_dom_[slot]) {
+                        social_group_alpha_dom_[slot] = pool_.dominance_score[i];
+                    }
+                    pool_.isolation_ticks[i] = 0U;
+                }
+            } else if (best_solo != EntityHandle::kInvalidSlot && pool_.group_id[best_solo] == 0U) {
+                if (next_group_id_ == 0U) {
+                    next_group_id_ = 1U;
+                }
+                const uint32_t new_gid = next_group_id_++;
+                if (next_group_id_ == 0U) {
+                    next_group_id_ = 1U;
+                }
+                pool_.group_id[i] = new_gid;
+                pool_.group_id[best_solo] = new_gid;
+                pool_.isolation_ticks[i] = 0U;
+                pool_.isolation_ticks[best_solo] = 0U;
+                // Keep social_group_ids_ sorted (if next_group_id_ ever wrapped, insert cleanly).
+                if (social_group_ids_.empty() || new_gid > social_group_ids_.back()) {
+                    social_group_ids_.push_back(new_gid);
+                    social_group_sizes_.push_back(2U);
+                    social_group_alpha_dom_.push_back(
+                        std::max(pool_.dominance_score[i], pool_.dominance_score[best_solo])
+                    );
+                } else {
+                    rebuild_group_size_table();
+                }
+            }
+        }
+    }
+
+    // 3. Recompute final group tables & elect deterministic Alpha per active group.
+    rebuild_group_size_table();
+    const size_t ng = social_group_ids_.size();
+    social_group_dim_sum_.assign(ng, 0.0f);
+    social_group_has_male_.assign(ng, 0U);
+    social_group_alpha_dense_.assign(ng, EntityHandle::kInvalidSlot);
+    social_group_alpha_dom_.assign(ng, -1.0f);
+
+    // Pass A: aggregate sexual_dimorphism and check mature male presence.
+    for (uint32_t ord = 0; ord < count; ++ord) {
+        const uint32_t i = social_id_order_[ord];
+        const uint32_t g = pool_.group_id[i];
+        if (g == 0U) {
+            continue;
+        }
+        const size_t slot = find_group_slot(g);
+        if (slot >= ng) {
+            continue;
+        }
+        social_group_dim_sum_[slot] += pool_.traits[i].sexual_dimorphism;
+        if (pool_.social_role[i] != SocialRole::Juvenile &&
+            pool_.sex[i] == BiologicalSex::Male &&
+            pool_.traits[i].dominance_drive >= 0.25f) {
+            social_group_has_male_[slot] = 1U;
+        }
+    }
+
+    // Pass B: elect single Alpha per group (size >= 2), tie-broken by lowest entity ID (canonical order).
+    for (uint32_t ord = 0; ord < count; ++ord) {
+        const uint32_t i = social_id_order_[ord];
+        const uint32_t g = pool_.group_id[i];
+        if (g == 0U || pool_.social_role[i] == SocialRole::Juvenile ||
+            pool_.traits[i].dominance_drive < 0.25f) {
+            continue;
+        }
+        const size_t slot = find_group_slot(g);
+        if (slot >= ng || social_group_sizes_[slot] < 2U) {
+            continue;
+        }
+        const float mean_dim = social_group_dim_sum_[slot] / static_cast<float>(social_group_sizes_[slot]);
+        if (mean_dim >= 0.40f && social_group_has_male_[slot] != 0U && pool_.sex[i] != BiologicalSex::Male) {
+            continue;
+        }
+        const float dom = pool_.dominance_score[i];
+        if (social_group_alpha_dense_[slot] == EntityHandle::kInvalidSlot || dom > social_group_alpha_dom_[slot]) {
+            social_group_alpha_dense_[slot] = i;
+            social_group_alpha_dom_[slot] = dom;
+        }
+    }
+
+    // Pass C: assign roles, cached group sizes, and group_alpha handles.
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t g = pool_.group_id[i];
+        if (g == 0U) {
+            pool_.group_alpha[i] = kInvalidHandle;
+            pool_.group_size_cached[i] = 0U;
+            if (pool_.social_role[i] != SocialRole::Juvenile) {
+                pool_.social_role[i] = SocialRole::Solitary;
+            }
+            continue;
+        }
+        const size_t slot = find_group_slot(g);
+        if (slot >= ng) {
+            pool_.group_alpha[i] = kInvalidHandle;
+            pool_.group_size_cached[i] = 0U;
+            continue;
+        }
+        const uint32_t gsz = social_group_sizes_[slot];
+        pool_.group_size_cached[i] = static_cast<uint16_t>(std::min<uint32_t>(gsz, 65535U));
+        const uint32_t alpha_d = social_group_alpha_dense_[slot];
+        pool_.group_alpha[i] = (alpha_d != EntityHandle::kInvalidSlot) ? pool_.handle_at(alpha_d) : kInvalidHandle;
+        if (pool_.social_role[i] == SocialRole::Juvenile) {
+            continue;
+        }
+        if (alpha_d == i && gsz >= 2U) {
+            pool_.social_role[i] = SocialRole::Alpha;
+        } else if (pool_.traits[i].diet >= 0.55f && pool_.traits[i].pack_coordination >= 0.35f) {
+            pool_.social_role[i] = SocialRole::Hunter;
+        } else {
+            pool_.social_role[i] = SocialRole::Follower;
         }
     }
 }
@@ -3462,6 +4773,9 @@ SimStats Simulation::compute_stats() const noexcept {
     stats.total_mutations = total_mutations_;
     stats.total_cells_grown = total_cells_grown_;
     stats.total_cells_severed = total_cells_severed_;
+    stats.total_dominance_contests = total_dominance_contests_;
+    stats.total_pack_kills = total_pack_kills_;
+    stats.total_parental_feeds = total_parental_feeds_;
 
     const MatterSummary matter = fields_.compute_matter_summary();
     stats.dissolved_nutrient = matter.dissolved_nutrient;
@@ -3479,6 +4793,13 @@ SimStats Simulation::compute_stats() const noexcept {
     double oxy_sum = 0.0;
     double hyd_sum = 0.0;
     double aq_terr_sum = 0.0;
+    double soc_sum = 0.0;
+    double dom_sum = 0.0;
+    double care_sum = 0.0;
+    double pack_sum = 0.0;
+    double dim_sum = 0.0;
+    std::vector<uint32_t> seen_groups;
+    seen_groups.reserve(pool_.count());
     for (uint32_t i = 0; i < pool_.count(); ++i) {
         entity_bio += static_cast<double>(pool_.biomass[i]);
         energy_sum += static_cast<double>(pool_.energy[i]);
@@ -3492,6 +4813,28 @@ SimStats Simulation::compute_stats() const noexcept {
         oxy_sum += static_cast<double>(pool_.oxygen[i]);
         hyd_sum += static_cast<double>(pool_.hydration[i]);
         aq_terr_sum += static_cast<double>(tr.aquatic_terrestrial);
+        soc_sum += static_cast<double>(tr.sociability);
+        dom_sum += static_cast<double>(tr.dominance_drive);
+        care_sum += static_cast<double>(tr.parental_care);
+        pack_sum += static_cast<double>(tr.pack_coordination);
+        dim_sum += static_cast<double>(tr.sexual_dimorphism);
+
+        if (pool_.group_id[i] != 0U && pool_.group_size_cached[i] >= 2U) {
+            ++stats.grouped_entities;
+            seen_groups.push_back(pool_.group_id[i]);
+        }
+        if (pool_.social_role[i] == SocialRole::Alpha) {
+            ++stats.alpha_entities;
+        } else if (pool_.social_role[i] == SocialRole::Juvenile && pool_.is_alive(pool_.family_parent[i])) {
+            ++stats.bonded_juveniles;
+        }
+        if (pool_.sex[i] == BiologicalSex::Male) {
+            ++stats.sex_male;
+        } else if (pool_.sex[i] == BiologicalSex::Female) {
+            ++stats.sex_female;
+        } else {
+            ++stats.sex_hermaphrodite;
+        }
         if (tr.aquatic_terrestrial < 0.35f) {
             ++stats.habitat_aquatic;
         } else if (tr.aquatic_terrestrial <= 0.65f) {
@@ -3548,6 +4891,11 @@ SimStats Simulation::compute_stats() const noexcept {
 
     stats.entity_biomass = entity_bio;
     stats.total_matter = matter.total() + entity_bio;
+    if (!seen_groups.empty()) {
+        std::sort(seen_groups.begin(), seen_groups.end());
+        seen_groups.erase(std::unique(seen_groups.begin(), seen_groups.end()), seen_groups.end());
+        stats.active_groups = static_cast<uint32_t>(seen_groups.size());
+    }
     if (pool_.count() > 0U) {
         const double inv_n = 1.0 / static_cast<double>(pool_.count());
         stats.mean_energy = energy_sum * inv_n;
@@ -3561,6 +4909,11 @@ SimStats Simulation::compute_stats() const noexcept {
         stats.mean_oxygen = oxy_sum * inv_n;
         stats.mean_hydration = hyd_sum * inv_n;
         stats.mean_aquatic_terrestrial = aq_terr_sum * inv_n;
+        stats.mean_sociability = soc_sum * inv_n;
+        stats.mean_dominance_drive = dom_sum * inv_n;
+        stats.mean_parental_care = care_sum * inv_n;
+        stats.mean_pack_coordination = pack_sum * inv_n;
+        stats.mean_sexual_dimorphism = dim_sum * inv_n;
     }
     stats.global_sunlight = fields_.cycle_state().global_sunlight;
     stats.global_temp_offset = fields_.cycle_state().global_temp_offset;
@@ -3733,6 +5086,9 @@ void Simulation::apply_live_climate(const LiveClimateUpdate& upd) {
     }
     if (upd.has_enable_reproduction) {
         config_.enable_reproduction = upd.enable_reproduction;
+    }
+    if (upd.has_enable_social) {
+        config_.enable_social = upd.enable_social;
     }
     fields_.sync_live_config(config_, tick_);
 }
@@ -4087,6 +5443,9 @@ EntityHandle Simulation::spawn_archetype_at(uint32_t archetype_idx, float wx, fl
     desc.traits = g.traits;
     desc.use_traits_color = true;
     desc.initial_energy_ratio = 0.70f;
+    desc.sex = (g.traits.sexual_dimorphism < 0.25f)
+        ? BiologicalSex::Hermaphrodite
+        : (rng.chance(0.5f) ? BiologicalSex::Male : BiologicalSex::Female);
 
     const EntityHandle h = spawn_entity(desc);
     if (h.is_valid()) {
@@ -4131,6 +5490,9 @@ EntityHandle Simulation::spawn_genome_at(
     desc.traits = g.traits;
     desc.use_traits_color = true;
     desc.initial_energy_ratio = 0.72f;
+    desc.sex = (g.traits.sexual_dimorphism < 0.25f)
+        ? BiologicalSex::Hermaphrodite
+        : (((pool_.next_id() & 1ULL) == 0ULL) ? BiologicalSex::Male : BiologicalSex::Female);
 
     const EntityHandle h = spawn_entity(desc);
     if (h.is_valid()) {
@@ -4151,6 +5513,10 @@ uint64_t Simulation::compute_state_hash() const noexcept {
     hasher.mix_u64(total_mutations_);
     hasher.mix_u64(total_cells_grown_);
     hasher.mix_u64(total_cells_severed_);
+    hasher.mix_u32(next_group_id_);
+    hasher.mix_u64(total_dominance_contests_);
+    hasher.mix_u64(total_pack_kills_);
+    hasher.mix_u64(total_parental_feeds_);
     hasher.mix_u32(pool_.count());
 
     for (uint32_t i = 0; i < pool_.count(); ++i) {
@@ -4196,6 +5562,28 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_f32(pool_.color_r[i]);
         hasher.mix_f32(pool_.color_g[i]);
         hasher.mix_f32(pool_.color_b[i]);
+
+        hasher.mix_u8(static_cast<uint8_t>(pool_.sex[i]));
+        hasher.mix_u32(pool_.group_id[i]);
+        hasher.mix_u32(pool_.family_id[i]);
+        hasher.mix_u8(static_cast<uint8_t>(pool_.social_role[i]));
+        hasher.mix_f32(pool_.dominance_score[i]);
+        hasher.mix_f32(pool_.dominance_elo[i]);
+        hasher.mix_u32(pool_.dominance_wins[i]);
+        hasher.mix_u32(pool_.dominance_cooldown[i]);
+        hasher.mix_u32(pool_.group_alpha[i].slot);
+        hasher.mix_u32(pool_.group_alpha[i].generation);
+        hasher.mix_u32(pool_.family_parent[i].slot);
+        hasher.mix_u32(pool_.family_parent[i].generation);
+        hasher.mix_u32(pool_.pack_target[i].slot);
+        hasher.mix_u32(pool_.pack_target[i].generation);
+        hasher.mix_u32(pool_.pack_target_timer[i]);
+        hasher.mix_f32(pool_.alarm_level[i]);
+        hasher.mix_u32(pool_.isolation_ticks[i]);
+        hasher.mix_u32(pool_.group_size_cached[i]);
+        hasher.mix_u8(pool_.social_activity_flags[i]);
+        hasher.mix_u32(pool_.spar_partner[i].slot);
+        hasher.mix_u32(pool_.spar_partner[i].generation);
 
         const BodyState& b = pool_.body[i];
         hasher.mix_u32(b.grown_mask);

@@ -80,7 +80,7 @@ constexpr std::array<const char*, kGpOpcodeCount> kOpcodeNames = {{
 }};
 
 constexpr std::array<const char*, kGpTotalRegs> kRegNames = {{
-    // Sensors [0..31]
+    // Sensors [0..39]
     "S_ENERGY", "S_HP", "S_OXYGEN", "S_HYDRATION",
     "S_TOXIN", "S_SUN", "S_TEMP_DIFF", "S_NUTRIENT",
     "S_PLANT", "S_DETRITUS", "S_WATER_DEPTH", "S_SLOPE_FWD",
@@ -89,14 +89,17 @@ constexpr std::array<const char*, kGpTotalRegs> kRegNames = {{
     "S_P1_LAT", "S_VIS_DIST", "S_VIS_ANG", "S_VIS_PITCH",
     "S_VIS_R", "S_VIS_G", "S_VIS_B", "S_VIS_CLASS",
     "S_TOUCH_ENT", "S_LATCH", "S_CLOCK_SIN", "S_CLOCK_COS",
-    // Memory [32..47]
+    "S_SOCIAL_ANG", "S_SOCIAL_DIST", "S_KIN_DENSITY", "S_VIS_REL",
+    "S_DOM_DIFF", "S_PACK_TGT_ANG", "S_ALARM", "S_SOCIAL_ROLE",
+    // Memory [40..55]
     "M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7",
     "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15",
-    // Outputs [48..63]
+    // Outputs [56..75]
     "O_GAIT_DRIVE", "O_TURN", "O_PITCH_JUMP", "O_LIMB_ACTION",
     "O_INGEST", "O_LATCH", "O_VENOM", "O_PHERO0",
     "O_PHERO1", "O_PHERO2", "O_COLOR_RGB", "O_GLOW",
     "O_DORMANT", "O_SPORE", "O_REPRO_ASEX", "O_REPRO_SEX",
+    "O_SOCIAL_COHESION", "O_SOCIAL_SIGNAL", "O_SHARE_CARE", "O_DOMINANCE",
 }};
 
 } // namespace
@@ -343,6 +346,10 @@ ActuatorState actuators_from_gp_outputs(
     act.want_spore = std::isfinite(outputs[13]) && outputs[13] > 0.5f;
     act.want_reproduce_asexual = std::isfinite(outputs[14]) && outputs[14] > 0.5f;
     act.want_reproduce_sexual = std::isfinite(outputs[15]) && outputs[15] > 0.5f;
+    act.social_cohesion = clamp_finite(outputs[16], -1.0f, 1.0f);
+    act.social_signal = clamp_finite(outputs[17], -1.0f, 1.0f);
+    act.share_care = clamp_finite(outputs[18], 0.0f, 1.0f);
+    act.dominance_act = clamp_finite(outputs[19], 0.0f, 1.0f);
     return act;
 }
 
@@ -461,16 +468,25 @@ void hash_program(const GpProgram& prog, StateHasher& hasher) noexcept {
 // 8 Multi-Habitat 3D Primordial Archetype GP Programs + Aquatic-Origin Seed
 // ============================================================================
 
-// 1. Aquatic Grazer: swims underwater, avoids shallow land/cliffs, grazes algae/plants, leaves food trails.
+// 1. Aquatic Grazer: swims underwater in cohesive shoals, avoids shallow land/cliffs, grazes algae, reacts to alarm.
 GpProgram make_aquatic_grazer_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
-    // Slow down on rich plant patches to graze efficiently; cruise actively when searching
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.85f));
+    // Alarm check (local alarm or injured)
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M0, S_ALARM, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_HP, 0.65f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M0, M0, M1));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_SOCIAL_SIGNAL, M0, 0.85f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO1, M0, 0.60f));
+    // Slow down on rich plant patches to graze efficiently; sprint on alarm; cruise otherwise
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.20f));
     b.emit(gp_inst_imm(M3, 0.22f));
     b.emit(gp_inst_imm(M4, 0.65f));
-    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M2, M3, M4));
-    // Detect shore / steep slope / low oxygen hazard
+    b.emit(gp_inst_ternary(GpOpcode::Select, M13, M2, M3, M4));
+    b.emit(gp_inst_imm(M14, 0.95f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M0, M14, M13));
+    // Detect shore / steep slope hazard
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M5, S_WATER_DEPTH, 0.06f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M6, S_SLOPE_FWD, 0.38f));
     b.emit(gp_inst_binary(GpOpcode::Max, M7, M5, M6));
@@ -478,14 +494,23 @@ GpProgram make_aquatic_grazer_program() noexcept {
     b.emit(gp_inst_imm(M8, -0.45f));
     b.emit(gp_inst_imm(M9, 0.0f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_PITCH_JUMP, M5, M8, M9));
-    // Patrol steering: food pheromone + clock sin, overridden by hazard turn
-    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, S_P0_LAT, 3.0f));
-    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_CLOCK_SIN, 0.25f));
+    // Shoal steering: food pheromone + social anchor pull + clock patrol, overridden by hazard turn
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, S_P0_LAT, 2.8f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_CLOCK_SIN, 0.22f));
     b.emit(gp_inst_binary(GpOpcode::Add, M10, M10, M11));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M15, S_SOCIAL_DIST, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M13, S_SOCIAL_ANG, 1.35f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M13, M13, M15));
+    b.emit(gp_inst_binary(GpOpcode::Add, M10, M10, M13));
     b.emit(gp_inst_imm(M12, 0.95f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M7, M12, M10));
     // Food trail pheromone on rich patches
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO0, M2, 0.50f));
+    // Parental care & rival dominance response
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M14, S_VIS_REL, 3.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M15, S_DOM_DIFF, 0.20f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_DOMINANCE, M14, M15));
     // Reproduction
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
@@ -493,20 +518,30 @@ GpProgram make_aquatic_grazer_program() noexcept {
     return b.p;
 }
 
-// 2. Aquatic Hunter: tracks 3D prey yaw & pitch, strikes with jaws/spike, injects venom, stays in water.
+// 2. Aquatic Hunter: cooperative pod predator; filters prey by social relation, rallies to pack targets, spars for Alpha.
 GpProgram make_aquatic_hunter_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.65f));
     b.emit(gp_inst_unary(GpOpcode::Mov, O_VENOM, S_TOUCH_ENT));
-    // Detect visible creature
+    // Detect visible non-groupmate prey (S_VIS_CLASS == 1 && S_VIS_REL == 4)
     b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M0, S_VIS_CLASS, 1.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M14, S_VIS_REL, 4.0f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M0, M0, M14));
+    // Broadcast hunt rally signal when visually locked on prey
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_SOCIAL_SIGNAL, M0, 0.85f));
     // Strike/jaw lunge when prey close or touching
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_VIS_DIST, 0.35f));
     b.emit(gp_inst_binary(GpOpcode::Mul, M2, M0, M1));
     b.emit(gp_inst_binary(GpOpcode::Max, O_LIMB_ACTION, M2, S_TOUCH_ENT));
-    // Steering toward prey yaw, else clock patrol; avoid shallow land / steep walls
+    // Pack target rally check when no direct visual prey
+    b.emit(gp_inst_unary(GpOpcode::Abs, M14, S_PACK_TGT_ANG));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M14, M14, 0.01f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M15, S_PACK_TGT_ANG, 2.2f));
+    // Steering toward prey yaw, else pack rally, else clock patrol; avoid shallow land / steep walls
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, M3, S_VIS_ANG, 2.5f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, M4, S_CLOCK_SIN, 0.35f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M4, M14, M15, M4));
     b.emit(gp_inst_ternary(GpOpcode::Select, M5, M0, M3, M4));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M6, S_WATER_DEPTH, 0.06f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M7, S_SLOPE_FWD, 0.42f));
@@ -517,13 +552,19 @@ GpProgram make_aquatic_hunter_program() noexcept {
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, S_VIS_PITCH, 2.0f));
     b.emit(gp_inst_imm(M11, -0.40f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_PITCH_JUMP, M6, M11, M10));
-    // Sprint while hunting, cruise otherwise
+    // Sprint while hunting or rallying, cruise otherwise
+    b.emit(gp_inst_binary(GpOpcode::Max, M15, M0, M14));
     b.emit(gp_inst_imm(M12, 1.0f));
     b.emit(gp_inst_imm(M13, 0.75f));
-    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M0, M12, M13));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M15, M12, M13));
     // Aposematic flash while hunting
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_COLOR_RGB, M0, 0.55f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_GLOW, M0, 0.35f));
+    // Parental care & Alpha dominance sparring
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M14, S_VIS_REL, 3.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M15, S_HP, 0.55f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_DOMINANCE, M14, M15));
     // Reproduction
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
@@ -573,6 +614,9 @@ GpProgram make_amphibious_crawler_program() noexcept {
     b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M11, M13, M12));
     // Hop slightly over rough terrain when limbs in contact
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PITCH_JUMP, S_PITCH, -0.4f));
+    // Family cohesion & strong parental care
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.50f));
     // Reproduction
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
@@ -609,15 +653,24 @@ GpProgram make_coastal_parasite_program() noexcept {
     return b.p;
 }
 
-// 6. Quadruped Meadow Grazer: lung-breathing land herbivore; avoids water & steep cliffs, herds via pheromone 0.
+// 6. Quadruped Meadow Grazer: herding land herbivore; steers with herd/Alpha, bursts on alarm, cares for calves, spars rivals.
 GpProgram make_quadruped_grazer_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
-    // Slow down to graze lush meadows; cruise actively when searching
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.85f));
+    // Alarm & injury flight trigger
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M0, S_ALARM, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_HP, 0.65f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M0, M0, M1));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_SOCIAL_SIGNAL, M0, 0.85f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO1, M0, 0.65f));
+    // Slow down to graze lush meadows; sprint on alarm; cruise when searching
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.20f));
     b.emit(gp_inst_imm(M3, 0.22f));
     b.emit(gp_inst_imm(M4, 0.65f));
-    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M2, M3, M4));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M13, M2, M3, M4));
+    b.emit(gp_inst_imm(M14, 0.95f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M0, M14, M13));
     // Water / low-oxygen / steep-cliff avoidance
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M5, S_WATER_DEPTH, 0.04f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M6, S_OXYGEN, 0.55f));
@@ -626,14 +679,23 @@ GpProgram make_quadruped_grazer_program() noexcept {
     b.emit(gp_inst_binary(GpOpcode::Max, M9, M7, M8));
     // Pitch/hop upward if caught in water
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PITCH_JUMP, M7, 0.80f));
-    // Herd steering: follow food trail + avoid alarm + patrol
-    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, S_P0_LAT, 2.8f));
-    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_CLOCK_SIN, 0.25f));
+    // Herd steering: follow food trail + herd/Alpha pull when drifted + patrol
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, S_P0_LAT, 2.6f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_CLOCK_SIN, 0.22f));
     b.emit(gp_inst_binary(GpOpcode::Add, M10, M10, M11));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M15, S_SOCIAL_DIST, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M13, S_SOCIAL_ANG, 1.45f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M13, M13, M15));
+    b.emit(gp_inst_binary(GpOpcode::Add, M10, M10, M13));
     b.emit(gp_inst_imm(M12, 0.95f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M9, M12, M10));
     // Emit food pheromone on rich vegetation
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO0, M2, 0.50f));
+    // Parental care & Alpha rival sparring
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M14, S_VIS_REL, 3.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M15, S_DOM_DIFF, 0.20f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_DOMINANCE, M14, M15));
     // Reproduction
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.68f));
@@ -641,13 +703,18 @@ GpProgram make_quadruped_grazer_program() noexcept {
     return b.p;
 }
 
-// 7. Raptorial Land Predator: sprints after prey, pounces with hind legs (O_PITCH_JUMP), slashes forelimbs (O_LIMB_ACTION).
+// 7. Raptorial Land Predator: pack-hunting sprinter; filters prey by social relation, rallies to pack targets, cares for cubs, spars for Alpha.
 GpProgram make_raptorial_predator_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.72f));
     b.emit(gp_inst_unary(GpOpcode::Mov, O_VENOM, S_TOUCH_ENT));
-    // Visible prey check
+    // Visible non-groupmate prey check (S_VIS_CLASS == 1 && S_VIS_REL == 4)
     b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M0, S_VIS_CLASS, 1.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M14, S_VIS_REL, 4.0f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M0, M0, M14));
+    // Rally packmates on visual prey lock
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_SOCIAL_SIGNAL, M0, 0.90f));
     // Pounce when close & grounded (S_VIS_DIST < 0.40 && S_LIMB_CONTACT > 0.20)
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_VIS_DIST, 0.40f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_LIMB_CONTACT, 0.20f));
@@ -655,22 +722,33 @@ GpProgram make_raptorial_predator_program() noexcept {
     b.emit(gp_inst_binary(GpOpcode::Mul, O_PITCH_JUMP, M3, M2));
     // Strike raptorial forelimbs when very close or touching prey
     b.emit(gp_inst_binary(GpOpcode::Max, O_LIMB_ACTION, M3, S_TOUCH_ENT));
-    // Steer toward prey, else patrol; avoid deep water & cliffs
+    // Pack target rally check when no direct visual prey
+    b.emit(gp_inst_unary(GpOpcode::Abs, M14, S_PACK_TGT_ANG));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M14, M14, 0.01f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M15, S_PACK_TGT_ANG, 2.3f));
+    // Steer toward prey, else pack target, else patrol; avoid deep water & cliffs
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, M4, S_VIS_ANG, 2.6f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, M5, S_CLOCK_SIN, 0.35f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M5, M14, M15, M5));
     b.emit(gp_inst_ternary(GpOpcode::Select, M6, M0, M4, M5));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M7, S_WATER_DEPTH, 0.08f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M8, S_SLOPE_FWD, 0.55f));
     b.emit(gp_inst_binary(GpOpcode::Max, M9, M7, M8));
     b.emit(gp_inst_imm(M10, -0.95f));
     b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M9, M10, M6));
-    // Sprint on hunt
+    // Sprint on hunt or pack rally
+    b.emit(gp_inst_binary(GpOpcode::Max, M15, M0, M14));
     b.emit(gp_inst_imm(M11, 1.0f));
     b.emit(gp_inst_imm(M12, 0.72f));
-    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M0, M11, M12));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M15, M11, M12));
     // Aposematic flash
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_COLOR_RGB, M0, 0.65f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_GLOW, M0, 0.30f));
+    // Parental care & Alpha dominance sparring
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M14, S_VIS_REL, 3.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M15, S_HP, 0.55f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_DOMINANCE, M14, M15));
     // Reproduction
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
@@ -699,6 +777,10 @@ GpProgram make_armored_scavenger_program() noexcept {
     // Emit alarm pheromone 1 when injured (S_HP < 0.70)
     b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M8, S_HP, 0.70f));
     b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO1, M8, 0.65f));
+    // Territorial dominance challenge
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M9, S_VIS_REL, 3.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M10, S_HP, 0.55f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_DOMINANCE, M9, M10));
     // Reproduction
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
     b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));

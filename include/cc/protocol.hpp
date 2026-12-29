@@ -10,7 +10,7 @@
 namespace cc {
 
 // Binary WebSocket wire protocol version & message types (little-endian).
-constexpr uint8_t kWireProtocolVersion = 2U;
+constexpr uint8_t kWireProtocolVersion = 1U;
 
 enum class WireMsgType : uint8_t {
     WorldInit = 0x01,
@@ -80,6 +80,10 @@ struct SnapshotEntity {
     uint8_t grown_count = 1;
     uint8_t bounding_radius_x10 = 40;
     uint32_t segment_offset = 0;     // Index into FrameSnapshot::segments
+    uint32_t group_id = 0;
+    uint8_t social_packed = 0;       // bits 0..1: sex, bits 2..4: role, bit 5: alarmed, bit 6: sparring, bit 7: feeding
+    uint8_t dominance_u8 = 0;
+    uint16_t group_size = 0;
 };
 
 struct SnapshotLatch {
@@ -91,6 +95,17 @@ struct SnapshotLatch {
     float by = 0.0f;
     float bz = 0.0f;
     uint8_t latch_type = 0;
+};
+
+struct SnapshotSocialLink {
+    uint64_t src_id = 0;
+    float ax = 0.0f;
+    float ay = 0.0f;
+    float az = 0.0f;
+    float bx = 0.0f;
+    float by = 0.0f;
+    float bz = 0.0f;
+    uint8_t link_type = 0;           // SocialLinkType (1=FamilyBond, 2=PackHunt, 3=DominanceSpar, 4=ParentalFeed)
 };
 
 struct FrameSnapshot {
@@ -109,6 +124,7 @@ struct FrameSnapshot {
     std::vector<SnapshotEntity> entities;
     std::vector<SnapshotSegment> segments;
     std::vector<SnapshotLatch> latches;
+    std::vector<SnapshotSocialLink> social_links;
 };
 
 // Captures an immutable 3D snapshot of all living entities & segment trees for network streaming.
@@ -136,6 +152,10 @@ struct ClientTrackedEntity {
     uint32_t rgba_packed = 0;
     uint8_t flags = 0;
     uint8_t hp_u8 = 0;
+    uint32_t group_id = 0;
+    uint8_t social_packed = 0;
+    uint8_t dominance_u8 = 0;
+    uint16_t group_size = 0;
     uint32_t last_seen_seq = 0;
 };
 

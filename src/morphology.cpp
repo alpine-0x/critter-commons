@@ -631,6 +631,11 @@ PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept {
     t.offspring_energy_share = sanitize_clamp(raw.offspring_energy_share, 0.20f, 0.65f, 0.42f);
     t.mating_preference = sanitize_clamp(raw.mating_preference, 0.0f, 1.0f, 0.50f);
     t.mutation_rate = sanitize_clamp(raw.mutation_rate, 0.005f, 0.45f, 0.08f);
+    t.sociability = sanitize_clamp(raw.sociability, 0.0f, 1.0f, 0.35f);
+    t.dominance_drive = sanitize_clamp(raw.dominance_drive, 0.0f, 1.0f, 0.35f);
+    t.parental_care = sanitize_clamp(raw.parental_care, 0.0f, 1.0f, 0.30f);
+    t.pack_coordination = sanitize_clamp(raw.pack_coordination, 0.0f, 1.0f, 0.30f);
+    t.sexual_dimorphism = sanitize_clamp(raw.sexual_dimorphism, 0.0f, 1.0f, 0.35f);
     return t;
 }
 
@@ -1088,6 +1093,11 @@ PhysiologyTraits make_aquatic_grazer_traits() noexcept {
     t.base_r = 0.25f;
     t.base_g = 0.78f;
     t.base_b = 0.72f;
+    t.sociability = 0.82f;
+    t.dominance_drive = 0.25f;
+    t.parental_care = 0.40f;
+    t.pack_coordination = 0.20f;
+    t.sexual_dimorphism = 0.45f;
     return sanitize_traits(t);
 }
 
@@ -1131,6 +1141,11 @@ PhysiologyTraits make_aquatic_hunter_traits() noexcept {
     t.base_r = 0.85f;
     t.base_g = 0.22f;
     t.base_b = 0.28f;
+    t.sociability = 0.65f;
+    t.dominance_drive = 0.70f;
+    t.parental_care = 0.50f;
+    t.pack_coordination = 0.72f;
+    t.sexual_dimorphism = 0.65f;
     return sanitize_traits(t);
 }
 
@@ -1172,6 +1187,11 @@ PhysiologyTraits make_kelp_autotroph_traits() noexcept {
     t.base_r = 0.18f;
     t.base_g = 0.84f;
     t.base_b = 0.34f;
+    t.sociability = 0.10f;
+    t.dominance_drive = 0.05f;
+    t.parental_care = 0.10f;
+    t.pack_coordination = 0.05f;
+    t.sexual_dimorphism = 0.05f;
     return sanitize_traits(t);
 }
 
@@ -1224,6 +1244,11 @@ PhysiologyTraits make_amphibious_crawler_traits() noexcept {
     t.base_r = 0.32f;
     t.base_g = 0.68f;
     t.base_b = 0.42f;
+    t.sociability = 0.50f;
+    t.dominance_drive = 0.35f;
+    t.parental_care = 0.70f;
+    t.pack_coordination = 0.25f;
+    t.sexual_dimorphism = 0.50f;
     return sanitize_traits(t);
 }
 
@@ -1260,6 +1285,11 @@ PhysiologyTraits make_coastal_parasite_traits() noexcept {
     t.base_r = 0.72f;
     t.base_g = 0.24f;
     t.base_b = 0.76f;
+    t.sociability = 0.15f;
+    t.dominance_drive = 0.15f;
+    t.parental_care = 0.10f;
+    t.pack_coordination = 0.15f;
+    t.sexual_dimorphism = 0.20f;
     return sanitize_traits(t);
 }
 
@@ -1310,6 +1340,11 @@ PhysiologyTraits make_quadruped_grazer_traits() noexcept {
     t.base_r = 0.68f;
     t.base_g = 0.76f;
     t.base_b = 0.30f;
+    t.sociability = 0.85f;
+    t.dominance_drive = 0.55f;
+    t.parental_care = 0.75f;
+    t.pack_coordination = 0.20f;
+    t.sexual_dimorphism = 0.70f;
     return sanitize_traits(t);
 }
 
@@ -1360,6 +1395,11 @@ PhysiologyTraits make_raptorial_predator_traits() noexcept {
     t.base_r = 0.90f;
     t.base_g = 0.30f;
     t.base_b = 0.16f;
+    t.sociability = 0.75f;
+    t.dominance_drive = 0.80f;
+    t.parental_care = 0.65f;
+    t.pack_coordination = 0.88f;
+    t.sexual_dimorphism = 0.75f;
     return sanitize_traits(t);
 }
 
@@ -1405,6 +1445,11 @@ PhysiologyTraits make_armored_scavenger_traits() noexcept {
     t.base_r = 0.58f;
     t.base_g = 0.48f;
     t.base_b = 0.34f;
+    t.sociability = 0.25f;
+    t.dominance_drive = 0.65f;
+    t.parental_care = 0.20f;
+    t.pack_coordination = 0.20f;
+    t.sexual_dimorphism = 0.50f;
     return sanitize_traits(t);
 }
 
@@ -1431,6 +1476,11 @@ PhysiologyTraits make_aquatic_origin_seed_traits() noexcept {
     t.base_r = 0.28f;
     t.base_g = 0.80f;
     t.base_b = 0.60f;
+    t.sociability = 0.20f;
+    t.dominance_drive = 0.15f;
+    t.parental_care = 0.15f;
+    t.pack_coordination = 0.15f;
+    t.sexual_dimorphism = 0.10f;
     return sanitize_traits(t);
 }
 

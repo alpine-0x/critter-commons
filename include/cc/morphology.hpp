@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cc/social.hpp"
 #include "cc/types.hpp"
 
 #include <array>
@@ -111,6 +112,8 @@ struct VisionReading {
     float color_b = 0.0f;
     float contrast = 0.0f;     // Visual contrast against local biome background [0, 1]
     VisionTargetClass target_class = VisionTargetClass::None;
+    VisionSocialRelation social_rel = VisionSocialRelation::None;
+    float target_dominance = 0.0f;
     uint32_t target_dense = EntityHandle::kInvalidSlot;
 };
 
@@ -162,6 +165,11 @@ struct PhysiologyTraits {
     float offspring_energy_share = 0.42f; // Fraction of parent energy invested in offspring
     float mating_preference = 0.50f;      // [0, 1]: 0=asexual bias, 1=sexual bias
     float mutation_rate = 0.08f;          // [0.005, 0.45]: evolvable mutation rate
+    float sociability = 0.35f;            // [0, 1]: herd/pack affinity & group cohesion
+    float dominance_drive = 0.35f;        // [0, 1]: alpha contest ambition & leadership
+    float parental_care = 0.30f;          // [0, 1]: family bonding, juvenile feeding & protection
+    float pack_coordination = 0.30f;      // [0, 1]: group hunting rally, flanking & kill sharing
+    float sexual_dimorphism = 0.35f;      // [0, 1]: < 0.25 allows hermaphrodites; >= 0.25 Male/Female split + dimorphic traits
 };
 
 struct ActuatorState {
@@ -183,6 +191,10 @@ struct ActuatorState {
     bool want_spore = false;                      // SporeSac launch request
     bool want_reproduce_asexual = false;          // Mitosis / budding reproduction trigger
     bool want_reproduce_sexual = false;           // Sexual mating readiness trigger
+    float social_cohesion = 0.0f;                 // [-1, 1]: >0 flock/follow group or parent, <0 disperse
+    float social_signal = 0.0f;                   // [-1, 1]: >0.5 rally/alarm/display, <-0.5 submit/yield
+    float share_care = 0.0f;                      // [0, 1]: >0.5 actively feed hungry nearby juveniles/kin
+    float dominance_act = 0.0f;                   // [0, 1]: >0.5 challenge rival / stand ground in dominance spar
 };
 
 // Forward-kinematics evaluated 3D pose for a single body segment.

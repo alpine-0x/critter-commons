@@ -292,6 +292,11 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     hasher.mix_f32(t.offspring_energy_share);
     hasher.mix_f32(t.mating_preference);
     hasher.mix_f32(t.mutation_rate);
+    hasher.mix_f32(t.sociability);
+    hasher.mix_f32(t.dominance_drive);
+    hasher.mix_f32(t.parental_care);
+    hasher.mix_f32(t.pack_coordination);
+    hasher.mix_f32(t.sexual_dimorphism);
 
     hash_program(genome.program, hasher);
 }
@@ -589,6 +594,11 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     perturb(tr.repro_energy_ratio, 0.05f);
     perturb(tr.offspring_energy_share, 0.04f);
     perturb(tr.mating_preference, 0.08f);
+    perturb(tr.sociability, 0.07f);
+    perturb(tr.dominance_drive, 0.07f);
+    perturb(tr.parental_care, 0.07f);
+    perturb(tr.pack_coordination, 0.07f);
+    perturb(tr.sexual_dimorphism, 0.07f);
 
     if (rng.chance(std::min(0.80f, r * 1.0f))) {
         tr.mutation_rate *= std::exp(rng.normal_f32() * 0.22f);
@@ -830,6 +840,11 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
     c.offspring_energy_share = mix(sa.offspring_energy_share, sb.offspring_energy_share);
     c.mating_preference = mix(sa.mating_preference, sb.mating_preference);
     c.mutation_rate = mix(sa.mutation_rate, sb.mutation_rate);
+    c.sociability = mix(sa.sociability, sb.sociability);
+    c.dominance_drive = mix(sa.dominance_drive, sb.dominance_drive);
+    c.parental_care = mix(sa.parental_care, sb.parental_care);
+    c.pack_coordination = mix(sa.pack_coordination, sb.pack_coordination);
+    c.sexual_dimorphism = mix(sa.sexual_dimorphism, sb.sexual_dimorphism);
     return sanitize_traits(c);
 }
 
@@ -980,18 +995,28 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
     const float d_repro = std::abs(a.repro_energy_ratio - b.repro_energy_ratio);
     const float d_share = std::abs(a.offspring_energy_share - b.offspring_energy_share) * 2.0f;
     const float d_mate = std::abs(a.mating_preference - b.mating_preference);
+    const float d_soc = std::abs(a.sociability - b.sociability);
+    const float d_dom = std::abs(a.dominance_drive - b.dominance_drive);
+    const float d_care = std::abs(a.parental_care - b.parental_care);
+    const float d_pack = std::abs(a.pack_coordination - b.pack_coordination);
+    const float d_dim = std::abs(a.sexual_dimorphism - b.sexual_dimorphism);
 
     const float weighted =
-        0.20f * d_diet +
-        0.10f * d_tox +
-        0.12f * d_temp +
-        0.20f * d_hab +
-        0.06f * d_buoy +
-        0.12f * d_col +
-        0.04f * d_grow +
-        0.06f * d_repro +
-        0.04f * d_share +
-        0.06f * d_mate;
+        0.17f * d_diet +
+        0.08f * d_tox +
+        0.10f * d_temp +
+        0.17f * d_hab +
+        0.05f * d_buoy +
+        0.10f * d_col +
+        0.03f * d_grow +
+        0.05f * d_repro +
+        0.03f * d_share +
+        0.04f * d_mate +
+        0.05f * d_soc +
+        0.04f * d_dom +
+        0.03f * d_care +
+        0.03f * d_pack +
+        0.03f * d_dim;
     return std::clamp(weighted, 0.0f, 1.5f);
 }
 

@@ -1,6 +1,15 @@
-// Binary WebSocket protocol v2 decoder & connection manager for Critter Commons 3D.
+// Binary WebSocket protocol v1 decoder & connection manager for Critter Commons 3D.
 
-export const WIRE_PROTOCOL_VERSION = 2;
+export const WIRE_PROTOCOL_VERSION = 1;
+
+export const SEX_NAMES = ['Hermaphrodite', 'Male', 'Female'];
+export const SOCIAL_ROLE_NAMES = ['Solitary', 'Follower', 'Juvenile', 'Hunter', 'Alpha'];
+export const SOCIAL_LINK_TYPE = {
+  FAMILY_BOND: 1,
+  PACK_HUNT: 2,
+  DOMINANCE_SPAR: 3,
+  PARENTAL_FEED: 4,
+};
 
 export const WIRE_MSG = {
   WORLD_INIT: 0x01,
@@ -69,6 +78,7 @@ export class WorldClientState {
     this.world = null;
     this.entities = new Map();
     this.latches = [];
+    this.socialLinks = [];
     this.fields = {
       width: 0,
       height: 0,
@@ -166,6 +176,7 @@ export class WorldClientState {
       topology,
       enableEcology: (cfgFlags & 1) !== 0,
       enableReproduction: (cfgFlags & 2) !== 0,
+      enableSocial: (cfgFlags & 4) !== 0,
       worldWidth,
       worldHeight,
       gridWidth,
@@ -192,6 +203,7 @@ export class WorldClientState {
 
     this.entities.clear();
     this.latches = [];
+    this.socialLinks = [];
 
     const f = this.fields;
     f.width = gridWidth;
@@ -218,7 +230,7 @@ export class WorldClientState {
   }
 
   _decodeFrameDelta(dv) {
-    if (dv.byteLength < 60 || !this.world) return null;
+    if (dv.byteLength < 64 || !this.world) return null;
 
     // Fast structural bounds pre-validation so a truncated frame never mutates client state
     {
@@ -235,10 +247,13 @@ export class WorldClientState {
       }
       if (probe + 4 > dv.byteLength) return null;
       const kCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + kCnt * 40 + 4 > dv.byteLength) return null;
-      probe += kCnt * 40;
+      if (probe + kCnt * 48 + 4 > dv.byteLength) return null;
+      probe += kCnt * 48;
       const lCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + lCnt * 33 > dv.byteLength) return null;
+      if (probe + lCnt * 33 + 4 > dv.byteLength) return null;
+      probe += lCnt * 33;
+      const slCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + slCnt * 33 > dv.byteLength) return null;
     }
 
     const now = performance.now();
@@ -367,6 +382,8 @@ export class WorldClientState {
           gaitPhase: 0, pGaitPhase: 0,
           gaitDrive: 0, turn: 0, pitchJump: 0, limbAction: 0,
           r: 0.4, g: 0.8, b: 0.5, glow: 0, flags: 1, hp: 1,
+          groupId: 0, sex: 0, socialRole: 0, alarmed: false, sparring: false, feeding: false,
+          dominance: 0, groupSize: 0,
           hasPrev: false,
         };
         this.entities.set(id, ent);
@@ -380,10 +397,10 @@ export class WorldClientState {
       }
     }
 
-    // Section C: 3D Kinematic & Visual Updates (40 bytes each)
+    // Section C: 3D Kinematic, Visual & Social Updates (48 bytes each)
     if (off + 4 > dv.byteLength) return null;
     const kinCount = dv.getUint32(off, true); off += 4;
-    if (off + kinCount * 40 > dv.byteLength) return null;
+    if (off + kinCount * 48 > dv.byteLength) return null;
     const invAct = 1.0 / 127.0;
     for (let i = 0; i < kinCount; ++i) {
       const id = Number(dv.getBigUint64(off, true)); off += 8;
@@ -404,6 +421,10 @@ export class WorldClientState {
       const glow = dv.getUint8(off) / 255.0; off += 1;
       const flags = dv.getUint8(off); off += 1;
       const hp = dv.getUint8(off) / 255.0; off += 1;
+      const groupId = dv.getUint32(off, true); off += 4;
+      const socialPacked = dv.getUint8(off); off += 1;
+      const dominance = (dv.getUint8(off) / 255.0) * 18.0; off += 1;
+      const groupSize = dv.getUint16(off, true); off += 2;
 
       const ent = this.entities.get(id);
       if (ent) {
@@ -430,6 +451,14 @@ export class WorldClientState {
         ent.glow = glow;
         ent.flags = flags;
         ent.hp = hp;
+        ent.groupId = groupId;
+        ent.sex = socialPacked & 3;
+        ent.socialRole = (socialPacked >> 2) & 7;
+        ent.alarmed = (socialPacked & 32) !== 0;
+        ent.sparring = (socialPacked & 64) !== 0;
+        ent.feeding = (socialPacked & 128) !== 0;
+        ent.dominance = dominance;
+        ent.groupSize = groupSize;
       }
     }
 
@@ -448,6 +477,23 @@ export class WorldClientState {
       const bz = dv.getFloat32(off, true); off += 4;
       const type = dv.getUint8(off); off += 1;
       this.latches[i] = { id, ax, ay, az, bx, by, bz, type };
+    }
+
+    // Section E: Active 3D Social Links (33 bytes each)
+    if (off + 4 > dv.byteLength) return null;
+    const socialLinkCount = dv.getUint32(off, true); off += 4;
+    if (off + socialLinkCount * 33 > dv.byteLength) return null;
+    this.socialLinks = new Array(socialLinkCount);
+    for (let i = 0; i < socialLinkCount; ++i) {
+      const srcId = Number(dv.getBigUint64(off, true)); off += 8;
+      const ax = dv.getFloat32(off, true); off += 4;
+      const ay = dv.getFloat32(off, true); off += 4;
+      const az = dv.getFloat32(off, true); off += 4;
+      const bx = dv.getFloat32(off, true); off += 4;
+      const by = dv.getFloat32(off, true); off += 4;
+      const bz = dv.getFloat32(off, true); off += 4;
+      const type = dv.getUint8(off); off += 1;
+      this.socialLinks[i] = { srcId, ax, ay, az, bx, by, bz, type };
     }
 
     return { type: 'frame_delta', meta: this.frameMeta };

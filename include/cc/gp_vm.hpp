@@ -12,12 +12,13 @@ namespace cc {
 constexpr uint32_t kMaxGpInstructions = 64;
 constexpr uint32_t kMaxVmSteps = 96;
 
-constexpr uint8_t kGpSensorCount = 32;
+constexpr uint8_t kGpSensorCount = 40;
 constexpr uint8_t kGpMemoryCount = 16;
-constexpr uint8_t kGpOutputCount = 16;
-constexpr uint8_t kGpTotalRegs = kGpSensorCount + kGpMemoryCount + kGpOutputCount; // 64
-constexpr uint8_t kGpMemoryBase = kGpSensorCount;                                   // 32
-constexpr uint8_t kGpOutputBase = kGpSensorCount + kGpMemoryCount;                  // 48
+constexpr uint8_t kGpOutputCount = 20;
+constexpr uint8_t kGpTotalRegs = kGpSensorCount + kGpMemoryCount + kGpOutputCount; // 76
+constexpr uint8_t kGpMemoryBase = kGpSensorCount;                                   // 40
+constexpr uint8_t kGpOutputBase = kGpSensorCount + kGpMemoryCount;                  // 56
+constexpr uint8_t kGpWritableCount = kGpMemoryCount + kGpOutputCount;               // 36
 
 constexpr float kGpImmScale = 1.0f / 256.0f;
 constexpr float kGpRegClamp = 10000.0f;
@@ -70,9 +71,9 @@ enum class GpOpcode : uint8_t {
 
 constexpr uint8_t kGpOpcodeCount = static_cast<uint8_t>(GpOpcode::Count);
 
-// Named register indices across the 64-register 3D-aware bank.
+// Named register indices across the 76-register 3D + social bank.
 enum GpReg : uint8_t {
-    // Bank 0: Read-Only 3D-Aware Sensor Registers [0..31]
+    // Bank 0: Read-Only 3D & Social Sensor Registers [0..39]
     S_ENERGY = 0,
     S_HP = 1,
     S_OXYGEN = 2,         // [0, 1] Respiratory oxygen reserve
@@ -105,30 +106,42 @@ enum GpReg : uint8_t {
     S_LATCH = 29,
     S_CLOCK_SIN = 30,
     S_CLOCK_COS = 31,
+    S_SOCIAL_ANG = 32,    // Relative yaw [-1, 1] toward herd/pack center, Alpha, or family parent
+    S_SOCIAL_DIST = 33,   // Normalized distance [0, 1] to social anchor
+    S_KIN_DENSITY = 34,   // Normalized count [0, 1] of nearby groupmates & family kin
+    S_VIS_REL = 35,       // Social relation of visually targeted creature (0..4)
+    S_DOM_DIFF = 36,      // tanh((rival_or_alpha_dom - self_dom) * 0.25) in [-1, 1]
+    S_PACK_TGT_ANG = 37,  // Relative yaw [-1, 1] to active pack hunt target (0 if none)
+    S_ALARM = 38,         // Local propagated herd/family alarm intensity [0, 1]
+    S_SOCIAL_ROLE = 39,   // Current role scaled [0..4] (Solitary..Alpha)
 
-    // Bank 1: Persistent Memory Registers [32..47]
-    M0 = 32, M1 = 33, M2 = 34, M3 = 35,
-    M4 = 36, M5 = 37, M6 = 38, M7 = 39,
-    M8 = 40, M9 = 41, M10 = 42, M11 = 43,
-    M12 = 44, M13 = 45, M14 = 46, M15 = 47,
+    // Bank 1: Persistent Memory Registers [40..55]
+    M0 = 40, M1 = 41, M2 = 42, M3 = 43,
+    M4 = 44, M5 = 45, M6 = 46, M7 = 47,
+    M8 = 48, M9 = 49, M10 = 50, M11 = 51,
+    M12 = 52, M13 = 53, M14 = 54, M15 = 55,
 
-    // Bank 2: 3D Actuator Output Registers [48..63]
-    O_GAIT_DRIVE = 48,    // [-1, 1] Primary locomotion / CPG gait drive
-    O_TURN = 49,          // [-1, 1] Differential steering & rudder yaw
-    O_PITCH_JUMP = 50,    // [-1, 1] Dive/climb pitch or terrestrial hop/pounce (gp_channel 1)
-    O_LIMB_ACTION = 51,   // [-1, 1] Active strike / jaw / pincer actuation (gp_channel 2)
-    O_INGEST = 52,
-    O_LATCH = 53,
-    O_VENOM = 54,
-    O_PHERO0 = 55,
-    O_PHERO1 = 56,
-    O_PHERO2 = 57,
-    O_COLOR_RGB = 58,     // [-1, 1] Active chromatic shift (warm aposematic <-> cool cryptic)
-    O_GLOW = 59,
-    O_DORMANT = 60,
-    O_SPORE = 61,
-    O_REPRO_ASEX = 62,
-    O_REPRO_SEX = 63,
+    // Bank 2: 3D & Social Actuator Output Registers [56..75]
+    O_GAIT_DRIVE = 56,    // [-1, 1] Primary locomotion / CPG gait drive
+    O_TURN = 57,          // [-1, 1] Differential steering & rudder yaw
+    O_PITCH_JUMP = 58,    // [-1, 1] Dive/climb pitch or terrestrial hop/pounce (gp_channel 1)
+    O_LIMB_ACTION = 59,   // [-1, 1] Active strike / jaw / pincer actuation (gp_channel 2)
+    O_INGEST = 60,
+    O_LATCH = 61,
+    O_VENOM = 62,
+    O_PHERO0 = 63,
+    O_PHERO1 = 64,
+    O_PHERO2 = 65,
+    O_COLOR_RGB = 66,     // [-1, 1] Active chromatic shift (warm aposematic <-> cool cryptic)
+    O_GLOW = 67,
+    O_DORMANT = 68,
+    O_SPORE = 69,
+    O_REPRO_ASEX = 70,
+    O_REPRO_SEX = 71,
+    O_SOCIAL_COHESION = 72, // [-1, 1] Flocking/following drive
+    O_SOCIAL_SIGNAL = 73,   // [-1, 1] Rally/alarm/display (> 0.5) or appease/yield (< -0.5)
+    O_SHARE_CARE = 74,      // [0, 1] Active parental provisioning & juvenile protection
+    O_DOMINANCE = 75,       // [0, 1] Rival dominance challenge / Alpha stand-ground drive
 };
 
 // Fixed-width 8-byte packed bytecode instruction (zero heap allocation, cache-friendly).
@@ -189,13 +202,16 @@ struct GpVmDebugState {
     return static_cast<float>(imm) * kGpImmScale;
 }
 
-// Writable register index normalization (always maps into [32, 63] so sensors are strictly read-only).
+// Writable register index normalization (always maps into [40, 75] so sensors are strictly read-only).
 [[nodiscard]] constexpr uint8_t gp_normalize_dst(uint8_t dst) noexcept {
-    return static_cast<uint8_t>(kGpMemoryBase + (dst & 31U));
+    if (dst >= kGpMemoryBase && dst < kGpTotalRegs) {
+        return dst;
+    }
+    return static_cast<uint8_t>(kGpMemoryBase + (dst % kGpWritableCount));
 }
 
 [[nodiscard]] constexpr uint8_t gp_normalize_src(uint8_t src) noexcept {
-    return static_cast<uint8_t>(src & 63U);
+    return static_cast<uint8_t>(src % kGpTotalRegs);
 }
 
 // Compact instruction constructors for primordial programs and tests.

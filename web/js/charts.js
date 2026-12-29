@@ -75,12 +75,14 @@ export class EcologyCharts {
     this.cMatter = document.getElementById('chart-matter');
     this.cTrophic = document.getElementById('chart-trophic');
     this.cTraits = document.getElementById('chart-traits');
+    this.cSocial = document.getElementById('chart-social');
     this.cPhylo = document.getElementById('chart-phylo');
 
     this.legPop = document.getElementById('ch-pop-legend');
     this.legMatter = document.getElementById('ch-mat-legend');
     this.legTrophic = document.getElementById('ch-troph-legend');
     this.legTraits = document.getElementById('ch-trait-legend');
+    this.legSocial = document.getElementById('ch-social-legend');
     this.elPhyloSummary = document.getElementById('phylo-summary');
     this.elCladeTbody = document.getElementById('clade-tbody');
   }
@@ -220,6 +222,33 @@ export class EcologyCharts {
           `<span style="color:#fb7185">Diet:${(latest.mean_diet || 0).toFixed(2)}</span> ` +
           `<span style="color:#34d399">Cells:${(latest.mean_cells || 0).toFixed(1)}</span> ` +
           `<span style="color:#38bdf8">GP:${(latest.mean_gp_len || 0).toFixed(0)}</span>`;
+      }
+    }
+
+    // 5. Social Dynamics (Grouped %, Alphas, Juveniles & Evolved Social Traits)
+    if (this.cSocial) {
+      const { ctx, w, h } = setupCanvas(this.cSocial);
+      drawGrid(ctx, w, h, '1.0');
+      drawLineSeries(
+        ctx, w, h, hist,
+        (s) => (s.alive > 0 ? (s.grouped_entities || 0) / s.alive : 0),
+        '#38bdf8', 1.0
+      );
+      drawLineSeries(ctx, w, h, hist, (s) => s.mean_sociability || 0, '#fbbf24', 1.0);
+      drawLineSeries(ctx, w, h, hist, (s) => s.mean_pack_coord || 0, '#f43f5e', 1.0);
+      drawLineSeries(ctx, w, h, hist, (s) => s.mean_parental_care || 0, '#34d399', 1.0);
+      drawLineSeries(
+        ctx, w, h, hist,
+        (s) => (s.alive > 0 ? Math.min(1, ((s.alphas || 0) * 4) / s.alive) : 0),
+        '#fde047', 1.0, true
+      );
+      if (latest && this.legSocial) {
+        const grpPct = latest.alive > 0 ? Math.round(((latest.grouped_entities || 0) / latest.alive) * 100) : 0;
+        this.legSocial.innerHTML =
+          `<span style="color:#38bdf8">Grp:${latest.active_groups || 0}(${grpPct}%)</span> ` +
+          `<span style="color:#fbbf24">α:${latest.alphas || 0}</span> ` +
+          `<span style="color:#34d399">Juv:${latest.bonded_juveniles || 0}</span> ` +
+          `<span style="color:#f43f5e">Pk:${latest.pack_kills || 0}</span>`;
       }
     }
   }

@@ -207,6 +207,17 @@ FrameSnapshot capture_frame_snapshot(
             std::clamp<int>(static_cast<int>(std::lround(body.bounding_radius * 10.0f)), 5, 255)
         );
         se.segment_offset = static_cast<uint32_t>(snap.segments.size());
+        se.group_id = pool.group_id[i];
+        const uint8_t sex_bits = static_cast<uint8_t>(pool.sex[i]) & 0x03U;
+        const uint8_t role_bits = static_cast<uint8_t>(pool.social_role[i]) & 0x07U;
+        const uint8_t alarm_bit = (pool.alarm_level[i] > 0.30f) ? 1U : 0U;
+        const uint8_t spar_bit = ((pool.social_activity_flags[i] & kSocialActivitySparring) != 0U) ? 1U : 0U;
+        const uint8_t feed_bit = ((pool.social_activity_flags[i] & kSocialActivityFeeding) != 0U) ? 1U : 0U;
+        se.social_packed = static_cast<uint8_t>(
+            sex_bits | (role_bits << 2) | (alarm_bit << 5) | (spar_bit << 6) | (feed_bit << 7)
+        );
+        se.dominance_u8 = quant_u8(pool.dominance_score[i], 0.0f, 18.0f);
+        se.group_size = pool.group_size_cached[i];
 
         uint32_t h = 2166136261U;
         h = fnv1a_32_mix(h, se.species_id);
@@ -330,6 +341,53 @@ FrameSnapshot capture_frame_snapshot(
                 static_cast<uint8_t>(pool.latch_type[i])
             });
         }
+
+        // Emit active 3D social links (Section E), capped for bounded wire bandwidth.
+        constexpr size_t kMaxSocialLinksPerFrame = 1024U;
+        if (sim.config().enable_social && snap.social_links.size() < kMaxSocialLinksPerFrame) {
+            // 1. Family Bond / active Parental Feeding tether (Juvenile -> Parent)
+            if (pool.social_role[i] == SocialRole::Juvenile) {
+                const uint32_t p = pool.resolve_dense(pool.family_parent[i]);
+                if (p != EntityHandle::kInvalidSlot && p != i && p < n) {
+                    const uint8_t ltype = ((pool.social_activity_flags[i] & kSocialActivityFeeding) != 0U)
+                        ? static_cast<uint8_t>(SocialLinkType::ParentalFeed)
+                        : static_cast<uint8_t>(SocialLinkType::FamilyBond);
+                    snap.social_links.push_back(SnapshotSocialLink{
+                        pool.id[i],
+                        pool.x[i], pool.y[i], pool.z[i],
+                        pool.x[p], pool.y[p], pool.z[p],
+                        ltype
+                    });
+                }
+            }
+            // 2. Pack Hunt rally targeting line (Pack Hunter -> Shared Prey Target)
+            if (snap.social_links.size() < kMaxSocialLinksPerFrame &&
+                pool.group_id[i] != 0U && pool.group_size_cached[i] >= 2U &&
+                pool.traits[i].pack_coordination >= 0.30f) {
+                const uint32_t t = pool.resolve_dense(pool.pack_target[i]);
+                if (t != EntityHandle::kInvalidSlot && t != i && t < n) {
+                    snap.social_links.push_back(SnapshotSocialLink{
+                        pool.id[i],
+                        pool.x[i], pool.y[i], pool.z[i],
+                        pool.x[t], pool.y[t], pool.z[t],
+                        static_cast<uint8_t>(SocialLinkType::PackHunt)
+                    });
+                }
+            }
+            // 3. Active Dominance Spar clash arc (emitted once per sparring pair)
+            if (snap.social_links.size() < kMaxSocialLinksPerFrame &&
+                (pool.social_activity_flags[i] & kSocialActivitySparring) != 0U) {
+                const uint32_t sp = pool.resolve_dense(pool.spar_partner[i]);
+                if (sp != EntityHandle::kInvalidSlot && sp < n && pool.id[i] < pool.id[sp]) {
+                    snap.social_links.push_back(SnapshotSocialLink{
+                        pool.id[i],
+                        pool.x[i], pool.y[i], pool.z[i],
+                        pool.x[sp], pool.y[sp], pool.z[sp],
+                        static_cast<uint8_t>(SocialLinkType::DominanceSpar)
+                    });
+                }
+            }
+        }
     }
 
     return snap;
@@ -370,7 +428,9 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
             known_.emplace(se.id, ClientTrackedEntity{
                 se.struct_hash, se.x, se.y, se.z, se.gait_phase,
                 se.yaw_q, se.pitch_q, se.roll_q,
-                act, rgba, se.flags, se.hp_u8, seq
+                act, rgba, se.flags, se.hp_u8,
+                se.group_id, se.social_packed, se.dominance_u8, se.group_size,
+                seq
             });
         } else {
             ClientTrackedEntity& tr = it->second;
@@ -391,7 +451,11 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
                 tr.act_packed != act ||
                 tr.rgba_packed != rgba ||
                 tr.flags != se.flags ||
-                tr.hp_u8 != se.hp_u8;
+                tr.hp_u8 != se.hp_u8 ||
+                tr.group_id != se.group_id ||
+                tr.social_packed != se.social_packed ||
+                tr.dominance_u8 != se.dominance_u8 ||
+                tr.group_size != se.group_size;
             if (kin_changed) {
                 kin_indices.push_back(idx);
                 tr.x = se.x;
@@ -405,6 +469,10 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
                 tr.rgba_packed = rgba;
                 tr.flags = se.flags;
                 tr.hp_u8 = se.hp_u8;
+                tr.group_id = se.group_id;
+                tr.social_packed = se.social_packed;
+                tr.dominance_u8 = se.dominance_u8;
+                tr.group_size = se.group_size;
             }
         }
     }
@@ -428,8 +496,9 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         4U + 40U +
         4U + removed_ids.size() * 8U +
         4U + struct_bytes +
-        4U + kin_indices.size() * 40U +
-        4U + snap.latches.size() * 33U;
+        4U + kin_indices.size() * 48U +
+        4U + snap.latches.size() * 33U +
+        4U + snap.social_links.size() * 33U;
 
     ByteWriter w(total_size);
 
@@ -497,7 +566,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         }
     }
 
-    // Section C: 3D Kinematic & Visual Updates (40 bytes each)
+    // Section C: 3D Kinematic, Visual & Social Updates (48 bytes each)
     w.u32(static_cast<uint32_t>(kin_indices.size()));
     for (uint32_t idx : kin_indices) {
         const SnapshotEntity& se = snap.entities[idx];
@@ -519,6 +588,10 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         w.u8(se.glow);
         w.u8(se.flags);
         w.u8(se.hp_u8);
+        w.u32(se.group_id);
+        w.u8(se.social_packed);
+        w.u8(se.dominance_u8);
+        w.u16(se.group_size);
     }
 
     // Section D: Active 3D Latch Tethers (33 bytes each)
@@ -532,6 +605,19 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         w.f32(l.by);
         w.f32(l.bz);
         w.u8(l.latch_type);
+    }
+
+    // Section E: Active 3D Social Links (33 bytes each)
+    w.u32(static_cast<uint32_t>(snap.social_links.size()));
+    for (const SnapshotSocialLink& sl : snap.social_links) {
+        w.u64(sl.src_id);
+        w.f32(sl.ax);
+        w.f32(sl.ay);
+        w.f32(sl.az);
+        w.f32(sl.bx);
+        w.f32(sl.by);
+        w.f32(sl.bz);
+        w.u8(sl.link_type);
     }
 
     return std::move(w.buf);
@@ -555,7 +641,8 @@ std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epo
     w.u8(static_cast<uint8_t>(cfg.topology));
     const uint8_t cfg_flags =
         (cfg.enable_ecology ? 1U : 0U) |
-        (cfg.enable_reproduction ? 2U : 0U);
+        (cfg.enable_reproduction ? 2U : 0U) |
+        (cfg.enable_social ? 4U : 0U);
     w.u8(cfg_flags);
 
     w.u32(world_epoch);                              // [4..7]
@@ -681,6 +768,29 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     const float water_depth = sim.fields().sample_water_depth(pool.x[idx], pool.y[idx]);
     const BiomeType biome = sim.fields().sample_biome(pool.x[idx], pool.y[idx]);
 
+    uint64_t alpha_id = 0ULL;
+    const uint32_t alpha_d = pool.resolve_dense(pool.group_alpha[idx]);
+    if (alpha_d != EntityHandle::kInvalidSlot && alpha_d < pool.count()) {
+        alpha_id = pool.id[alpha_d];
+    }
+    uint64_t fam_parent_id = 0ULL;
+    const uint32_t fpar_d = pool.resolve_dense(pool.family_parent[idx]);
+    if (fpar_d != EntityHandle::kInvalidSlot && fpar_d < pool.count()) {
+        fam_parent_id = pool.id[fpar_d];
+    }
+    uint64_t pack_tgt_id = 0ULL;
+    const uint32_t ptgt_d = pool.resolve_dense(pool.pack_target[idx]);
+    if (ptgt_d != EntityHandle::kInvalidSlot && ptgt_d < pool.count()) {
+        pack_tgt_id = pool.id[ptgt_d];
+    }
+    uint32_t offspring_count = 0U;
+    const EntityHandle self_h = pool.handle_at(idx);
+    for (uint32_t k = 0; k < pool.count(); ++k) {
+        if (k != idx && pool.family_parent[k] == self_h) {
+            ++offspring_count;
+        }
+    }
+
     std::ostringstream os;
     os << std::fixed << std::setprecision(4);
     os << "{\"type\":\"inspector\",\"found\":true,\"tick\":" << sim.tick()
@@ -729,7 +839,28 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"offspring_energy_share\":" << safe_num(tr.offspring_energy_share)
        << ",\"repro_energy_ratio\":" << safe_num(tr.repro_energy_ratio)
        << ",\"growth_energy_ratio\":" << safe_num(tr.growth_energy_ratio)
+       << ",\"sociability\":" << safe_num(tr.sociability)
+       << ",\"dominance_drive\":" << safe_num(tr.dominance_drive)
+       << ",\"parental_care\":" << safe_num(tr.parental_care)
+       << ",\"pack_coordination\":" << safe_num(tr.pack_coordination)
+       << ",\"sexual_dimorphism\":" << safe_num(tr.sexual_dimorphism)
        << ",\"bilateral\":" << (bp.bilateral_symmetry ? "true" : "false")
+       << "}"
+       << ",\"social\":{"
+       << "\"sex\":" << static_cast<uint32_t>(pool.sex[idx])
+       << ",\"sex_name\":\"" << sex_name(pool.sex[idx]) << "\""
+       << ",\"role\":" << static_cast<uint32_t>(pool.social_role[idx])
+       << ",\"role_name\":\"" << social_role_name(pool.social_role[idx]) << "\""
+       << ",\"group_id\":" << pool.group_id[idx]
+       << ",\"group_size\":" << static_cast<uint32_t>(pool.group_size_cached[idx])
+       << ",\"alpha_id\":" << alpha_id
+       << ",\"family_id\":" << pool.family_id[idx]
+       << ",\"family_parent_id\":" << fam_parent_id
+       << ",\"offspring_count\":" << offspring_count
+       << ",\"dominance_score\":" << safe_num(pool.dominance_score[idx])
+       << ",\"dominance_wins\":" << pool.dominance_wins[idx]
+       << ",\"alarm_level\":" << safe_num(pool.alarm_level[idx])
+       << ",\"pack_target_id\":" << pack_tgt_id
        << "}"
        << ",\"cells\":[";
 
@@ -794,6 +925,7 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"rel_pitch\":" << safe_num(vis.rel_pitch)
        << ",\"contrast\":" << safe_num(vis.contrast)
        << ",\"target_class\":" << static_cast<uint32_t>(vis.target_class)
+       << ",\"social_rel\":" << static_cast<uint32_t>(vis.social_rel)
        << ",\"target_id\":" << target_id
        << ",\"color\":[" << safe_num(vis.color_r) << "," << safe_num(vis.color_g) << "," << safe_num(vis.color_b) << "]"
        << ",\"max_range\":" << safe_num(max_range)
@@ -910,7 +1042,21 @@ std::string encode_analytics_json(
         if (t > 0) os << ",";
         os << st.cell_type_counts[t];
     }
-    os << "]}";
+    os << "]"
+       << ",\"active_groups\":" << st.active_groups
+       << ",\"grouped_entities\":" << st.grouped_entities
+       << ",\"alphas\":" << st.alpha_entities
+       << ",\"bonded_juveniles\":" << st.bonded_juveniles
+       << ",\"sex_counts\":[" << st.sex_hermaphrodite << "," << st.sex_male << "," << st.sex_female << "]"
+       << ",\"dom_contests\":" << st.total_dominance_contests
+       << ",\"pack_kills\":" << st.total_pack_kills
+       << ",\"parental_feeds\":" << st.total_parental_feeds
+       << ",\"mean_sociability\":" << safe_num(st.mean_sociability)
+       << ",\"mean_dom_drive\":" << safe_num(st.mean_dominance_drive)
+       << ",\"mean_parental_care\":" << safe_num(st.mean_parental_care)
+       << ",\"mean_pack_coord\":" << safe_num(st.mean_pack_coordination)
+       << ",\"mean_dimorphism\":" << safe_num(st.mean_sexual_dimorphism)
+       << "}";
     return os.str();
 }
 

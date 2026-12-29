@@ -547,17 +547,17 @@ void test_corrupt_and_adversarial_inputs_rejected() {
 }
 
 void test_persistence_v2_3d_fields_config_and_sculpt_continuation() {
-    CC_CHECK_EQ(cc::kGenomeFormatVersion, 2U);
-    CC_CHECK_EQ(cc::kWorldFormatVersion, 2U);
+    CC_CHECK_EQ(cc::kGenomeFormatVersion, 1U);
+    CC_CHECK_EQ(cc::kWorldFormatVersion, 1U);
 
-    // Reject obsolete version 1 headers for both .ccgenome and .ccworld.
+    // Reject unsupported format version headers for .ccgenome.
     {
         cc::GenomeFileData gd{};
-        gd.name = "v2_check";
+        gd.name = "v1_check";
         gd.genome = cc::make_archetype_genome(5);
         auto gbytes = cc::serialize_genome(gd);
-        CC_CHECK_EQ(gbytes[4], 2U);
-        gbytes[4] = 1U; // Forge v1 header
+        CC_CHECK_EQ(gbytes[4], 1U);
+        gbytes[4] = 99U; // Forge invalid version header
         cc::GenomeFileData out{};
         std::string err;
         CC_CHECK(!cc::deserialize_genome(gbytes.data(), gbytes.size(), out, &err));
@@ -603,14 +603,14 @@ void test_persistence_v2_3d_fields_config_and_sculpt_continuation() {
         orig.step_n(15);
 
         const auto bytes = cc::serialize_world(orig);
-        CC_CHECK_EQ(bytes[4], 2U);
+        CC_CHECK_EQ(bytes[4], cc::kWorldFormatVersion);
 
-        // Verify v1 header is rejected on world buffer too.
+        // Verify unsupported version header is rejected on world buffer too.
         {
-            auto v1_buf = bytes;
-            v1_buf[4] = 1U;
-            std::string v1_err;
-            CC_CHECK(cc::deserialize_world(v1_buf.data(), v1_buf.size(), &v1_err) == nullptr);
+            auto bad_ver_buf = bytes;
+            bad_ver_buf[4] = 2U;
+            std::string bad_ver_err;
+            CC_CHECK(cc::deserialize_world(bad_ver_buf.data(), bad_ver_buf.size(), &bad_ver_err) == nullptr);
         }
 
         std::string err;

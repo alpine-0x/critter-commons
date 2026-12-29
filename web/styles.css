@@ -325,7 +325,23 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg);
 .knobs-list { display: flex; flex-direction: column; gap: 8px; }
 .knob { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
 .knob input[type="range"] { width: 100%; accent-color: var(--accent); }
-.toggle-row { display: flex; gap: 14px; padding-top: 4px; font-size: 12px; }
+.toggle-row { display: flex; gap: 10px; flex-wrap: wrap; padding-top: 4px; font-size: 12px; }
+.entity-link {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 4px;
+  padding: 0 5px;
+  font-family: var(--mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+.entity-link:hover { background: rgba(56, 189, 248, 0.32); color: #fff; }
+.role-badge.role-alpha { background: rgba(251, 191, 36, 0.22); color: #fde047; border: 1px solid rgba(251, 191, 36, 0.45); }
+.role-badge.role-hunter { background: rgba(244, 63, 94, 0.22); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
+.role-badge.role-juvenile { background: rgba(52, 211, 153, 0.22); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.45); }
+.role-badge.role-follower { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+.role-badge.role-solitary { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
 .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .form-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }

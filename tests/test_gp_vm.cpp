@@ -23,20 +23,21 @@ void test_instruction_packing_and_immediates() {
     CC_CHECK_EQ(cc::gp_encode_imm(std::numeric_limits<float>::infinity()), 32767);
     CC_CHECK_EQ(cc::gp_encode_imm(-std::numeric_limits<float>::infinity()), -32768);
 
-    // Register normalization ensures sensors [0..31] are strictly read-only.
+    // Register normalization ensures sensors [0..39] are strictly read-only.
     CC_CHECK_EQ(cc::gp_normalize_dst(cc::S_ENERGY), cc::M0);
-    CC_CHECK_EQ(cc::gp_normalize_dst(cc::S_CLOCK_COS), cc::O_REPRO_SEX);
+    CC_CHECK_EQ(cc::gp_normalize_dst(cc::S_SOCIAL_ROLE), static_cast<uint8_t>(cc::kGpMemoryBase + (cc::S_SOCIAL_ROLE % cc::kGpWritableCount)));
     CC_CHECK_EQ(cc::gp_normalize_dst(cc::O_GAIT_DRIVE), cc::O_GAIT_DRIVE);
-    CC_CHECK_EQ(cc::gp_normalize_src(255U), 63U);
+    CC_CHECK_EQ(cc::gp_normalize_dst(cc::O_DOMINANCE), cc::O_DOMINANCE);
+    CC_CHECK_EQ(cc::gp_normalize_src(255U), static_cast<uint8_t>(255U % cc::kGpTotalRegs));
 
-    // All 64 register names must be unique and include all 3D sensors/outputs.
+    // All 76 register names must be unique and include all 3D + social sensors/outputs.
     std::set<std::string> reg_names;
     for (uint8_t r = 0; r < cc::kGpTotalRegs; ++r) {
         const char* rn = cc::gp_register_name(r);
         CC_CHECK(rn != nullptr && std::string(rn).size() > 0);
         reg_names.insert(rn);
     }
-    CC_CHECK_EQ(reg_names.size(), 64U);
+    CC_CHECK_EQ(reg_names.size(), 76U);
     CC_CHECK(std::string(cc::gp_register_name(cc::S_WATER_DEPTH)) == "S_WATER_DEPTH");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_SLOPE_FWD)) == "S_SLOPE_FWD");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_OXYGEN)) == "S_OXYGEN");
@@ -44,10 +45,22 @@ void test_instruction_packing_and_immediates() {
     CC_CHECK(std::string(cc::gp_register_name(cc::S_PITCH)) == "S_PITCH");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_LIMB_CONTACT)) == "S_LIMB_CONTACT");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_VIS_PITCH)) == "S_VIS_PITCH");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_SOCIAL_ANG)) == "S_SOCIAL_ANG");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_SOCIAL_DIST)) == "S_SOCIAL_DIST");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_KIN_DENSITY)) == "S_KIN_DENSITY");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_VIS_REL)) == "S_VIS_REL");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_DOM_DIFF)) == "S_DOM_DIFF");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_PACK_TGT_ANG)) == "S_PACK_TGT_ANG");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_ALARM)) == "S_ALARM");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_SOCIAL_ROLE)) == "S_SOCIAL_ROLE");
     CC_CHECK(std::string(cc::gp_register_name(cc::O_GAIT_DRIVE)) == "O_GAIT_DRIVE");
     CC_CHECK(std::string(cc::gp_register_name(cc::O_PITCH_JUMP)) == "O_PITCH_JUMP");
     CC_CHECK(std::string(cc::gp_register_name(cc::O_LIMB_ACTION)) == "O_LIMB_ACTION");
     CC_CHECK(std::string(cc::gp_register_name(cc::O_COLOR_RGB)) == "O_COLOR_RGB");
+    CC_CHECK(std::string(cc::gp_register_name(cc::O_SOCIAL_COHESION)) == "O_SOCIAL_COHESION");
+    CC_CHECK(std::string(cc::gp_register_name(cc::O_SOCIAL_SIGNAL)) == "O_SOCIAL_SIGNAL");
+    CC_CHECK(std::string(cc::gp_register_name(cc::O_SHARE_CARE)) == "O_SHARE_CARE");
+    CC_CHECK(std::string(cc::gp_register_name(cc::O_DOMINANCE)) == "O_DOMINANCE");
 }
 
 void test_all_opcodes_and_flags() {
@@ -214,6 +227,10 @@ void test_3d_actuator_mapping_and_guards() {
     outputs[cc::O_SPORE - cc::kGpOutputBase] = 0.2f;
     outputs[cc::O_REPRO_ASEX - cc::kGpOutputBase] = 0.9f;
     outputs[cc::O_REPRO_SEX - cc::kGpOutputBase] = 0.9f;
+    outputs[cc::O_SOCIAL_COHESION - cc::kGpOutputBase] = 0.85f;
+    outputs[cc::O_SOCIAL_SIGNAL - cc::kGpOutputBase] = -0.75f;
+    outputs[cc::O_SHARE_CARE - cc::kGpOutputBase] = 0.90f;
+    outputs[cc::O_DOMINANCE - cc::kGpOutputBase] = 0.65f;
 
     const cc::ActuatorState act = cc::actuators_from_gp_outputs(outputs);
     CC_CHECK_NEAR(act.gait_drive, 1.0f, 1e-5f);
@@ -234,6 +251,10 @@ void test_3d_actuator_mapping_and_guards() {
     CC_CHECK(!act.want_spore);
     CC_CHECK(act.want_reproduce_asexual);
     CC_CHECK(act.want_reproduce_sexual);
+    CC_CHECK_NEAR(act.social_cohesion, 0.85f, 1e-5f);
+    CC_CHECK_NEAR(act.social_signal, -0.75f, 1e-5f);
+    CC_CHECK_NEAR(act.share_care, 0.90f, 1e-5f);
+    CC_CHECK_NEAR(act.dominance_act, 0.65f, 1e-5f);
 
     // NaN / Inf & corrupt instruction guard
     std::array<float, cc::kGpSensorCount> sensors{};
@@ -288,10 +309,11 @@ void test_disassembler_and_all_8_archetype_programs() {
     std::array<float, cc::kGpMemoryCount> mem{};
     std::array<float, cc::kGpOutputCount> out{};
 
-    // 1. Aquatic Hunter tracks 3D prey (yaw + pitch), strikes (O_LIMB_ACTION), flashes aposematic glow.
+    // 1. Aquatic Hunter tracks 3D non-groupmate prey (yaw + pitch), strikes (O_LIMB_ACTION), flashes aposematic glow.
     sensors.fill(0.0f);
     sensors[cc::S_WATER_DEPTH] = 0.50f;
     sensors[cc::S_VIS_CLASS] = static_cast<float>(cc::VisionTargetClass::Creature);
+    sensors[cc::S_VIS_REL] = static_cast<float>(cc::VisionSocialRelation::PreyOrThreat);
     sensors[cc::S_VIS_ANG] = 0.4f;
     sensors[cc::S_VIS_PITCH] = 0.35f;
     sensors[cc::S_VIS_DIST] = 0.25f;
@@ -304,7 +326,15 @@ void test_disassembler_and_all_8_archetype_programs() {
     CC_CHECK(act_ah.limb_action > 0.5f);
     CC_CHECK(act_ah.color_shift > 0.4f);
     CC_CHECK(act_ah.color_glow > 0.2f);
+    CC_CHECK(act_ah.social_signal > 0.5f);
     CC_CHECK(act_ah.want_reproduce_asexual);
+
+    // Aquatic Hunter ignores visible groupmates as prey!
+    sensors[cc::S_VIS_REL] = static_cast<float>(cc::VisionSocialRelation::Groupmate);
+    cc::execute_gp_program(cc::make_aquatic_hunter_program(), sensors, mem, out);
+    const auto act_ah_mate = cc::actuators_from_gp_outputs(out);
+    CC_CHECK(act_ah_mate.limb_action < 0.1f);
+    CC_CHECK(act_ah_mate.color_glow < 0.1f);
 
     // 2. Quadruped Meadow Grazer turns & hops upward when caught in water!
     sensors.fill(0.0f);
@@ -317,11 +347,12 @@ void test_disassembler_and_all_8_archetype_programs() {
     CC_CHECK(act_qg.turn > 0.8f);
     CC_CHECK(act_qg.pitch_jump > 0.5f);
 
-    // 3. Raptorial Land Predator pounces (O_PITCH_JUMP) when grounded & close to prey!
+    // 3. Raptorial Land Predator pounces (O_PITCH_JUMP) when grounded & close to non-groupmate prey!
     sensors.fill(0.0f);
     sensors[cc::S_WATER_DEPTH] = -0.30f; // On land
     sensors[cc::S_LIMB_CONTACT] = 0.80f; // Grounded
     sensors[cc::S_VIS_CLASS] = static_cast<float>(cc::VisionTargetClass::Creature);
+    sensors[cc::S_VIS_REL] = static_cast<float>(cc::VisionSocialRelation::PreyOrThreat);
     sensors[cc::S_VIS_DIST] = 0.25f;
     sensors[cc::S_VIS_ANG] = -0.35f;
     mem.fill(0.0f);
