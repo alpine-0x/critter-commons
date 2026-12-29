@@ -13,12 +13,33 @@ namespace {
     return static_cast<OrganType>(1U + rng.range_u32(kOrganTypeCount - 1U));
 }
 
-[[nodiscard]] inline uint8_t random_writable_reg(Rng& rng) noexcept {
-    return static_cast<uint8_t>(kGpMemoryBase + rng.range_u32(kGpMemoryCount + kGpOutputCount));
+[[nodiscard]] inline uint8_t random_brain_src(uint8_t active_hidden, Rng& rng) noexcept {
+    const uint32_t ah = std::clamp<uint32_t>(active_hidden, kMinActiveHidden, kMaxActiveHidden);
+    // 65% input/drive node, 35% active hidden recurrent node
+    if (rng.chance(0.65f)) {
+        return static_cast<uint8_t>(rng.range_u32(kBrainInputCount));
+    }
+    return static_cast<uint8_t>(kBrainHiddenBase + rng.range_u32(ah));
 }
 
-[[nodiscard]] inline uint8_t random_readable_reg(Rng& rng) noexcept {
-    return static_cast<uint8_t>(rng.range_u32(kGpTotalRegs));
+[[nodiscard]] inline uint8_t random_brain_dst(uint8_t active_hidden, Rng& rng) noexcept {
+    const uint32_t ah = std::clamp<uint32_t>(active_hidden, kMinActiveHidden, kMaxActiveHidden);
+    // 55% active hidden neuron, 45% output neuron
+    if (rng.chance(0.55f)) {
+        return static_cast<uint8_t>(kBrainHiddenBase + rng.range_u32(ah));
+    }
+    return static_cast<uint8_t>(kBrainOutputBase + rng.range_u32(kBrainOutputCount));
+}
+
+[[nodiscard]] inline bool brain_has_synapse(const BrainGenome& brain, uint8_t src, uint8_t dst) noexcept {
+    const uint16_t key = synapse_key(src, dst);
+    const uint32_t n = std::min<uint32_t>(brain.synapse_count, kMaxBrainSynapses);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (synapse_key(brain.synapses[i].src, brain.synapses[i].dst) == key) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] inline std::array<uint8_t, kMaxBodySegments> compute_child_counts(const BodyBlueprint& bp) noexcept {
@@ -257,7 +278,7 @@ bool append_subtree_to_child(
 void sanitize_genome(Genome& genome) noexcept {
     genome.blueprint = sanitize_blueprint(genome.blueprint);
     genome.traits = sanitize_traits(genome.traits);
-    sanitize_program(genome.program);
+    sanitize_brain(genome.brain);
 }
 
 void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
@@ -308,14 +329,14 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     hasher.mix_f32(t.pack_coordination);
     hasher.mix_f32(t.sexual_dimorphism);
 
-    hash_program(genome.program, hasher);
+    hash_brain(genome.brain, hasher);
 }
 
 Genome make_archetype_genome(uint32_t archetype_idx) noexcept {
     Genome g{};
     g.blueprint = make_archetype_blueprint(archetype_idx);
     g.traits = make_archetype_traits(archetype_idx);
-    g.program = make_archetype_program(archetype_idx);
+    g.brain = make_archetype_brain(archetype_idx);
     sanitize_genome(g);
     return g;
 }
@@ -324,43 +345,27 @@ Genome make_aquatic_origin_seed_genome() noexcept {
     Genome g{};
     g.blueprint = make_aquatic_origin_seed_blueprint();
     g.traits = make_aquatic_origin_seed_traits();
-    g.program = make_aquatic_origin_seed_program();
+    g.brain = make_aquatic_origin_seed_brain();
     sanitize_genome(g);
     return g;
 }
 
-GpInstruction random_gp_instruction(Rng& rng) noexcept {
-    GpInstruction inst{};
-    const uint8_t op = static_cast<uint8_t>(1U + rng.range_u32(kGpOpcodeCount - 1U));
-    inst.opcode = op;
-    inst.dst = random_writable_reg(rng);
-    inst.src0 = random_readable_reg(rng);
-    inst.src1 = random_readable_reg(rng);
-    inst.src2 = random_readable_reg(rng);
-
-    const GpOpcode eop = static_cast<GpOpcode>(op);
-    if (eop == GpOpcode::JmpIf || eop == GpOpcode::JmpIfNot || eop == GpOpcode::Jmp) {
-        int16_t off = static_cast<int16_t>(static_cast<int32_t>(rng.range_u32(15U)) - 6);
-        if (off == 0) {
-            off = 2;
-        }
-        inst.imm = off;
-        inst.flags = rng.chance(0.15f) ? kGpFlagNegA : 0U;
+BrainSynapse random_brain_synapse(uint8_t active_hidden, Rng& rng) noexcept {
+    BrainSynapse s{};
+    s.src = random_brain_src(active_hidden, rng);
+    s.dst = random_brain_dst(active_hidden, rng);
+    s.weight_q = brain_encode_weight(rng.normal_f32() * 1.15f);
+    if (rng.chance(0.22f)) {
+        s.plastic_q = brain_encode_plastic(rng.uniform_f32(-0.45f, 0.45f));
+        const PlasticityRule rule = static_cast<PlasticityRule>(
+            rng.range_u32(static_cast<uint32_t>(PlasticityRule::Count))
+        );
+        s.flags = make_synapse_flags(true, rule);
     } else {
-        inst.imm = gp_encode_imm(rng.uniform_f32(-2.0f, 2.0f));
-        uint8_t fl = 0U;
-        if (rng.chance(0.35f)) {
-            fl |= kGpFlagUseImmB;
-        }
-        if (rng.chance(0.12f)) {
-            fl |= kGpFlagNegA;
-        }
-        if (rng.chance(0.12f)) {
-            fl |= kGpFlagNegB;
-        }
-        inst.flags = fl;
+        s.plastic_q = 0;
+        s.flags = make_synapse_flags(true, PlasticityRule::Hebbian);
     }
-    return inst;
+    return s;
 }
 
 uint32_t mutate_blueprint(BodyBlueprint& bp, Rng& rng, float rate) noexcept {
@@ -619,8 +624,8 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     return mutations;
 }
 
-uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
-    sanitize_program(prog);
+uint32_t mutate_brain(BrainGenome& brain, Rng& rng, float rate) noexcept {
+    sanitize_brain(brain);
     const float r = std::clamp(std::isfinite(rate) ? rate : 0.0f, 0.0f, 1.0f);
     if (r <= 0.0f) {
         return 0U;
@@ -628,103 +633,155 @@ uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept {
 
     uint32_t mutations = 0;
 
-    if (prog.length == 0U && rng.chance(std::min(1.0f, r * 2.0f))) {
-        prog.code[0] = random_gp_instruction(rng);
-        prog.length = 1U;
+    // Seed an initial synapse if brain is empty.
+    if (brain.synapse_count == 0U && rng.chance(std::min(1.0f, r * 2.0f))) {
+        brain.synapses[0] = random_brain_synapse(brain.active_hidden, rng);
+        brain.synapse_count = 1U;
         ++mutations;
     }
 
-    for (uint32_t i = 0; i < prog.length; ++i) {
-        if (!rng.chance(r * 0.65f)) {
-            continue;
-        }
-        GpInstruction& inst = prog.code[i];
-        const uint32_t field = rng.range_u32(7U);
-        switch (field) {
-            case 0U: {
-                inst.opcode = static_cast<uint8_t>(rng.range_u32(kGpOpcodeCount));
-                const GpOpcode new_op = static_cast<GpOpcode>(inst.opcode);
-                if ((new_op == GpOpcode::JmpIf || new_op == GpOpcode::JmpIfNot || new_op == GpOpcode::Jmp) &&
-                    (inst.imm == 0 || inst.imm < -16 || inst.imm > 16)) {
-                    int16_t off = static_cast<int16_t>(static_cast<int32_t>(rng.range_u32(15U)) - 6);
-                    if (off == 0) {
-                        off = 2;
-                    }
-                    inst.imm = off;
-                }
-                break;
+    // 1. Continuous Gaussian weight, plasticity & enabled perturbations per synapse.
+    const float syn_w_prob = std::min(0.85f, r * 1.35f);
+    const float syn_p_prob = std::min(0.55f, r * 0.45f);
+    for (uint32_t i = 0; i < brain.synapse_count; ++i) {
+        BrainSynapse& s = brain.synapses[i];
+        if (rng.chance(syn_w_prob)) {
+            if (rng.chance(0.06f)) {
+                s.weight_q = brain_encode_weight(rng.uniform_f32(-3.5f, 3.5f));
+            } else {
+                const float cur_w = brain_decode_weight(s.weight_q);
+                s.weight_q = brain_encode_weight(cur_w + rng.normal_f32() * 0.42f);
             }
-            case 1U:
-                inst.dst = random_writable_reg(rng);
-                break;
-            case 2U:
-                inst.src0 = random_readable_reg(rng);
-                break;
-            case 3U:
-                inst.src1 = random_readable_reg(rng);
-                break;
-            case 4U:
-                inst.src2 = random_readable_reg(rng);
-                break;
-            case 5U:
-                inst.flags ^= static_cast<uint8_t>(1U << rng.range_u32(3U));
-                break;
-            default: {
-                const GpOpcode op = static_cast<GpOpcode>(inst.opcode % kGpOpcodeCount);
-                if (op == GpOpcode::JmpIf || op == GpOpcode::JmpIfNot || op == GpOpcode::Jmp) {
-                    int16_t off = static_cast<int16_t>(static_cast<int32_t>(rng.range_u32(15U)) - 6);
-                    if (off == 0) {
-                        off = 1;
-                    }
-                    inst.imm = off;
-                } else {
-                    const float cur = gp_decode_imm(inst.imm);
-                    inst.imm = gp_encode_imm(cur + rng.normal_f32() * 0.35f);
-                }
-                break;
-            }
-        }
-        ++mutations;
-    }
-
-    if (prog.length < kMaxGpInstructions && rng.chance(r * 0.55f)) {
-        const uint32_t pos = rng.range_u32(static_cast<uint32_t>(prog.length) + 1U);
-        for (uint32_t k = prog.length; k > pos; --k) {
-            prog.code[k] = prog.code[k - 1U];
-        }
-        prog.code[pos] = random_gp_instruction(rng);
-        ++prog.length;
-        ++mutations;
-    }
-
-    if (prog.length > 1U && rng.chance(r * 0.45f)) {
-        const uint32_t pos = rng.range_u32(prog.length);
-        for (uint32_t k = pos + 1U; k < prog.length; ++k) {
-            prog.code[k - 1U] = prog.code[k];
-        }
-        --prog.length;
-        ++mutations;
-    }
-
-    if (prog.length >= 2U && rng.chance(r * 0.25f)) {
-        if (prog.length < kMaxGpInstructions && rng.chance(0.5f)) {
-            const uint32_t src = rng.range_u32(prog.length);
-            const uint32_t dst_pos = rng.range_u32(static_cast<uint32_t>(prog.length) + 1U);
-            const GpInstruction dup = prog.code[src];
-            for (uint32_t k = prog.length; k > dst_pos; --k) {
-                prog.code[k] = prog.code[k - 1U];
-            }
-            prog.code[dst_pos] = dup;
-            ++prog.length;
             ++mutations;
+        }
+        if (rng.chance(syn_p_prob)) {
+            if (s.plastic_q == 0) {
+                if (rng.chance(0.35f)) {
+                    s.plastic_q = brain_encode_plastic(rng.normal_f32() * 0.25f);
+                    ++mutations;
+                }
+            } else if (rng.chance(0.15f)) {
+                s.plastic_q = 0;
+                ++mutations;
+            } else {
+                const float cur_p = brain_decode_plastic(s.plastic_q);
+                s.plastic_q = brain_encode_plastic(cur_p + rng.normal_f32() * 0.12f);
+                ++mutations;
+            }
+            if (rng.chance(0.20f)) {
+                const PlasticityRule nr = static_cast<PlasticityRule>(
+                    rng.range_u32(static_cast<uint32_t>(PlasticityRule::Count))
+                );
+                s.flags = make_synapse_flags(synapse_enabled(s), nr);
+                ++mutations;
+            }
+        }
+        if (rng.chance(r * 0.08f)) {
+            s.flags ^= kSynapseFlagEnabled;
+            ++mutations;
+        }
+    }
+
+    // 2. Hidden neuron log-normal time constants & Gaussian biases.
+    const uint32_t ah = std::clamp<uint32_t>(brain.active_hidden, kMinActiveHidden, kMaxActiveHidden);
+    for (uint32_t k = 0; k < ah; ++k) {
+        if (rng.chance(std::min(0.75f, r * 0.85f))) {
+            brain.hidden_tau[k] *= std::exp(rng.normal_f32() * 0.22f);
+            ++mutations;
+        }
+        if (rng.chance(std::min(0.75f, r * 0.90f))) {
+            brain.hidden_bias[k] += rng.normal_f32() * 0.22f;
+            ++mutations;
+        }
+    }
+
+    // 3. Output biases & homeostatic plasticity decay.
+    for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
+        if (rng.chance(std::min(0.55f, r * 0.45f))) {
+            brain.output_bias[m] += rng.normal_f32() * 0.18f;
+            ++mutations;
+        }
+    }
+    if (rng.chance(r * 0.30f)) {
+        const int next_dec = static_cast<int>(brain.plasticity_decay_q) +
+                             static_cast<int>(std::round(rng.normal_f32() * 10.0f));
+        brain.plasticity_decay_q = static_cast<uint8_t>(std::clamp(next_dec, 0, 255));
+        ++mutations;
+    }
+
+    // 4. NEAT-style structural mutation: Add random synapse.
+    if (brain.synapse_count < kMaxBrainSynapses && rng.chance(r * 0.70f)) {
+        for (uint32_t tries = 0; tries < 8U; ++tries) {
+            const BrainSynapse cand = random_brain_synapse(brain.active_hidden, rng);
+            if (!brain_has_synapse(brain, cand.src, cand.dst)) {
+                brain.synapses[brain.synapse_count++] = cand;
+                ++mutations;
+                break;
+            }
+        }
+    }
+
+    // 5. NEAT-style structural mutation: Split an existing enabled synapse through a new hidden neuron.
+    if (brain.active_hidden < kMaxActiveHidden &&
+        brain.synapse_count >= 1U &&
+        static_cast<uint32_t>(brain.synapse_count) + 2U <= kMaxBrainSynapses &&
+        rng.chance(r * 0.25f)) {
+        const uint32_t pick = rng.range_u32(brain.synapse_count);
+        BrainSynapse& orig = brain.synapses[pick];
+        if (synapse_enabled(orig)) {
+            const uint8_t new_h_idx = brain.active_hidden++;
+            const uint8_t new_h_node = static_cast<uint8_t>(kBrainHiddenBase + new_h_idx);
+            brain.hidden_tau[new_h_idx] = std::exp(rng.uniform_f32(std::log(0.12f), std::log(2.5f)));
+            brain.hidden_bias[new_h_idx] = 0.0f;
+
+            // Replace direct edge with (src -> new_h, w=1.0) and (new_h -> dst, w=orig.w).
+            orig.flags &= static_cast<uint8_t>(~kSynapseFlagEnabled);
+            BrainSynapse s1{};
+            s1.src = orig.src;
+            s1.dst = new_h_node;
+            s1.weight_q = brain_encode_weight(1.0f);
+            s1.plastic_q = 0;
+            s1.flags = make_synapse_flags(true, PlasticityRule::Hebbian);
+
+            BrainSynapse s2{};
+            s2.src = new_h_node;
+            s2.dst = orig.dst;
+            s2.weight_q = orig.weight_q;
+            s2.plastic_q = orig.plastic_q;
+            s2.flags = make_synapse_flags(true, synapse_rule(orig));
+
+            brain.synapses[brain.synapse_count++] = s1;
+            brain.synapses[brain.synapse_count++] = s2;
+            ++mutations;
+        }
+    }
+
+    // 6. Structural mutation: Duplicate & rewire an existing motif synapse.
+    if (brain.synapse_count >= 2U && brain.synapse_count < kMaxBrainSynapses && rng.chance(r * 0.25f)) {
+        BrainSynapse dup = brain.synapses[rng.range_u32(brain.synapse_count)];
+        if (rng.chance(0.5f)) {
+            dup.src = random_brain_src(brain.active_hidden, rng);
         } else {
-            const uint32_t a = rng.range_u32(prog.length - 1U);
-            std::swap(prog.code[a], prog.code[a + 1U]);
+            dup.dst = random_brain_dst(brain.active_hidden, rng);
+        }
+        if (!brain_has_synapse(brain, dup.src, dup.dst)) {
+            dup.flags |= kSynapseFlagEnabled;
+            brain.synapses[brain.synapse_count++] = dup;
             ++mutations;
         }
     }
 
-    sanitize_program(prog);
+    // 7. Structural mutation: Prune a synapse.
+    if (brain.synapse_count > 4U && rng.chance(r * 0.45f)) {
+        const uint32_t rem = rng.range_u32(brain.synapse_count);
+        for (uint32_t k = rem + 1U; k < brain.synapse_count; ++k) {
+            brain.synapses[k - 1U] = brain.synapses[k];
+        }
+        --brain.synapse_count;
+        ++mutations;
+    }
+
+    sanitize_brain(brain);
     return mutations;
 }
 
@@ -738,7 +795,7 @@ uint32_t mutate_genome(Genome& genome, Rng& rng, float rate_scale) noexcept {
     uint32_t total = 0;
     total += mutate_blueprint(genome.blueprint, rng, eff_rate);
     total += mutate_traits(genome.traits, rng, eff_rate);
-    total += mutate_program(genome.program, rng, eff_rate);
+    total += mutate_brain(genome.brain, rng, eff_rate);
     return total;
 }
 
@@ -858,50 +915,107 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
     return sanitize_traits(c);
 }
 
-GpProgram crossover_programs(const GpProgram& a, const GpProgram& b, Rng& rng) noexcept {
-    GpProgram sa = a;
-    GpProgram sb = b;
-    sanitize_program(sa);
-    sanitize_program(sb);
+BrainGenome crossover_brains(const BrainGenome& a, const BrainGenome& b, Rng& rng) noexcept {
+    BrainGenome sa = a;
+    BrainGenome sb = b;
+    sanitize_brain(sa);
+    sanitize_brain(sb);
 
-    if (sa.length == 0U) {
+    if (sa.synapse_count == 0U) {
         return sb;
     }
-    if (sb.length == 0U) {
+    if (sb.synapse_count == 0U) {
         return sa;
     }
 
-    const GpProgram& primary = rng.chance(0.5f) ? sa : sb;
-    const GpProgram& donor = (&primary == &sa) ? sb : sa;
+    const BrainGenome& primary = rng.chance(0.5f) ? sa : sb;
+    const BrainGenome& donor = (&primary == &sa) ? sb : sa;
 
-    uint32_t a1 = rng.range_u32(static_cast<uint32_t>(primary.length) + 1U);
-    uint32_t a2 = rng.range_u32(static_cast<uint32_t>(primary.length) + 1U);
-    if (a1 > a2) {
-        std::swap(a1, a2);
+    BrainGenome child{};
+    child.active_hidden = rng.chance(0.25f)
+        ? std::max(primary.active_hidden, donor.active_hidden)
+        : primary.active_hidden;
+    child.plasticity_decay_q = rng.chance(0.5f)
+        ? primary.plasticity_decay_q
+        : static_cast<uint8_t>((static_cast<uint32_t>(primary.plasticity_decay_q) +
+                                static_cast<uint32_t>(donor.plasticity_decay_q)) / 2U);
+
+    auto mix_f = [&](float va, float vb) noexcept {
+        if (rng.chance(0.5f)) {
+            const float alpha = rng.uniform_f32(0.0f, 1.0f);
+            return va + alpha * (vb - va);
+        }
+        return rng.chance(0.5f) ? va : vb;
+    };
+
+    for (uint32_t k = 0; k < kBrainHiddenCount; ++k) {
+        child.hidden_tau[k] = mix_f(primary.hidden_tau[k], donor.hidden_tau[k]);
+        child.hidden_bias[k] = mix_f(primary.hidden_bias[k], donor.hidden_bias[k]);
+    }
+    for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
+        child.output_bias[m] = mix_f(primary.output_bias[m], donor.output_bias[m]);
     }
 
-    uint32_t b1 = rng.range_u32(static_cast<uint32_t>(donor.length) + 1U);
-    uint32_t b2 = rng.range_u32(static_cast<uint32_t>(donor.length) + 1U);
-    if (b1 > b2) {
-        std::swap(b1, b2);
+    // Two-pointer keyed recombination aligned by (src, dst) synapse_key.
+    uint32_t ia = 0U;
+    uint32_t ib = 0U;
+    uint32_t out = 0U;
+    const uint32_t na = primary.synapse_count;
+    const uint32_t nb = donor.synapse_count;
+
+    while ((ia < na || ib < nb) && out < kMaxBrainSynapses) {
+        if (ia < na && ib < nb) {
+            const BrainSynapse& sy_a = primary.synapses[ia];
+            const BrainSynapse& sy_b = donor.synapses[ib];
+            const uint16_t ka = synapse_key(sy_a.src, sy_a.dst);
+            const uint16_t kb = synapse_key(sy_b.src, sy_b.dst);
+            if (ka == kb) {
+                BrainSynapse merged = rng.chance(0.5f) ? sy_a : sy_b;
+                if (rng.chance(0.55f)) {
+                    const float wa = brain_decode_weight(sy_a.weight_q);
+                    const float wb = brain_decode_weight(sy_b.weight_q);
+                    const float alpha = rng.uniform_f32(0.0f, 1.0f);
+                    merged.weight_q = brain_encode_weight(wa + alpha * (wb - wa));
+                }
+                if (rng.chance(0.5f)) {
+                    merged.plastic_q = sy_a.plastic_q;
+                } else {
+                    merged.plastic_q = sy_b.plastic_q;
+                }
+                child.synapses[out++] = merged;
+                ++ia;
+                ++ib;
+            } else if (ka < kb) {
+                // Disjoint synapse from primary parent (high retention keeps circuits intact)
+                if (rng.chance(0.80f)) {
+                    child.synapses[out++] = sy_a;
+                }
+                ++ia;
+            } else {
+                // Disjoint synapse from donor parent
+                if (rng.chance(0.45f)) {
+                    child.synapses[out++] = sy_b;
+                }
+                ++ib;
+            }
+        } else if (ia < na) {
+            if (rng.chance(0.80f)) {
+                child.synapses[out++] = primary.synapses[ia];
+            }
+            ++ia;
+        } else {
+            if (rng.chance(0.45f)) {
+                child.synapses[out++] = donor.synapses[ib];
+            }
+            ++ib;
+        }
     }
 
-    GpProgram child{};
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < a1 && out < kMaxGpInstructions; ++i) {
-        child.code[out++] = primary.code[i];
+    if (out == 0U && na > 0U) {
+        child.synapses[out++] = primary.synapses[0];
     }
-    for (uint32_t i = b1; i < b2 && out < kMaxGpInstructions; ++i) {
-        child.code[out++] = donor.code[i];
-    }
-    for (uint32_t i = a2; i < primary.length && out < kMaxGpInstructions; ++i) {
-        child.code[out++] = primary.code[i];
-    }
-    if (out == 0U) {
-        child.code[out++] = primary.code[0];
-    }
-    child.length = static_cast<uint8_t>(out);
-    sanitize_program(child);
+    child.synapse_count = static_cast<uint16_t>(out);
+    sanitize_brain(child);
     return child;
 }
 
@@ -909,7 +1023,7 @@ Genome crossover_genomes_raw(const Genome& a, const Genome& b, Rng& rng) noexcep
     Genome child{};
     child.blueprint = crossover_blueprints(a.blueprint, b.blueprint, rng);
     child.traits = crossover_traits(a.traits, b.traits, rng);
-    child.program = crossover_programs(a.program, b.program, rng);
+    child.brain = crossover_brains(a.brain, b.brain, rng);
     sanitize_genome(child);
     return child;
 }
@@ -1030,57 +1144,90 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
     return std::clamp(weighted, 0.0f, 1.5f);
 }
 
-float compute_program_distance(const GpProgram& a, const GpProgram& b) noexcept {
-    const uint32_t na = std::min<uint32_t>(a.length, kMaxGpInstructions);
-    const uint32_t nb = std::min<uint32_t>(b.length, kMaxGpInstructions);
-    if (na == 0U && nb == 0U) {
-        return 0.0f;
-    }
+float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcept {
+    BrainGenome sa = a;
+    BrainGenome sb = b;
+    sanitize_brain(sa);
+    sanitize_brain(sb);
 
+    const uint32_t na = sa.synapse_count;
+    const uint32_t nb = sb.synapse_count;
     const uint32_t max_n = std::max(na, nb);
-    const uint32_t min_n = std::min(na, nb);
 
-    std::array<int, kGpOpcodeCount> hist_a{};
-    std::array<int, kGpOpcodeCount> hist_b{};
-    for (uint32_t i = 0; i < na; ++i) {
-        ++hist_a[a.code[i].opcode % kGpOpcodeCount];
-    }
-    for (uint32_t i = 0; i < nb; ++i) {
-        ++hist_b[b.code[i].opcode % kGpOpcodeCount];
-    }
-    int hist_diff = 0;
-    for (uint32_t op = 0; op < kGpOpcodeCount; ++op) {
-        hist_diff += std::abs(hist_a[op] - hist_b[op]);
-    }
-    const float hist_d = static_cast<float>(hist_diff) / static_cast<float>(na + nb);
+    float syn_d = 0.0f;
+    if (max_n > 0U) {
+        uint32_t ia = 0U;
+        uint32_t ib = 0U;
+        uint32_t disjoint = 0U;
+        uint32_t matched = 0U;
+        float matched_diff = 0.0f;
 
-    float pos_diff = static_cast<float>(max_n - min_n);
-    for (uint32_t i = 0; i < min_n; ++i) {
-        const GpInstruction& ia = a.code[i];
-        const GpInstruction& ib = b.code[i];
-        if (ia == ib) {
-            continue;
+        while (ia < na && ib < nb) {
+            const BrainSynapse& sy_a = sa.synapses[ia];
+            const BrainSynapse& sy_b = sb.synapses[ib];
+            const uint16_t ka = synapse_key(sy_a.src, sy_a.dst);
+            const uint16_t kb = synapse_key(sy_b.src, sy_b.dst);
+            if (ka == kb) {
+                ++matched;
+                const float dw = std::min(
+                    1.0f,
+                    std::abs(brain_decode_weight(sy_a.weight_q) - brain_decode_weight(sy_b.weight_q)) / 2.5f
+                );
+                const float dp = std::min(
+                    1.0f,
+                    std::abs(brain_decode_plastic(sy_a.plastic_q) - brain_decode_plastic(sy_b.plastic_q)) / kBrainPlasticRateMax
+                );
+                const float df = (sy_a.flags == sy_b.flags) ? 0.0f : 0.25f;
+                matched_diff += std::min(1.0f, 0.85f * dw + 0.15f * dp + df);
+                ++ia;
+                ++ib;
+            } else if (ka < kb) {
+                ++disjoint;
+                ++ia;
+            } else {
+                ++disjoint;
+                ++ib;
+            }
         }
-        float d = 0.0f;
-        if (ia.opcode != ib.opcode) d += 0.42f;
-        if (ia.dst != ib.dst) d += 0.18f;
-        if (ia.src0 != ib.src0) d += 0.11f;
-        if (ia.src1 != ib.src1) d += 0.09f;
-        if (ia.src2 != ib.src2) d += 0.07f;
-        if (ia.flags != ib.flags) d += 0.05f;
-        if (ia.imm != ib.imm) d += 0.08f;
-        pos_diff += d;
+        disjoint += (na - ia) + (nb - ib);
+        const float denom = static_cast<float>(matched + disjoint);
+        syn_d = (denom > 0.0f) ? ((static_cast<float>(disjoint) + matched_diff) / denom) : 0.0f;
     }
-    const float pos_d = pos_diff / static_cast<float>(max_n);
 
-    return std::clamp(0.40f * hist_d + 0.60f * pos_d, 0.0f, 1.5f);
+    const uint32_t max_h = std::max<uint32_t>(sa.active_hidden, sb.active_hidden);
+    float hidden_diff = 0.0f;
+    for (uint32_t k = 0; k < max_h; ++k) {
+        const float d_tau = std::min(
+            1.0f,
+            std::abs(std::log(sa.hidden_tau[k]) - std::log(sb.hidden_tau[k])) / 3.0f
+        );
+        const float d_bias = std::min(
+            1.0f,
+            std::abs(sa.hidden_bias[k] - sb.hidden_bias[k]) / (2.0f * kBrainBiasMax)
+        );
+        hidden_diff += 0.5f * (d_tau + d_bias);
+    }
+    const float hidden_d = (max_h > 0U) ? (hidden_diff / static_cast<float>(max_h)) : 0.0f;
+
+    float out_bias_diff = 0.0f;
+    for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
+        out_bias_diff += std::min(
+            1.0f,
+            std::abs(sa.output_bias[m] - sb.output_bias[m]) / (2.0f * kBrainBiasMax)
+        );
+    }
+    const float out_d = out_bias_diff / static_cast<float>(kBrainOutputCount);
+    const float ah_d = std::abs(static_cast<float>(sa.active_hidden) - static_cast<float>(sb.active_hidden)) /
+                       static_cast<float>(kBrainHiddenCount);
+
+    return std::clamp(0.68f * syn_d + 0.14f * hidden_d + 0.10f * out_d + 0.08f * ah_d, 0.0f, 1.5f);
 }
 
 float compute_genome_distance(const Genome& a, const Genome& b) noexcept {
     const float dm = compute_blueprint_distance(a.blueprint, b.blueprint);
     const float dt = compute_traits_distance(a.traits, b.traits);
-    const float dp = compute_program_distance(a.program, b.program);
-    return 0.40f * dm + 0.30f * dt + 0.30f * dp;
+    const float db = compute_brain_distance(a.brain, b.brain);
+    return 0.40f * dm + 0.30f * dt + 0.30f * db;
 }
 
 // ============================================================================

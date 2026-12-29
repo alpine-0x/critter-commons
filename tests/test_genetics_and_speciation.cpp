@@ -71,14 +71,14 @@ void test_genetic_distance_properties() {
     const float d_near = cc::compute_genome_distance(aut, aut_near);
     CC_CHECK(d_near > 0.0f && d_near < 0.05f);
 
-    // Programs differing ONLY in src2 (Select / Clamp) must have strictly positive distance!
-    cc::GpProgram pa{}, pb{};
-    pa.length = 1;
-    pb.length = 1;
-    pa.code[0] = cc::gp_inst_ternary(cc::GpOpcode::Select, cc::O_GAIT_DRIVE, cc::M0, cc::M1, cc::M2);
-    pb.code[0] = cc::gp_inst_ternary(cc::GpOpcode::Select, cc::O_GAIT_DRIVE, cc::M0, cc::M1, cc::M3);
-    CC_CHECK(cc::compute_program_distance(pa, pb) > 0.01f);
-    CC_CHECK_NEAR(cc::compute_program_distance(pa, pb), cc::compute_program_distance(pb, pa), 1e-6f);
+    // Brains differing ONLY in synapse plasticity must have strictly positive symmetric distance!
+    cc::BrainGenome pa{}, pb{};
+    pa.synapse_count = 1;
+    pb.synapse_count = 1;
+    pa.synapses[0] = cc::BrainSynapse{cc::S_THREAT_R, cc::H0, cc::brain_encode_weight(1.0f), 0, cc::make_synapse_flags(true)};
+    pb.synapses[0] = cc::BrainSynapse{cc::S_THREAT_R, cc::H0, cc::brain_encode_weight(1.0f), 80, cc::make_synapse_flags(true)};
+    CC_CHECK(cc::compute_brain_distance(pa, pb) > 0.01f);
+    CC_CHECK_NEAR(cc::compute_brain_distance(pa, pb), cc::compute_brain_distance(pb, pa), 1e-6f);
 }
 
 void test_mutation_and_crossover_invariants() {
@@ -119,7 +119,7 @@ void test_mutation_and_crossover_invariants() {
                 }
             }
         }
-        CC_CHECK(g.program.length <= cc::kMaxGpInstructions);
+        CC_CHECK(g.brain.synapse_count <= cc::kMaxBrainSynapses);
         CC_CHECK(std::isfinite(g.traits.diet) && g.traits.diet >= 0.0f && g.traits.diet <= 1.0f);
         CC_CHECK(std::isfinite(g.traits.aquatic_terrestrial) &&
                  g.traits.aquatic_terrestrial >= 0.0f && g.traits.aquatic_terrestrial <= 1.0f);
@@ -157,7 +157,7 @@ void test_mutation_and_crossover_invariants() {
                 CC_CHECK(cc::find_mirror_segment(child.blueprint, k) >= 1);
             }
         }
-        CC_CHECK(child.program.length >= 1U && child.program.length <= cc::kMaxGpInstructions);
+        CC_CHECK(child.brain.synapse_count >= 1U && child.brain.synapse_count <= cc::kMaxBrainSynapses);
         if (child.traits.diet > 0.08f && child.traits.diet < 0.90f) {
             saw_mixed_traits = true;
         }
@@ -251,8 +251,8 @@ void test_asexual_reproduction_guards_and_matter_conservation() {
     d.species_id = 1U;
     d.use_blueprint = true;
     d.blueprint = g.blueprint;
-    d.use_program = true;
-    d.program = g.program;
+    d.use_brain = true;
+    d.brain = g.brain;
     d.traits = g.traits;
     d.traits.repro_energy_ratio = 0.70f;
     d.traits.offspring_energy_share = 0.45f;
@@ -318,8 +318,8 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.species_id = 1U;
             d.use_blueprint = true;
             d.blueprint = g.blueprint;
-            d.use_program = true;
-            d.program = g.program;
+            d.use_brain = true;
+            d.brain = g.brain;
             d.traits = g.traits;
             d.traits.repro_energy_ratio = 0.80f; // asexual threshold = 0.80, sexual = 0.80 * 0.60 = 0.48
             d.use_traits_color = true;
@@ -367,8 +367,8 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.species_id = sid;
             d.use_blueprint = true;
             d.blueprint = g.blueprint;
-            d.use_program = true;
-            d.program = g.program;
+            d.use_brain = true;
+            d.brain = g.brain;
             d.traits = g.traits;
             d.use_traits_color = true;
             d.initial_energy_ratio = 0.90f;
@@ -401,7 +401,7 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
             d.species_id = 1U;
             d.use_blueprint = true; d.blueprint = g.blueprint;
-            d.use_program = true; d.program = g.program;
+            d.use_brain = true; d.brain = g.brain;
             d.traits = g.traits;
             d.traits.repro_energy_ratio = 0.80f;
             d.traits.mating_preference = mating_pref;
@@ -487,7 +487,7 @@ void test_sexual_reproduction_and_reproductive_isolation() {
             d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
             d.species_id = 1U;
             d.use_blueprint = true; d.blueprint = g.blueprint;
-            d.use_program = true; d.program = g.program;
+            d.use_brain = true; d.brain = g.brain;
             d.traits = g.traits;
             d.traits.repro_energy_ratio = 0.50f;
             d.initial_energy_ratio = 0.95f;
@@ -529,8 +529,8 @@ void test_speciation_branching_and_abiogenesis_floor() {
             d.species_id = 1U;
             d.use_blueprint = true;
             d.blueprint = aut.blueprint;
-            d.use_program = true;
-            d.program = aut.program;
+            d.use_brain = true;
+            d.brain = aut.brain;
             d.traits = aut.traits;
             d.traits.repro_energy_ratio = 0.50f;
             d.traits.mutation_rate = 0.30f;

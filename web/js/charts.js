@@ -220,13 +220,13 @@ export class EcologyCharts {
       drawLineSeries(ctx, w, h, hist, (s) => s.mean_diet || 0, '#fb7185', 1.0);
       drawLineSeries(ctx, w, h, hist, (s) => s.mean_tox_res || 0, '#c084fc', 1.0);
       drawLineSeries(ctx, w, h, hist, (s) => (s.mean_cells || 0) / 16.0, '#34d399', 1.0);
-      drawLineSeries(ctx, w, h, hist, (s) => (s.mean_gp_len || 0) / 48.0, '#38bdf8', 1.0);
+      drawLineSeries(ctx, w, h, hist, (s) => (s.mean_gp_len || 0) / 80.0, '#38bdf8', 1.0);
       drawLineSeries(ctx, w, h, hist, (s) => (s.mean_mut || 0) * 3.0, '#fbbf24', 1.0);
       if (latest) {
         this.legTraits.innerHTML =
           `<span style="color:#fb7185">Diet:${(latest.mean_diet || 0).toFixed(2)}</span> ` +
           `<span style="color:#34d399">Cells:${(latest.mean_cells || 0).toFixed(1)}</span> ` +
-          `<span style="color:#38bdf8">GP:${(latest.mean_gp_len || 0).toFixed(0)}</span>`;
+          `<span style="color:#38bdf8">Syn:${(latest.mean_gp_len || 0).toFixed(0)}</span>`;
       }
     }
 

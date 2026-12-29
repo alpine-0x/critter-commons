@@ -395,7 +395,7 @@ void test_eye_vision_cone_rock_occlusion_and_biome_camouflage() {
 
     sim.step();
 
-    const cc::VisionReading v_camo = sim.entities().vision[sim.entities().resolve_dense(h_obs)];
+    const cc::VisionReading v_camo = sim.entities().vision[sim.entities().resolve_dense(h_obs)].primary;
     CC_CHECK(v_camo.target_class == cc::VisionTargetClass::None);
 
     auto& pool = sim.entities_mut();
@@ -405,7 +405,7 @@ void test_eye_vision_cone_rock_occlusion_and_biome_camouflage() {
     sim.step();
     sim.step();
 
-    const cc::VisionReading v_glow = sim.entities().vision[sim.entities().resolve_dense(h_obs)];
+    const cc::VisionReading v_glow = sim.entities().vision[sim.entities().resolve_dense(h_obs)].primary;
     CC_CHECK(v_glow.target_class == cc::VisionTargetClass::Creature);
     CC_CHECK(v_glow.contrast > 0.35f);
     CC_CHECK(v_glow.distance < 0.75f);
@@ -440,7 +440,7 @@ void test_eye_vision_cone_rock_occlusion_and_biome_camouflage() {
         (void)rsim.spawn_entity(d_rtgt);
 
         rsim.step();
-        const cc::VisionReading vr = rsim.entities().vision[rsim.entities().resolve_dense(h_robs)];
+        const cc::VisionReading vr = rsim.entities().vision[rsim.entities().resolve_dense(h_robs)].primary;
         CC_CHECK(vr.target_class == cc::VisionTargetClass::Rock);
     }
 }
@@ -911,7 +911,7 @@ void test_eye_off_axis_rock_occlusion_food_and_toroidal_seam() {
             (void)sim.spawn_entity(d_tgt);
 
             sim.step();
-            const cc::VisionReading vr = sim.entities().vision[sim.entities().resolve_dense(h_obs)];
+            const cc::VisionReading vr = sim.entities().vision[sim.entities().resolve_dense(h_obs)].primary;
             CC_CHECK(vr.target_class != cc::VisionTargetClass::Creature);
         }
     }
@@ -930,7 +930,7 @@ void test_eye_off_axis_rock_occlusion_food_and_toroidal_seam() {
         (void)sim.fields_mut().deposit_detritus(248.0f, 200.0f, 2.5f);
 
         sim.step();
-        const cc::VisionReading vf = sim.entities().vision[sim.entities().resolve_dense(h_obs)];
+        const cc::VisionReading vf = sim.entities().vision[sim.entities().resolve_dense(h_obs)].primary;
         CC_CHECK(vf.target_class == cc::VisionTargetClass::Food);
         CC_CHECK(vf.distance < 0.7f);
     }
@@ -977,7 +977,7 @@ void test_eye_off_axis_rock_occlusion_food_and_toroidal_seam() {
 
         sim.step_n(15);
 
-        const cc::VisionReading v_seam = pool.vision[pool.resolve_dense(h_obs)];
+        const cc::VisionReading v_seam = pool.vision[pool.resolve_dense(h_obs)].primary;
         CC_CHECK(v_seam.target_class == cc::VisionTargetClass::Creature);
         CC_CHECK_EQ(v_seam.target_dense, pool.resolve_dense(h_tgt));
         CC_CHECK(pool.latch_type[pool.resolve_dense(h_p)] == cc::LatchType::Host);
@@ -2016,7 +2016,7 @@ void test_3d_z_separation_and_ridge_vision_occlusion() {
     CC_CHECK_EQ(pool.touched_entity[pool.resolve_dense(h_high)], 0U);
     CC_CHECK_NEAR(pool.hp[pool.resolve_dense(h_low)], hp_low0, 1e-4f);
 
-    const cc::VisionReading v_open = pool.vision[pool.resolve_dense(h_obs)];
+    const cc::VisionReading v_open = pool.vision[pool.resolve_dense(h_obs)].primary;
     CC_CHECK(v_open.target_class == cc::VisionTargetClass::Creature);
     CC_CHECK(v_open.rel_pitch > 0.20f);
 
@@ -2024,7 +2024,7 @@ void test_3d_z_separation_and_ridge_vision_occlusion() {
     CC_CHECK(sim.apply_terrain_sculpt_brush(250.0f, 256.0f, 26.0f, 110.0f) > 0U);
     sim.step();
 
-    const cc::VisionReading v_blocked = sim.entities().vision[sim.entities().resolve_dense(h_obs)];
+    const cc::VisionReading v_blocked = sim.entities().vision[sim.entities().resolve_dense(h_obs)].primary;
     CC_CHECK(v_blocked.target_class != cc::VisionTargetClass::Creature);
 }
 

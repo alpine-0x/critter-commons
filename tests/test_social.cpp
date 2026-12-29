@@ -50,8 +50,8 @@ void test_herd_formation_and_alarm_propagation() {
         d.species_id = 6U;
         d.use_blueprint = true;
         d.blueprint = g.blueprint;
-        d.use_program = true;
-        d.program = g.program;
+        d.use_brain = true;
+        d.brain = g.brain;
         d.traits = g.traits;
         d.use_traits_color = true;
         d.initial_energy_ratio = 0.75f;

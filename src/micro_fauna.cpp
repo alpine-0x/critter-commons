@@ -681,6 +681,9 @@ MicroQueryResult MicroFaunaPool::find_nearest_edible(
             const uint32_t c_end = cell_offsets_[cidx + 1U];
             for (uint32_t slot = c_beg; slot < c_end; ++slot) {
                 const uint32_t j = sorted_indices_[slot];
+                if (j >= count_) {
+                    continue;
+                }
                 const float ddx = shortest_delta(px, x[j], config.world_width, config.topology);
                 const float ddy = shortest_delta(py, y[j], config.world_height, config.topology);
                 const float ddz = z[j] - pz;

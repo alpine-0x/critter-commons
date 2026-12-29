@@ -793,11 +793,13 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     const BodyBlueprint& bp = pool.blueprint[idx];
     const BodyState& body = pool.body[idx];
     const PhysiologyTraits& tr = pool.traits[idx];
-    const GpProgram& prog = pool.brain[idx];
-    const VisionReading& vis = pool.vision[idx];
+    const BrainGenome& brain = pool.brain[idx];
+    const BrainRuntimeState& bstate = pool.brain_state[idx];
+    const MultiVisionReading& mvis = pool.vision[idx];
+    const VisionReading& vis = mvis.primary;
 
-    GpVmDebugState dbg{};
-    (void)sim.evaluate_entity_gp_debug(idx, dbg);
+    BrainDebugState dbg{};
+    (void)sim.evaluate_entity_brain_debug(idx, dbg);
 
     const float water_depth = sim.fields().sample_water_depth(pool.x[idx], pool.y[idx]);
     const float terr_z_ins = sim.fields().sample_height(pool.x[idx], pool.y[idx]);
@@ -993,25 +995,66 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
            << ",\"dz\":" << safe_num(wdir.z)
            << ",\"angle\":" << safe_num(std::atan2(wdir.y, wdir.x)) << "}";
     }
-    os << "]}";
+    os << "]"
+       << ",\"slots\":{"
+       << "\"threat\":{\"cls\":" << static_cast<uint32_t>(mvis.threat_or_prey.target_class)
+       << ",\"d\":" << safe_num(mvis.threat_or_prey.distance)
+       << ",\"ang\":" << safe_num(mvis.threat_or_prey.rel_angle)
+       << ",\"rgb\":[" << safe_num(mvis.threat_or_prey.color_r) << ","
+       << safe_num(mvis.threat_or_prey.color_g) << "," << safe_num(mvis.threat_or_prey.color_b) << "]}"
+       << ",\"mate\":{\"cls\":" << static_cast<uint32_t>(mvis.kin_or_mate.target_class)
+       << ",\"d\":" << safe_num(mvis.kin_or_mate.distance)
+       << ",\"rel\":" << static_cast<uint32_t>(mvis.kin_or_mate.social_rel) << "}"
+       << ",\"obj\":{\"cls\":" << static_cast<uint32_t>(mvis.food_or_hazard.target_class)
+       << ",\"d\":" << safe_num(mvis.food_or_hazard.distance) << "}"
+       << "}}";
 
-    // Linear GP disassembly + live 64-register readout
-    os << ",\"gp\":{"
-       << "\"length\":" << static_cast<uint32_t>(prog.length)
-       << ",\"steps\":" << dbg.steps_executed
-       << ",\"end_pc\":" << dbg.end_pc
-       << ",\"code\":[";
-    const uint32_t n_inst = std::min<uint32_t>(prog.length, kMaxGpInstructions);
-    for (uint32_t pc = 0; pc < n_inst; ++pc) {
-        if (pc > 0) os << ",";
-        os << "\"" << json_escape(disassemble_instruction(prog.code[pc], pc)) << "\"";
+    // Acoustic sensing summary
+    os << ",\"acoustics\":{"
+       << "\"intensity\":" << safe_num(dbg.nodes[S_SOUND_INTENSITY])
+       << ",\"ang\":" << safe_num(dbg.nodes[S_SOUND_ANG])
+       << ",\"pitch\":" << safe_num(dbg.nodes[S_SOUND_PITCH])
+       << ",\"is_kin\":" << safe_num(dbg.nodes[S_SOUND_IS_KIN])
+       << "}";
+
+    // Sparse Plastic CTRNN Brain + Homeostatic Drives + Live Plasticity Diffs
+    const uint32_t active_h = std::clamp<uint32_t>(brain.active_hidden, kMinActiveHidden, kMaxActiveHidden);
+    const uint32_t syn_n = std::min<uint32_t>(brain.synapse_count, kMaxBrainSynapses);
+    os << ",\"brain\":{"
+       << "\"synapse_count\":" << syn_n
+       << ",\"active_hidden\":" << active_h
+       << ",\"reward_mod\":" << safe_num(dbg.last_reward_mod)
+       << ",\"mean_plastic_delta\":" << safe_num(dbg.mean_plastic_delta)
+       << ",\"drives\":[";
+    for (uint32_t d = 0; d < kBrainDriveCount; ++d) {
+        if (d > 0) os << ",";
+        os << "{\"n\":\"" << brain_drive_name(d) << "\",\"v\":" << safe_num(dbg.drives[d]) << "}";
     }
-    os << "],\"regs\":[";
-    for (uint8_t r = 0; r < kGpTotalRegs; ++r) {
-        if (r > 0) os << ",";
-        os << "{\"i\":" << static_cast<uint32_t>(r)
-           << ",\"n\":\"" << gp_register_name(r) << "\""
-           << ",\"v\":" << safe_num(dbg.regs[r]) << "}";
+    os << "],\"hidden_tau\":[";
+    for (uint32_t k = 0; k < active_h; ++k) {
+        if (k > 0) os << ",";
+        os << safe_num(brain.hidden_tau[k]);
+    }
+    os << "],\"nodes\":[";
+    for (uint8_t n = 0; n < kBrainTotalNodes; ++n) {
+        if (n > 0) os << ",";
+        os << "{\"i\":" << static_cast<uint32_t>(n)
+           << ",\"n\":\"" << brain_node_name(n) << "\""
+           << ",\"v\":" << safe_num(dbg.nodes[n]) << "}";
+    }
+    os << "],\"synapses\":[";
+    for (uint32_t s = 0; s < syn_n; ++s) {
+        if (s > 0) os << ",";
+        const BrainSynapse& sy = brain.synapses[s];
+        const float bw = brain_decode_weight(sy.weight_q);
+        const float lw = bstate.live_weights[s];
+        os << "{\"s\":" << static_cast<uint32_t>(sy.src)
+           << ",\"d\":" << static_cast<uint32_t>(sy.dst)
+           << ",\"bw\":" << safe_num(bw)
+           << ",\"lw\":" << safe_num(lw)
+           << ",\"p\":" << safe_num(brain_decode_plastic(sy.plastic_q))
+           << ",\"r\":" << static_cast<uint32_t>(synapse_rule(sy))
+           << ",\"en\":" << (synapse_enabled(sy) ? 1U : 0U) << "}";
     }
     os << "]}}";
     return os.str();
@@ -1150,7 +1193,7 @@ std::string encode_phylogeny_json(const Simulation& sim, uint32_t max_clades) {
            << ",\"deaths\":" << r.total_deaths
            << ",\"gen\":" << r.max_generation
            << ",\"cells\":" << static_cast<uint32_t>(r.representative.blueprint.count)
-           << ",\"gp\":" << static_cast<uint32_t>(r.representative.program.length)
+           << ",\"gp\":" << static_cast<uint32_t>(r.representative.brain.synapse_count)
            << ",\"diet\":" << safe_num(tr.diet)
            << ",\"aq_terr\":" << safe_num(tr.aquatic_terrestrial)
            << ",\"rgb\":[" << safe_num(tr.base_r) << "," << safe_num(tr.base_g) << "," << safe_num(tr.base_b) << "]}";

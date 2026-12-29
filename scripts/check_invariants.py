@@ -270,6 +270,36 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
             f"vs MAX_SEGS={mj_seg.group(1) if mj_seg else '?'}"
         )
 
+    # 7. Plastic CTRNN bank counts parity (include/cc/brain.hpp <-> web/js/inspector.js)
+    brain_hpp = strip_cpp_comments(read_text("include/cc/brain.hpp"))
+    insp_js = read_text("web/js/inspector.js")
+    brain_consts = [
+        ("kBrainSensorCount", "BRAIN_SENSOR_COUNT"),
+        ("kBrainDriveCount", "BRAIN_DRIVE_COUNT"),
+        ("kBrainHiddenCount", "BRAIN_HIDDEN_COUNT"),
+        ("kBrainOutputCount", "BRAIN_OUTPUT_COUNT"),
+    ]
+    cpp_brain_vals: dict[str, int] = {}
+    for cpp_name, js_name in brain_consts:
+        mc = re.search(rf"{cpp_name}\s*=\s*(\d+)", brain_hpp)
+        mj = re.search(rf"export\s+const\s+{js_name}\s*=\s*(\d+)", insp_js)
+        if not mc or not mj or int(mc.group(1)) != int(mj.group(1)):
+            errors.append(
+                f"CTRNN bank count mismatch: {cpp_name}={mc.group(1) if mc else '?'} "
+                f"vs {js_name}={mj.group(1) if mj else '?'}"
+            )
+        else:
+            cpp_brain_vals[cpp_name] = int(mc.group(1))
+    if len(cpp_brain_vals) == len(brain_consts):
+        expected_in = cpp_brain_vals["kBrainSensorCount"] + cpp_brain_vals["kBrainDriveCount"]
+        expected_tot = expected_in + cpp_brain_vals["kBrainHiddenCount"] + cpp_brain_vals["kBrainOutputCount"]
+        mj_in = re.search(r"export\s+const\s+BRAIN_INPUT_COUNT\s*=\s*(\d+)", insp_js)
+        mj_tot = re.search(r"export\s+const\s+BRAIN_TOTAL_NODES\s*=\s*(\d+)", insp_js)
+        if not mj_in or int(mj_in.group(1)) != expected_in:
+            errors.append(f"CTRNN input count mismatch: expected {expected_in}, JS={mj_in.group(1) if mj_in else '?'}")
+        if not mj_tot or int(mj_tot.group(1)) != expected_tot:
+            errors.append(f"CTRNN total node count mismatch: expected {expected_tot}, JS={mj_tot.group(1) if mj_tot else '?'}")
+
 
 def check_determinism_and_hygiene(errors: list[str]) -> None:
     cmake = read_text("CMakeLists.txt")

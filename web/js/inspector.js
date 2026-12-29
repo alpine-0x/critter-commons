@@ -1,9 +1,18 @@
-// Deep 3D Creature Inspector, Interactive 3D Limb-Tree Preview & GP Bytecode Debugger.
+// Deep 3D Creature Inspector, Interactive 3D Limb-Tree Preview & Live Plastic CTRNN Debugger.
 import { BIOME_NAMES, CELL_COLORS, CELL_NAMES, SEX_NAMES, SOCIAL_ROLE_NAMES } from './protocol.js';
+
+export const BRAIN_SENSOR_COUNT = 59;
+export const BRAIN_DRIVE_COUNT = 5;
+export const BRAIN_INPUT_COUNT = 64;
+export const BRAIN_HIDDEN_COUNT = 20;
+export const BRAIN_OUTPUT_COUNT = 28;
+export const BRAIN_TOTAL_NODES = 112;
 
 const VISION_CLASS_NAMES = ['None', 'Creature', 'Spore', 'Rock', 'Food'];
 const VISION_REL_NAMES = ['None', 'Kin', 'Groupmate', 'Alpha', 'Prey/Threat'];
 const GP_CHANNEL_NAMES = ['CPG', 'Pitch/Hop', 'Action'];
+const PLASTIC_RULE_NAMES = ['Hebbian', 'AntiHebb', 'ModOnly'];
+const DRIVE_CSS_CLASSES = ['hunger', 'fear', 'mating', 'social', 'fatigue'];
 
 function distPointToSeg2D(px, py, ax, ay, bx, by) {
   const vx = bx - ax, vy = by - ay;
@@ -12,6 +21,23 @@ function distPointToSeg2D(px, py, ax, ay, bx, by) {
   if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
   const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / lenSq));
   return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+function distPointToQuadBezier2D(px, py, ax, ay, cx, cy, bx, by) {
+  let best = Infinity;
+  let prevX = ax, prevY = ay;
+  const steps = 10;
+  for (let i = 1; i <= steps; ++i) {
+    const t = i / steps;
+    const inv = 1 - t;
+    const qx = inv * inv * ax + 2 * inv * t * cx + t * t * bx;
+    const qy = inv * inv * ay + 2 * inv * t * cy + t * t * by;
+    const d = distPointToSeg2D(px, py, prevX, prevY, qx, qy);
+    if (d < best) best = d;
+    prevX = qx;
+    prevY = qy;
+  }
+  return best;
 }
 
 export class CreatureInspector {
@@ -28,10 +54,19 @@ export class CreatureInspector {
     this.elSocial = document.getElementById('insp-social');
     this.elSocialRoleBadge = document.getElementById('insp-social-role');
     this.elTraits = document.getElementById('insp-traits');
-    this.elGpMeta = document.getElementById('insp-gp-meta');
-    this.elGpCode = document.getElementById('insp-gp-code');
-    this.elGpRegs = document.getElementById('insp-gp-regs');
+    this.elDrives = document.getElementById('insp-drives');
+    this.elRewardMod = document.getElementById('insp-reward-mod');
+    this.elBrainMeta = document.getElementById('insp-brain-meta');
+    this.elBrainHover = document.getElementById('insp-brain-hover');
+    this.elBrainNodes = document.getElementById('insp-brain-nodes');
     this.elCellHover = document.getElementById('insp-cell-hover');
+
+    this.brainCanvas = document.getElementById('brain-canvas');
+    this.brainCtx = this.brainCanvas ? this.brainCanvas.getContext('2d') : null;
+    this.brainNodeTargets = [];
+    this.brainEdgeTargets = [];
+    this.hoveredBrainNode = -1;
+    this.hoveredBrainEdge = -1;
 
     this.barEnergy = document.getElementById('bar-energy');
     this.txtEnergy = document.getElementById('txt-energy');
@@ -59,18 +94,33 @@ export class CreatureInspector {
 
     this.activeBank = 'sensors';
     this.lastData = null;
-    this.lastCodeSig = '';
 
     document.querySelectorAll('.reg-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.reg-tab').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         this.activeBank = btn.dataset.bank;
-        if (this.lastData && this.lastData.found) {
-          this._renderRegs(this.lastData.gp.regs);
+        if (this.lastData && this.lastData.found && this.lastData.brain) {
+          this._renderBrainNodes(this.lastData.brain.nodes || []);
         }
       });
     });
+
+    if (this.brainCanvas) {
+      this.brainCanvas.addEventListener('pointermove', (ev) => this._onBrainHover(ev));
+      this.brainCanvas.addEventListener('mouseleave', () => {
+        if (this.hoveredBrainNode !== -1 || this.hoveredBrainEdge !== -1) {
+          this.hoveredBrainNode = -1;
+          this.hoveredBrainEdge = -1;
+          if (this.lastData && this.lastData.found && this.lastData.brain) {
+            this._renderBrainGraph(this.lastData.brain);
+          }
+        }
+        if (this.elBrainHover) {
+          this.elBrainHover.textContent = 'Hover node or synapse • Gold halo = learned Δw';
+        }
+      });
+    }
 
     this.anatomyCanvas.addEventListener('pointerdown', (ev) => {
       this._dragging = true;
@@ -108,8 +158,9 @@ export class CreatureInspector {
 
   clear(msg = null) {
     this.lastData = null;
-    this.lastCodeSig = '';
     this.hoveredSegK = -1;
+    this.hoveredBrainNode = -1;
+    this.hoveredBrainEdge = -1;
     this.elBody.classList.add('hidden');
     this.elEmpty.classList.remove('hidden');
     if (msg) this.elEmpty.textContent = msg;
@@ -175,10 +226,35 @@ export class CreatureInspector {
     if ((data.flags & 8) !== 0) badges.push('Spore');
     if (data.latch_type === 1) badges.push('Substrate Grip');
     if (data.latch_type === 2) badges.push('Host Parasite');
-    if (data.vision && data.vision.target_class > 0) {
-      const cls = VISION_CLASS_NAMES[data.vision.target_class] || 'Unknown';
-      const rel = data.vision.social_rel > 0 ? ` (${VISION_REL_NAMES[data.vision.social_rel] || ''})` : '';
-      badges.push(`Sees ${cls}${rel} d=${data.vision.distance.toFixed(2)}`);
+    if (data.vision) {
+      const slots = data.vision.slots;
+      let pushedSlot = false;
+      if (slots) {
+        if (slots.threat && slots.threat.cls > 0) {
+          const cls = VISION_CLASS_NAMES[slots.threat.cls] || 'Target';
+          badges.push(`Threat/Prey: ${cls} d=${(slots.threat.d || 0).toFixed(2)}`);
+          pushedSlot = true;
+        }
+        if (slots.mate && slots.mate.cls > 0) {
+          const rel = slots.mate.rel > 0 ? (VISION_REL_NAMES[slots.mate.rel] || 'Kin') : 'Mate';
+          badges.push(`Kin/Mate: ${rel} d=${(slots.mate.d || 0).toFixed(2)}`);
+          pushedSlot = true;
+        }
+        if (slots.obj && slots.obj.cls > 0) {
+          const cls = VISION_CLASS_NAMES[slots.obj.cls] || 'Obj';
+          badges.push(`Obj: ${cls} d=${(slots.obj.d || 0).toFixed(2)}`);
+          pushedSlot = true;
+        }
+      }
+      if (!pushedSlot && data.vision.target_class > 0) {
+        const cls = VISION_CLASS_NAMES[data.vision.target_class] || 'Unknown';
+        const rel = data.vision.social_rel > 0 ? ` (${VISION_REL_NAMES[data.vision.social_rel] || ''})` : '';
+        badges.push(`Sees ${cls}${rel} d=${data.vision.distance.toFixed(2)}`);
+      }
+    }
+    if (data.acoustics && data.acoustics.intensity > 0.05) {
+      const kinTag = data.acoustics.is_kin > 0 ? 'Kin' : 'Stranger';
+      badges.push(`Hears ${kinTag} ${(data.acoustics.intensity * 100).toFixed(0)}%`);
     }
     this.elBadges.innerHTML = badges.map((b) => `<span class="tag">${b}</span>`).join('');
 
@@ -251,16 +327,25 @@ export class CreatureInspector {
     // 3D Rotatable Limb-Tree Anatomy Preview
     this._renderAnatomy3D(data.cells || []);
 
-    // Linear GP disassembly (only rewrite DOM if program changed)
-    const gp = data.gp || { length: 0, steps: 0, end_pc: 0, code: [], regs: [] };
-    this.elGpMeta.textContent = `${gp.length} inst • ${gp.steps} steps • PC=${gp.end_pc}`;
-    const sig = `${data.id}:${gp.length}:${gp.code.join('\n')}`;
-    if (sig !== this.lastCodeSig) {
-      this.lastCodeSig = sig;
-      this.elGpCode.textContent = gp.code.length > 0 ? gp.code.join('\n') : '(empty GP program)';
+    // Plastic CTRNN Brain, Homeostatic Drives & Live Neural Bank
+    const brain = data.brain || {
+      synapse_count: 0,
+      active_hidden: 0,
+      reward_mod: 0,
+      mean_plastic_delta: 0,
+      drives: [],
+      hidden_tau: [],
+      nodes: [],
+      synapses: [],
+    };
+    this._renderDrives(brain);
+    if (this.elBrainMeta) {
+      const dw = brain.mean_plastic_delta || 0;
+      this.elBrainMeta.textContent =
+        `${brain.synapse_count} syn • ${brain.active_hidden} hid • Δw ${dw.toFixed(2)}`;
     }
-
-    this._renderRegs(gp.regs || []);
+    this._renderBrainGraph(brain);
+    this._renderBrainNodes(brain.nodes || []);
   }
 
   _project3D(x, y, z, cx, cy, scale, maxExt = 18.0) {
@@ -476,12 +561,330 @@ export class CreatureInspector {
     }
   }
 
-  _renderRegs(regs) {
-    let lo = 0, hi = 44;
-    if (this.activeBank === 'memory') { lo = 44; hi = 60; }
-    else if (this.activeBank === 'outputs') { lo = 60; hi = 80; }
+  _renderDrives(brain) {
+    if (this.elRewardMod) {
+      const mod = brain.reward_mod || 0;
+      const sign = mod >= 0 ? '+' : '';
+      this.elRewardMod.textContent = `Mod ${sign}${mod.toFixed(2)}`;
+      if (mod > 0.05) {
+        this.elRewardMod.style.color = '#4ade80';
+        this.elRewardMod.style.background = 'rgba(74, 222, 128, 0.16)';
+      } else if (mod < -0.05) {
+        this.elRewardMod.style.color = '#fb7185';
+        this.elRewardMod.style.background = 'rgba(251, 113, 133, 0.18)';
+      } else {
+        this.elRewardMod.style.color = '';
+        this.elRewardMod.style.background = '';
+      }
+    }
+    if (!this.elDrives) return;
+    const drives = brain.drives || [];
+    this.elDrives.innerHTML = drives.map((d, idx) => {
+      const pct = Math.max(0, Math.min(100, (d.v || 0) * 100));
+      const cls = DRIVE_CSS_CLASSES[idx] || 'social';
+      return `<div class="drive-row">
+        <span class="drive-label">${d.n}</span>
+        <div class="drive-bar"><div class="drive-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
+        <span class="num">${pct.toFixed(0)}%</span>
+      </div>`;
+    }).join('');
+  }
 
-    const slice = regs.slice(lo, hi);
+  _renderBrainGraph(brain) {
+    if (!this.brainCanvas || !this.brainCtx) return;
+    const canvas = this.brainCanvas;
+    const nodes = brain.nodes || [];
+    const syns = brain.synapses || [];
+    const activeH = Math.max(0, Math.min(BRAIN_HIDDEN_COUNT, brain.active_hidden || 0));
+    const taus = brain.hidden_tau || [];
+
+    // Collect only connected inputs & outputs (ignoring inactive hidden endpoints) so layout stays legible.
+    const inSet = new Set();
+    const outSet = new Set();
+    for (const sy of syns) {
+      if (!sy.en) continue;
+      if (sy.s >= BRAIN_INPUT_COUNT && sy.s < BRAIN_INPUT_COUNT + BRAIN_HIDDEN_COUNT &&
+          (sy.s - BRAIN_INPUT_COUNT) >= activeH) continue;
+      if (sy.d >= BRAIN_INPUT_COUNT && sy.d < BRAIN_INPUT_COUNT + BRAIN_HIDDEN_COUNT &&
+          (sy.d - BRAIN_INPUT_COUNT) >= activeH) continue;
+      if (sy.s < BRAIN_INPUT_COUNT) inSet.add(sy.s);
+      if (sy.d >= BRAIN_INPUT_COUNT + BRAIN_HIDDEN_COUNT) outSet.add(sy.d);
+    }
+    const inList = Array.from(inSet).sort((a, b) => a - b);
+    const hidList = [];
+    for (let k = 0; k < activeH; ++k) hidList.push(BRAIN_INPUT_COUNT + k);
+    const outList = Array.from(outSet).sort((a, b) => a - b);
+
+    const maxCol = Math.max(inList.length, hidList.length, outList.length, 1);
+    const desiredH = Math.max(220, Math.min(360, maxCol * 13 + 26));
+    if (canvas.style.height !== `${desiredH}px`) {
+      canvas.style.height = `${desiredH}px`;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(220, Math.floor(rect.width || 320));
+    const h = Math.max(180, Math.floor(rect.height || desiredH));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+
+    const ctx = this.brainCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    this.brainNodeTargets = [];
+    this.brainEdgeTargets = [];
+
+    if (syns.length === 0 && activeH === 0) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.7)';
+      ctx.font = '11px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('(empty CTRNN brain)', w * 0.5, h * 0.5);
+      return;
+    }
+
+    const posMap = new Map();
+    const padTop = 13, padBot = 13;
+    const usableH = Math.max(40, h - padTop - padBot);
+    const xIn = 64;
+    const xHid = w * 0.5;
+    const xOut = w - 66;
+
+    const placeCol = (list, xPos) => {
+      const n = list.length;
+      for (let idx = 0; idx < n; ++idx) {
+        const yPos = n === 1 ? (padTop + usableH * 0.5) : (padTop + (idx / (n - 1)) * usableH);
+        posMap.set(list[idx], { x: xPos, y: yPos });
+      }
+    };
+    placeCol(inList, xIn);
+    placeCol(hidList, xHid);
+    placeCol(outList, xOut);
+
+    // Draw synapses
+    for (let idx = 0; idx < syns.length; ++idx) {
+      const sy = syns[idx];
+      if (!sy.en) continue;
+      const pA = posMap.get(sy.s);
+      const pB = posMap.get(sy.d);
+      if (!pA || !pB) continue;
+
+      const lw = sy.lw || 0;
+      const bw = sy.bw || 0;
+      const dw = lw - bw;
+      const absDw = Math.abs(dw);
+      const isPlastic = Math.abs(sy.p || 0) > 1e-4;
+      const isHoveredEdge = (idx === this.hoveredBrainEdge);
+      const isIncident = (this.hoveredBrainNode !== -1 &&
+        (sy.s === this.hoveredBrainNode || sy.d === this.hoveredBrainNode));
+      const dimmed = (this.hoveredBrainNode !== -1 && !isIncident) ||
+                     (this.hoveredBrainEdge !== -1 && !isHoveredEdge);
+
+      const srcVal = nodes[sy.s] ? (nodes[sy.s].v || 0) : 0;
+      const signal = Math.min(1, Math.abs(srcVal * lw) * 0.45);
+      const baseAlpha = dimmed ? 0.10 : (0.28 + 0.58 * signal);
+      const lineW = Math.max(0.9, Math.min(3.4, 0.7 + Math.abs(lw) * 0.55));
+      const col = lw >= 0 ? `rgba(56, 189, 248, ${baseAlpha.toFixed(2)})`
+                          : `rgba(251, 113, 133, ${baseAlpha.toFixed(2)})`;
+
+      const isSelf = sy.s === sy.d;
+      const isSameCol = !isSelf && Math.abs(pA.x - pB.x) < 2;
+      let ctrlX = 0, ctrlY = 0;
+      if (isSameCol) {
+        const dir = (sy.s < sy.d) ? 1 : -1;
+        ctrlX = pA.x + dir * (22 + Math.abs(pB.y - pA.y) * 0.22);
+        ctrlY = 0.5 * (pA.y + pB.y);
+      }
+
+      const strokePath = () => {
+        ctx.beginPath();
+        if (isSelf) {
+          ctx.arc(pA.x + 11, pA.y, 9, 0, Math.PI * 2);
+        } else if (isSameCol) {
+          ctx.moveTo(pA.x, pA.y);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, pB.x, pB.y);
+        } else {
+          ctx.moveTo(pA.x, pA.y);
+          ctx.lineTo(pB.x, pB.y);
+        }
+        ctx.stroke();
+      };
+
+      // Plasticity diff amber/gold halo when learned weight has diverged from genetic baseline
+      if (isPlastic && absDw > 0.02 && !dimmed) {
+        const haloAlpha = Math.min(0.85, 0.28 + absDw * 0.45);
+        ctx.strokeStyle = `rgba(251, 191, 36, ${haloAlpha.toFixed(2)})`;
+        ctx.lineWidth = lineW + 3.0;
+        ctx.setLineDash([]);
+        strokePath();
+      }
+
+      ctx.strokeStyle = isHoveredEdge ? '#ffffff' : col;
+      ctx.lineWidth = isHoveredEdge ? (lineW + 1.4) : lineW;
+      ctx.setLineDash(isPlastic && absDw <= 0.02 ? [3, 2] : []);
+      strokePath();
+      ctx.setLineDash([]);
+
+      this.brainEdgeTargets.push({
+        idx,
+        sy,
+        ax: pA.x,
+        ay: pA.y,
+        bx: isSelf ? (pA.x + 20) : pB.x,
+        by: pB.y,
+        cx: ctrlX,
+        cy: ctrlY,
+        isSelf,
+        isSameCol,
+      });
+    }
+
+    // Draw nodes
+    const compact = maxCol > 18;
+    const drawNode = (nodeId, colKind) => {
+      const p = posMap.get(nodeId);
+      if (!p) return;
+      const nd = nodes[nodeId] || { n: `#${nodeId}`, v: 0 };
+      const v = Math.max(-1, Math.min(1, nd.v || 0));
+      const isHovered = (nodeId === this.hoveredBrainNode);
+      const isDrive = nodeId >= BRAIN_SENSOR_COUNT && nodeId < BRAIN_INPUT_COUNT;
+      const rad = colKind === 'hid' ? (compact ? 5.6 : 6.2) : (compact ? 3.5 : 4.2);
+
+      // Hidden time-constant ring (larger outer ring = longer memory tau)
+      if (colKind === 'hid') {
+        const tau = taus[nodeId - BRAIN_INPUT_COUNT] || 0.5;
+        const tauNorm = Math.max(0, Math.min(1, Math.log(tau / 0.05) / Math.log(8.0 / 0.05)));
+        ctx.strokeStyle = `rgba(148, 163, 184, ${(0.25 + 0.45 * tauNorm).toFixed(2)})`;
+        ctx.lineWidth = 1.2 + tauNorm * 1.4;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, rad + 2.6, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Fill colored by live firing value
+      const absV = Math.abs(v);
+      let fill = '#1e293b';
+      if (absV > 0.04) {
+        fill = v >= 0
+          ? `rgba(56, 189, 248, ${(0.30 + 0.70 * absV).toFixed(2)})`
+          : `rgba(251, 113, 133, ${(0.30 + 0.70 * absV).toFixed(2)})`;
+      }
+      ctx.fillStyle = fill;
+      ctx.strokeStyle = isHovered ? '#ffffff' : (isDrive ? '#fbbf24' : 'rgba(226, 232, 240, 0.55)');
+      ctx.lineWidth = isHovered ? 2.0 : 1.1;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Compact node labels
+      ctx.font = compact ? '7.5px ui-monospace, monospace' : '8px ui-monospace, monospace';
+      ctx.fillStyle = isHovered ? '#ffffff' : (isDrive ? '#fcd34d' : 'rgba(203, 213, 225, 0.85)');
+      ctx.textBaseline = 'middle';
+      const shortName = (nd.n || '').replace(/^[SDO]_/, '').slice(0, 9);
+      if (colKind === 'in') {
+        ctx.textAlign = 'right';
+        ctx.fillText(shortName, p.x - rad - 3, p.y);
+      } else if (colKind === 'out') {
+        ctx.textAlign = 'left';
+        ctx.fillText(shortName, p.x + rad + 3, p.y);
+      } else {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = absV > 0.45 ? '#0b1220' : '#e2e8f0';
+        ctx.fillText(String(nodeId - BRAIN_INPUT_COUNT), p.x, p.y + 0.5);
+      }
+
+      this.brainNodeTargets.push({ nodeId, x: p.x, y: p.y, rad: rad + 4, nd, colKind });
+    };
+
+    for (const id of inList) drawNode(id, 'in');
+    for (const id of hidList) drawNode(id, 'hid');
+    for (const id of outList) drawNode(id, 'out');
+  }
+
+  _onBrainHover(ev) {
+    if (!this.brainCanvas || !this.lastData || !this.lastData.found || !this.lastData.brain) return;
+    const rect = this.brainCanvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const my = ev.clientY - rect.top;
+
+    let hitNode = -1;
+    let hitNodeObj = null;
+    for (const t of this.brainNodeTargets) {
+      if (Math.hypot(mx - t.x, my - t.y) <= t.rad) {
+        hitNode = t.nodeId;
+        hitNodeObj = t;
+        break;
+      }
+    }
+
+    let hitEdge = -1;
+    let hitEdgeObj = null;
+    if (hitNode === -1) {
+      let bestD = 6.0;
+      for (const e of this.brainEdgeTargets) {
+        const d = e.isSelf
+          ? Math.abs(Math.hypot(mx - (e.ax + 11), my - e.ay) - 9)
+          : (e.isSameCol
+            ? distPointToQuadBezier2D(mx, my, e.ax, e.ay, e.cx, e.cy, e.bx, e.by)
+            : distPointToSeg2D(mx, my, e.ax, e.ay, e.bx, e.by));
+        if (d < bestD) {
+          bestD = d;
+          hitEdge = e.idx;
+          hitEdgeObj = e;
+        }
+      }
+    }
+
+    if (hitNode !== this.hoveredBrainNode || hitEdge !== this.hoveredBrainEdge) {
+      this.hoveredBrainNode = hitNode;
+      this.hoveredBrainEdge = hitEdge;
+      this._renderBrainGraph(this.lastData.brain);
+    }
+
+    if (this.elBrainHover) {
+      const nodes = this.lastData.brain.nodes || [];
+      if (hitNodeObj) {
+        const v = hitNodeObj.nd.v || 0;
+        let extra = '';
+        if (hitNodeObj.colKind === 'hid') {
+          const tau = (this.lastData.brain.hidden_tau || [])[hitNode - BRAIN_INPUT_COUNT];
+          if (tau !== undefined) extra = ` • τ=${tau.toFixed(2)}s`;
+        }
+        this.elBrainHover.textContent = `${hitNodeObj.nd.n} = ${v.toFixed(3)}${extra}`;
+      } else if (hitEdgeObj) {
+        const sy = hitEdgeObj.sy;
+        const sn = nodes[sy.s] ? nodes[sy.s].n : `#${sy.s}`;
+        const dn = nodes[sy.d] ? nodes[sy.d].n : `#${sy.d}`;
+        const dw = (sy.lw || 0) - (sy.bw || 0);
+        const pTag = Math.abs(sy.p || 0) > 1e-4
+          ? ` [${PLASTIC_RULE_NAMES[sy.r || 0]} η=${sy.p.toFixed(2)} Δ${dw >= 0 ? '+' : ''}${dw.toFixed(2)}]`
+          : '';
+        this.elBrainHover.textContent =
+          `${sn} → ${dn} w=${(sy.lw || 0).toFixed(2)} (base ${(sy.bw || 0).toFixed(2)})${pTag}`;
+      } else {
+        this.elBrainHover.textContent = 'Hover node or synapse • Gold halo = learned Δw';
+      }
+    }
+  }
+
+  _renderBrainNodes(nodes) {
+    if (!this.elBrainNodes) return;
+    let lo = 0, hi = BRAIN_SENSOR_COUNT;
+    if (this.activeBank === 'drives') {
+      lo = BRAIN_SENSOR_COUNT;
+      hi = BRAIN_INPUT_COUNT;
+    } else if (this.activeBank === 'hidden') {
+      lo = BRAIN_INPUT_COUNT;
+      hi = BRAIN_INPUT_COUNT + BRAIN_HIDDEN_COUNT;
+    } else if (this.activeBank === 'outputs') {
+      lo = BRAIN_INPUT_COUNT + BRAIN_HIDDEN_COUNT;
+      hi = BRAIN_TOTAL_NODES;
+    }
+
+    const slice = nodes.slice(lo, hi);
     const html = slice.map((r) => {
       const clamped = Math.max(-1, Math.min(1, r.v));
       const left = clamped >= 0 ? 50 : 50 + clamped * 50;
@@ -492,6 +895,6 @@ export class CreatureInspector {
         <div class="reg-bar"><div class="reg-bar-fill" style="left:${left.toFixed(1)}%;width:${width.toFixed(1)}%;background:${barCol}"></div></div>
       </div>`;
     }).join('');
-    this.elGpRegs.innerHTML = html;
+    this.elBrainNodes.innerHTML = html;
   }
 }

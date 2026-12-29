@@ -360,6 +360,13 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK(insp.find("\"S_ALTITUDE\"") != std::string::npos);
     CC_CHECK(insp.find("\"S_UPDRAFT\"") != std::string::npos);
     CC_CHECK(insp.find("\"S_MICRO_DIST\"") != std::string::npos);
+    CC_CHECK(insp.find("\"brain\":{") != std::string::npos);
+    CC_CHECK(insp.find("\"drives\":[") != std::string::npos);
+    CC_CHECK(insp.find("\"synapses\":[") != std::string::npos);
+    CC_CHECK(insp.find("\"acoustics\":{") != std::string::npos);
+    CC_CHECK(insp.find("\"D_HUNGER\"") != std::string::npos);
+    CC_CHECK(insp.find("\"S_THREAT_DIST\"") != std::string::npos);
+    CC_CHECK(insp.find("\"S_SOUND_INTENSITY\"") != std::string::npos);
 
     const std::string anal = cc::encode_analytics_json(st, 60.0f, false, false, 10);
     CC_CHECK(anal.find("\"active_groups\":") != std::string::npos);

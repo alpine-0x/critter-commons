@@ -147,15 +147,15 @@
       <!-- Right Collapsible Drawer -->
       <aside id="drawer">
         <nav class="tabs">
-          <button class="tab-btn active" data-tab="inspector">Inspector & GP</button>
+          <button class="tab-btn active" data-tab="inspector">Inspector & Brain</button>
           <button class="tab-btn" data-tab="analytics">Ecology & Clades</button>
           <button class="tab-btn" data-tab="sandbox">Climate & World</button>
         </nav>
 
-        <!-- Tab 1: Deep 3D Creature Inspector & GP Bytecode Debugger -->
+        <!-- Tab 1: Deep 3D Creature Inspector & Plastic CTRNN Brain Debugger -->
         <section id="tab-inspector" class="tab-panel active">
           <div id="insp-empty" class="empty-state">
-            Click any 3D creature in the viewport to inspect its articulated limb tree, CPG oscillators, oxygen/hydration vitals, 3D vision cone, and live Linear GP registers.
+            Click any 3D creature in the viewport to inspect its articulated limb tree, CPG oscillators, oxygen/hydration vitals, 3-slot 3D vision, acoustics, homeostatic drives, and live Plastic CTRNN brain.
           </div>
 
           <div id="insp-body" class="hidden">
@@ -211,22 +211,32 @@
 
             <div class="card">
               <div class="card-hdr">
-                <span>Linear GP Bytecode</span>
-                <span id="insp-gp-meta" class="muted">0 inst • 0 steps</span>
+                <span>Homeostatic Drives</span>
+                <span id="insp-reward-mod" class="tag">Mod 0.00</span>
               </div>
-              <pre id="insp-gp-code" class="gp-code"></pre>
+              <div id="insp-drives" class="drives-grid"></div>
             </div>
 
             <div class="card">
               <div class="card-hdr">
-                <span>Live 3D GP Register Bank (80)</span>
+                <span>Plastic CTRNN Brain</span>
+                <span id="insp-brain-meta" class="muted">0 syn • 0 hid</span>
+              </div>
+              <canvas id="brain-canvas" width="320" height="220"></canvas>
+              <div id="insp-brain-hover" class="brain-hover muted">Hover node or synapse • Gold halo = learned Δw</div>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr">
+                <span>Live Neural Bank (112)</span>
                 <div class="reg-tabs">
                   <button class="reg-tab active" data-bank="sensors">Sensors</button>
-                  <button class="reg-tab" data-bank="memory">Memory</button>
+                  <button class="reg-tab" data-bank="drives">Drives</button>
+                  <button class="reg-tab" data-bank="hidden">Hidden</button>
                   <button class="reg-tab" data-bank="outputs">Outputs</button>
                 </div>
               </div>
-              <div id="insp-gp-regs" class="reg-grid"></div>
+              <div id="insp-brain-nodes" class="reg-grid"></div>
             </div>
           </div>
         </section>

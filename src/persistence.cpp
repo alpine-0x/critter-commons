@@ -366,48 +366,116 @@ bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
            r.read_finite_f32(t.sexual_dimorphism);
 }
 
-void write_program(BinaryWriter& w, const GpProgram& p) {
-    const uint8_t n = std::min<uint8_t>(p.length, static_cast<uint8_t>(kMaxGpInstructions));
-    w.write_u8(n);
+void write_brain(BinaryWriter& w, const BrainGenome& b) {
+    const uint16_t n = std::min<uint16_t>(b.synapse_count, static_cast<uint16_t>(kMaxBrainSynapses));
+    w.write_u16(n);
+    w.write_u8(b.active_hidden);
+    w.write_u8(b.plasticity_decay_q);
+    for (uint32_t k = 0; k < kBrainHiddenCount; ++k) {
+        w.write_f32(b.hidden_tau[k]);
+        w.write_f32(b.hidden_bias[k]);
+    }
+    for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
+        w.write_f32(b.output_bias[m]);
+    }
     for (uint32_t i = 0; i < n; ++i) {
-        const GpInstruction& inst = p.code[i];
-        w.write_u8(inst.opcode);
-        w.write_u8(inst.dst);
-        w.write_u8(inst.src0);
-        w.write_u8(inst.src1);
-        w.write_u8(inst.src2);
-        w.write_u8(inst.flags);
-        w.write_i16(inst.imm);
+        const BrainSynapse& s = b.synapses[i];
+        w.write_u8(s.src);
+        w.write_u8(s.dst);
+        w.write_i16(s.weight_q);
+        w.write_i8(s.plastic_q);
+        w.write_u8(s.flags);
     }
 }
 
-bool read_program(BinaryReader& r, GpProgram& p) {
-    p = GpProgram{};
-    uint8_t n = 0;
-    if (!r.read_u8(n) || n > kMaxGpInstructions) {
+bool read_brain(BinaryReader& r, BrainGenome& b) {
+    b = BrainGenome{};
+    uint16_t n = 0;
+    if (!r.read_u16(n) || n > kMaxBrainSynapses ||
+        !r.read_u8(b.active_hidden) ||
+        b.active_hidden < kMinActiveHidden || b.active_hidden > kMaxActiveHidden ||
+        !r.read_u8(b.plasticity_decay_q)) {
         return false;
     }
-    p.length = n;
-    for (uint32_t i = 0; i < n; ++i) {
-        GpInstruction& inst = p.code[i];
-        if (!r.read_u8(inst.opcode) || !r.read_u8(inst.dst) || !r.read_u8(inst.src0) ||
-            !r.read_u8(inst.src1) || !r.read_u8(inst.src2) || !r.read_u8(inst.flags) ||
-            !r.read_i16(inst.imm)) {
+    for (uint32_t k = 0; k < kBrainHiddenCount; ++k) {
+        if (!r.read_finite_f32(b.hidden_tau[k]) || b.hidden_tau[k] <= 0.0f ||
+            !r.read_finite_f32(b.hidden_bias[k])) {
             return false;
         }
     }
-    sanitize_program(p);
+    for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
+        if (!r.read_finite_f32(b.output_bias[m])) {
+            return false;
+        }
+    }
+    b.synapse_count = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        BrainSynapse& s = b.synapses[i];
+        if (!r.read_u8(s.src) || !r.read_u8(s.dst) || !r.read_i16(s.weight_q) ||
+            !r.read_i8(s.plastic_q) || !r.read_u8(s.flags)) {
+            return false;
+        }
+    }
+    sanitize_brain(b);
+    return true;
+}
+
+void write_brain_runtime(BinaryWriter& w, const BrainRuntimeState& st, uint16_t synapse_count) {
+    const uint32_t n = std::min<uint32_t>(synapse_count, kMaxBrainSynapses);
+    for (float h : st.hidden) {
+        w.write_f32(h);
+    }
+    for (uint32_t s = 0; s < n; ++s) {
+        w.write_f32(st.live_weights[s]);
+    }
+    for (float d : st.drives) {
+        w.write_f32(d);
+    }
+    w.write_f32(st.last_reward_mod);
+    w.write_f32(st.prev_energy_frac);
+    w.write_f32(st.prev_hp_frac);
+    w.write_f32(st.prev_toxin);
+}
+
+bool read_brain_runtime(BinaryReader& r, BrainRuntimeState& st, uint16_t synapse_count) {
+    st = BrainRuntimeState{};
+    const uint32_t n = std::min<uint32_t>(synapse_count, kMaxBrainSynapses);
+    for (float& h : st.hidden) {
+        if (!r.read_finite_f32(h)) return false;
+        h = std::clamp(h, -1.0f, 1.0f);
+    }
+    for (uint32_t s = 0; s < n; ++s) {
+        if (!r.read_finite_f32(st.live_weights[s])) return false;
+        st.live_weights[s] = std::clamp(st.live_weights[s], -kBrainLiveWeightMax, kBrainLiveWeightMax);
+    }
+    for (uint32_t s = n; s < kMaxBrainSynapses; ++s) {
+        st.live_weights[s] = 0.0f;
+    }
+    for (float& d : st.drives) {
+        if (!r.read_finite_f32(d)) return false;
+        d = std::clamp(d, 0.0f, 1.0f);
+    }
+    if (!r.read_finite_f32(st.last_reward_mod) ||
+        !r.read_finite_f32(st.prev_energy_frac) ||
+        !r.read_finite_f32(st.prev_hp_frac) ||
+        !r.read_finite_f32(st.prev_toxin)) {
+        return false;
+    }
+    st.last_reward_mod = std::clamp(st.last_reward_mod, -1.0f, 1.0f);
+    st.prev_energy_frac = std::clamp(st.prev_energy_frac, 0.0f, 1.0f);
+    st.prev_hp_frac = std::clamp(st.prev_hp_frac, 0.0f, 1.0f);
+    st.prev_toxin = std::clamp(st.prev_toxin, 0.0f, 5.0f);
     return true;
 }
 
 void write_genome(BinaryWriter& w, const Genome& g) {
     write_blueprint(w, g.blueprint);
     write_traits(w, g.traits);
-    write_program(w, g.program);
+    write_brain(w, g.brain);
 }
 
 bool read_genome(BinaryReader& r, Genome& g) {
-    if (!read_blueprint(r, g.blueprint) || !read_traits(r, g.traits) || !read_program(r, g.program)) {
+    if (!read_blueprint(r, g.blueprint) || !read_traits(r, g.traits) || !read_brain(r, g.brain)) {
         return false;
     }
     sanitize_genome(g);
@@ -699,6 +767,12 @@ void write_actuators(BinaryWriter& w, const ActuatorState& a, bool manual_ctrl) 
     w.write_f32(a.social_signal);
     w.write_f32(a.share_care);
     w.write_f32(a.dominance_act);
+    w.write_f32(a.display);
+    w.write_f32(a.vocal);
+    w.write_f32(a.launch);
+    w.write_f32(a.shock);
+    w.write_f32(a.carry);
+    w.write_f32(a.court);
 }
 
 bool read_actuators(BinaryReader& r, ActuatorState& a) {
@@ -725,7 +799,13 @@ bool read_actuators(BinaryReader& r, ActuatorState& a) {
         r.read_finite_f32(a.social_cohesion) &&
         r.read_finite_f32(a.social_signal) &&
         r.read_finite_f32(a.share_care) &&
-        r.read_finite_f32(a.dominance_act);
+        r.read_finite_f32(a.dominance_act) &&
+        r.read_finite_f32(a.display) &&
+        r.read_finite_f32(a.vocal) &&
+        r.read_finite_f32(a.launch) &&
+        r.read_finite_f32(a.shock) &&
+        r.read_finite_f32(a.carry) &&
+        r.read_finite_f32(a.court);
     a.thrust = a.gait_drive;
     return ok;
 }
@@ -985,10 +1065,8 @@ struct WorldPersistenceAccess {
             write_blueprint(w, p.blueprint[i]);
             write_body_state(w, p.body[i], p.blueprint[i].count);
             write_traits(w, p.traits[i]);
-            write_program(w, p.brain[i]);
-            for (float m : p.brain_mem[i]) {
-                w.write_f32(m);
-            }
+            write_brain(w, p.brain[i]);
+            write_brain_runtime(w, p.brain_state[i], p.brain[i].synapse_count);
             write_actuators(w, p.actuators[i], (p.flags[i] & kEntityFlagManualControl) != 0U);
 
             w.write_u8(static_cast<uint8_t>(p.latch_type[i]));
@@ -1090,6 +1168,25 @@ struct WorldPersistenceAccess {
             w.write_f32(mp.energy[i]);
             w.write_u32(mp.age_ticks[i]);
             w.write_f32(mp.phase[i]);
+        }
+
+        // 7. AcousticField state
+        const AcousticField& ac = sim.acoustics_;
+        w.write_u32(ac.count_);
+        for (uint32_t i = 0; i < ac.count_; ++i) {
+            const AcousticEvent& ev = ac.events_[i];
+            w.write_f32(ev.x);
+            w.write_f32(ev.y);
+            w.write_f32(ev.z);
+            w.write_f32(ev.intensity);
+            w.write_f32(ev.radius);
+            w.write_f32(ev.pitch);
+            w.write_u64(ev.source_id);
+            w.write_u32(ev.species_id);
+            w.write_u32(ev.group_id);
+            w.write_u32(ev.family_id);
+            w.write_u8(static_cast<uint8_t>(ev.kind));
+            w.write_u8(ev.is_underwater);
         }
 
         return wrap_with_header(kWorldMagic, kWorldFormatVersion, w.buffer());
@@ -1254,7 +1351,7 @@ struct WorldPersistenceAccess {
             if (!read_blueprint(r, p.blueprint[i]) ||
                 !read_body_state(r, p.body[i], p.blueprint[i].count) ||
                 !read_traits(r, p.traits[i]) ||
-                !read_program(r, p.brain[i])) {
+                !read_brain(r, p.brain[i])) {
                 return fail("Truncated or invalid entity morphology/genome in .ccworld");
             }
             if (!validate_entity_blueprint(p.blueprint[i])) {
@@ -1319,10 +1416,8 @@ struct WorldPersistenceAccess {
                 1.0f / std::max(p.body[i].inertia_diag.y, 1e-4f),
                 1.0f / std::max(p.body[i].inertia_diag.z, 1e-4f)
             };
-            for (float& m : p.brain_mem[i]) {
-                if (!r.read_finite_f32(m)) {
-                    return fail("Invalid brain memory register in .ccworld");
-                }
+            if (!read_brain_runtime(r, p.brain_state[i], p.brain[i].synapse_count)) {
+                return fail("Invalid brain runtime state in .ccworld");
             }
             if (!read_actuators(r, p.actuators[i])) {
                 return fail("Invalid actuator state in .ccworld");
@@ -1564,6 +1659,38 @@ struct WorldPersistenceAccess {
             mp.eaten_flag[i] = 0U;
         }
         mp.rebuild_spatial_grid(cfg);
+
+        // 7. AcousticField state
+        AcousticField& ac = sim->acoustics_;
+        ac.clear();
+        uint32_t ac_cnt = 0U;
+        if (!r.read_u32(ac_cnt) || ac_cnt > ac.capacity_) {
+            return fail("Invalid AcousticField count in .ccworld");
+        }
+        if (static_cast<uint64_t>(ac_cnt) * 46ULL > static_cast<uint64_t>(r.remaining())) {
+            return fail("Truncated AcousticField payload in .ccworld");
+        }
+        for (uint32_t i = 0; i < ac_cnt; ++i) {
+            AcousticEvent ev{};
+            uint8_t kind_raw = 0U;
+            if (!r.read_finite_f32(ev.x) ||
+                !r.read_finite_f32(ev.y) ||
+                !r.read_finite_f32(ev.z) ||
+                !r.read_finite_f32(ev.intensity) || ev.intensity < 0.0f || ev.intensity > 1.5f ||
+                !r.read_finite_f32(ev.radius) || ev.radius < 0.0f || ev.radius > 2000.0f ||
+                !r.read_finite_f32(ev.pitch) || ev.pitch < 0.0f || ev.pitch > 1.0f ||
+                !r.read_u64(ev.source_id) ||
+                !r.read_u32(ev.species_id) ||
+                !r.read_u32(ev.group_id) ||
+                !r.read_u32(ev.family_id) ||
+                !r.read_u8(kind_raw) || kind_raw >= static_cast<uint8_t>(SoundKind::Count) ||
+                !r.read_u8(ev.is_underwater) || ev.is_underwater > 1U) {
+                return fail("Invalid AcousticEvent in .ccworld");
+            }
+            ev.kind = static_cast<SoundKind>(kind_raw);
+            ac.events_[ac.count_++] = ev;
+        }
+        ac.rebuild_spatial_grid(cfg);
 
         if (r.remaining() != 0U) {
             return fail("Unexpected trailing bytes in .ccworld payload");

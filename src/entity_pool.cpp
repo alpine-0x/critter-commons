@@ -77,10 +77,10 @@ void EntityPool::init(uint32_t capacity) {
     blueprint.assign(capacity, BodyBlueprint{});
     body.assign(capacity, BodyState{});
     traits.assign(capacity, PhysiologyTraits{});
-    brain.assign(capacity, GpProgram{});
-    brain_mem.assign(capacity, std::array<float, kGpMemoryCount>{});
+    brain.assign(capacity, BrainGenome{});
+    brain_state.assign(capacity, BrainRuntimeState{});
     actuators.assign(capacity, ActuatorState{});
-    vision.assign(capacity, VisionReading{});
+    vision.assign(capacity, MultiVisionReading{});
     latch_type.assign(capacity, LatchType::None);
     latch_target.assign(capacity, kInvalidHandle);
     latch_local_cell.assign(capacity, 0U);
@@ -147,6 +147,10 @@ void EntityPool::init(uint32_t capacity) {
     sensed_micro_dist.assign(capacity, 1.0f);
     sensed_micro_ang.assign(capacity, 0.0f);
     nearest_micro_idx.assign(capacity, EntityHandle::kInvalidSlot);
+    sensed_sound_intensity.assign(capacity, 0.0f);
+    sensed_sound_ang.assign(capacity, 0.0f);
+    sensed_sound_pitch.assign(capacity, 0.0f);
+    sensed_sound_is_kin.assign(capacity, 0.0f);
 
     dense_to_slot_.assign(capacity, EntityHandle::kInvalidSlot);
     slot_to_dense_.assign(capacity, EntityHandle::kInvalidSlot);
@@ -320,16 +324,22 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     color_g[idx] = traits[idx].base_g;
     color_b[idx] = traits[idx].base_b;
 
-    if (desc.use_program) {
-        brain[idx] = desc.program;
-        sanitize_program(brain[idx]);
+    if (desc.use_brain) {
+        brain[idx] = desc.brain;
+        sanitize_brain(brain[idx]);
     } else {
-        brain[idx] = GpProgram{};
+        brain[idx] = BrainGenome{};
     }
-    brain_mem[idx].fill(0.0f);
+    init_brain_runtime(
+        brain_state[idx],
+        brain[idx],
+        energy[idx] / std::max(max_energy[idx], 1e-4f),
+        hp[idx] / std::max(max_hp[idx], 1e-4f),
+        0.0f
+    );
 
     actuators[idx] = ActuatorState{};
-    vision[idx] = VisionReading{};
+    vision[idx] = MultiVisionReading{};
     latch_type[idx] = LatchType::None;
     latch_target[idx] = kInvalidHandle;
     latch_local_cell[idx] = 0U;
@@ -400,6 +410,10 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     sensed_micro_dist[idx] = 1.0f;
     sensed_micro_ang[idx] = 0.0f;
     nearest_micro_idx[idx] = EntityHandle::kInvalidSlot;
+    sensed_sound_intensity[idx] = 0.0f;
+    sensed_sound_ang[idx] = 0.0f;
+    sensed_sound_pitch[idx] = 0.0f;
+    sensed_sound_is_kin[idx] = 0.0f;
 
     return EntityHandle{slot, slot_generation_[slot]};
 }
@@ -511,7 +525,7 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     body[dst] = body[src];
     traits[dst] = traits[src];
     brain[dst] = brain[src];
-    brain_mem[dst] = brain_mem[src];
+    brain_state[dst] = brain_state[src];
     actuators[dst] = actuators[src];
     vision[dst] = vision[src];
     latch_type[dst] = latch_type[src];
@@ -580,6 +594,10 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     sensed_micro_dist[dst] = sensed_micro_dist[src];
     sensed_micro_ang[dst] = sensed_micro_ang[src];
     nearest_micro_idx[dst] = nearest_micro_idx[src];
+    sensed_sound_intensity[dst] = sensed_sound_intensity[src];
+    sensed_sound_ang[dst] = sensed_sound_ang[src];
+    sensed_sound_pitch[dst] = sensed_sound_pitch[src];
+    sensed_sound_is_kin[dst] = sensed_sound_is_kin[src];
 }
 
 } // namespace cc

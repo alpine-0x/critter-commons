@@ -38,7 +38,7 @@ void test_genome_roundtrip_memory_and_file() {
     orig.generation = 17U;
     orig.name = "apex_predator_clade_alpha";
     orig.genome.blueprint = cc::make_predator_blueprint();
-    orig.genome.program = cc::make_predator_program();
+    orig.genome.brain = cc::make_aquatic_hunter_brain();
     orig.genome.traits.diet = 0.88f;
     orig.genome.traits.toxin_resistance = 0.62f;
     orig.genome.traits.temp_preference = 16.5f;
@@ -64,7 +64,7 @@ void test_genome_roundtrip_memory_and_file() {
     CC_CHECK_EQ(loaded.generation, orig.generation);
     CC_CHECK_EQ(loaded.name, orig.name);
     CC_CHECK_NEAR(cc::compute_genome_distance(loaded.genome, orig.genome), 0.0f, 1e-6f);
-    CC_CHECK(loaded.genome.program == orig.genome.program);
+    CC_CHECK(loaded.genome.brain == orig.genome.brain);
     CC_CHECK_EQ(loaded.genome.blueprint.count, orig.genome.blueprint.count);
     CC_CHECK_EQ(loaded.genome.blueprint.bilateral_symmetry, orig.genome.blueprint.bilateral_symmetry);
     CC_CHECK_NEAR(loaded.genome.traits.mutation_rate, orig.genome.traits.mutation_rate, 1e-6f);
@@ -81,18 +81,18 @@ void test_genome_roundtrip_memory_and_file() {
     CC_CHECK_EQ(from_file.species_id, orig.species_id);
     CC_CHECK_NEAR(cc::compute_genome_distance(from_file.genome, orig.genome), 0.0f, 1e-6f);
 
-    // 3. Edge case: empty program + empty name + max-size 32-cell blueprint.
+    // 3. Edge case: empty brain + empty name + 1-segment blueprint.
     cc::GenomeFileData edge{};
     edge.species_id = 0U;
     edge.generation = 0U;
     edge.name = "";
     edge.genome.blueprint.count = 1U;
     edge.genome.blueprint.segments[0] = cc::sanitize_segment(cc::SegmentGene{}, true);
-    edge.genome.program.length = 0U;
+    edge.genome.brain.synapse_count = 0U;
     const auto edge_bytes = cc::serialize_genome(edge);
     cc::GenomeFileData edge_out{};
     CC_CHECK(cc::deserialize_genome(edge_bytes.data(), edge_bytes.size(), edge_out, &err));
-    CC_CHECK_EQ(edge_out.genome.program.length, 0U);
+    CC_CHECK_EQ(edge_out.genome.brain.synapse_count, 0U);
     CC_CHECK_EQ(edge_out.name, "");
 }
 
@@ -185,15 +185,14 @@ void test_world_roundtrip_and_bitwise_continuation() {
         if (loaded) {
             CC_CHECK_EQ(loaded->compute_state_hash(), orig.compute_state_hash());
 
-            // Live GP debugger immediately after reload (before step()) must match pre-save live sensors!
-            cc::GpVmDebugState dbg_orig{};
-            cc::GpVmDebugState dbg_load{};
-            CC_CHECK(orig.evaluate_entity_gp_debug(0U, dbg_orig));
-            CC_CHECK(loaded->evaluate_entity_gp_debug(0U, dbg_load));
-            CC_CHECK_EQ(dbg_load.steps_executed, dbg_orig.steps_executed);
-            CC_CHECK(dbg_load.regs[cc::S_NUTRIENT] > 0.0f);
-            for (size_t r = 0; r < cc::kGpTotalRegs; ++r) {
-                CC_CHECK_NEAR(dbg_load.regs[r], dbg_orig.regs[r], 1e-6f);
+            // Live CTRNN debugger immediately after reload (before step()) must match pre-save live sensors!
+            cc::BrainDebugState dbg_orig{};
+            cc::BrainDebugState dbg_load{};
+            CC_CHECK(orig.evaluate_entity_brain_debug(0U, dbg_orig));
+            CC_CHECK(loaded->evaluate_entity_brain_debug(0U, dbg_load));
+            CC_CHECK(dbg_load.nodes[cc::S_NUTRIENT] > 0.0f);
+            for (size_t r = 0; r < cc::kBrainTotalNodes; ++r) {
+                CC_CHECK_NEAR(dbg_load.nodes[r], dbg_orig.nodes[r], 1e-6f);
             }
 
             orig.step_n(80);
@@ -325,7 +324,7 @@ void test_corrupt_and_adversarial_inputs_rejected() {
     cc::GenomeFileData g{};
     g.name = "valid";
     g.genome.blueprint = cc::make_grazer_blueprint();
-    g.genome.program = cc::make_grazer_program();
+    g.genome.brain = cc::make_aquatic_grazer_brain();
     const auto gbytes = cc::serialize_genome(g);
 
     cc::WorldConfig cfg{};
@@ -377,16 +376,15 @@ void test_corrupt_and_adversarial_inputs_rejected() {
     CC_CHECK(!cc::load_genome_file("/nonexistent_dir_cc_12345/a.ccgenome", g_out, &err));
     CC_CHECK(cc::load_world_file("/nonexistent_dir_cc_12345/a.ccworld", &err) == nullptr);
 
-    // Live non-mutating GP debugger inspection check on a real simulation entity.
+    // Live non-mutating CTRNN debugger inspection check on a real simulation entity.
     sim.step_n(5);
     CC_CHECK(sim.entities().count() > 0U);
     const uint64_t hash_before_dbg = sim.compute_state_hash();
-    cc::GpVmDebugState dbg{};
-    CC_CHECK(sim.evaluate_entity_gp_debug(0U, dbg));
-    CC_CHECK(dbg.steps_executed > 0U);
-    CC_CHECK(std::isfinite(dbg.regs[cc::S_ENERGY]));
+    cc::BrainDebugState dbg{};
+    CC_CHECK(sim.evaluate_entity_brain_debug(0U, dbg));
+    CC_CHECK(std::isfinite(dbg.nodes[cc::S_ENERGY]));
     CC_CHECK_EQ(sim.compute_state_hash(), hash_before_dbg); // Must not mutate simulation state!
-    CC_CHECK(!sim.evaluate_entity_gp_debug(999999U, dbg));
+    CC_CHECK(!sim.evaluate_entity_brain_debug(999999U, dbg));
 
     // Crafted valid-checksum .ccworld payloads with mutated internal invariants MUST be rejected!
     {
@@ -731,8 +729,8 @@ void test_mutate_active_entity_near_neighbor_save_load_determinism() {
         da.use_blueprint = true;
         da.blueprint = cc::make_raptorial_predator_blueprint();
         da.traits = cc::make_raptorial_predator_traits();
-        da.use_program = true;
-        da.program = cc::make_archetype_genome(6).program;
+        da.use_brain = true;
+        da.brain = cc::make_archetype_genome(6).brain;
         da.initial_energy_ratio = 0.9f;
         da.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
         const auto ha = sim.spawn_entity(da);
@@ -746,8 +744,8 @@ void test_mutate_active_entity_near_neighbor_save_load_determinism() {
         db.use_blueprint = true;
         db.blueprint = cc::make_quadruped_grazer_blueprint();
         db.traits = cc::make_quadruped_grazer_traits();
-        db.use_program = true;
-        db.program = cc::make_archetype_genome(5).program;
+        db.use_brain = true;
+        db.brain = cc::make_archetype_genome(5).brain;
         db.initial_energy_ratio = 0.9f;
         db.flags = cc::kEntityFlagAlive;
         const auto hb = sim.spawn_entity(db);
@@ -821,15 +819,15 @@ void test_mutate_active_entity_near_neighbor_save_load_determinism() {
             CC_CHECK_EQ(body_load.poses[k].local_orient.z, body_live.poses[k].local_orient.z);
         }
 
-        // Verify live GP debugger (3D Eye vision + sensors) matches immediately after reload.
+        // Verify live CTRNN debugger (3-slot vision + acoustics + sensors) matches immediately after reload.
         const uint32_t ib_live = sim.entities().resolve_dense(hb);
         const uint32_t ib_load = loaded->entities().resolve_dense(hb);
-        cc::GpVmDebugState dbg_live{};
-        cc::GpVmDebugState dbg_load{};
-        CC_CHECK(sim.evaluate_entity_gp_debug(ib_live, dbg_live));
-        CC_CHECK(loaded->evaluate_entity_gp_debug(ib_load, dbg_load));
-        for (size_t r = 0; r < cc::kGpTotalRegs; ++r) {
-            CC_CHECK_EQ(dbg_load.regs[r], dbg_live.regs[r]);
+        cc::BrainDebugState dbg_live{};
+        cc::BrainDebugState dbg_load{};
+        CC_CHECK(sim.evaluate_entity_brain_debug(ib_live, dbg_live));
+        CC_CHECK(loaded->evaluate_entity_brain_debug(ib_load, dbg_load));
+        for (size_t r = 0; r < cc::kBrainTotalNodes; ++r) {
+            CC_CHECK_EQ(dbg_load.nodes[r], dbg_live.nodes[r]);
         }
 
         // Verify exact bitwise continuation across the critical first tick and 35 subsequent ticks!

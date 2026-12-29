@@ -91,7 +91,8 @@ add_custom_command(
 add_library(critter_core STATIC
     src/thread_pool.cpp
     src/morphology.cpp
-    src/gp_vm.cpp
+    src/brain.cpp
+    src/acoustics.cpp
     src/genetics.cpp
     src/entity_pool.cpp
     src/spatial_hash.cpp
@@ -137,7 +138,7 @@ if(CC_BUILD_TESTS)
     cc_add_test(test_spatial_hash tests/test_spatial_hash.cpp)
     cc_add_test(test_field_grid tests/test_field_grid.cpp)
     cc_add_test(test_morphology tests/test_morphology.cpp)
-    cc_add_test(test_gp_vm tests/test_gp_vm.cpp)
+    cc_add_test(test_brain tests/test_brain.cpp)
     cc_add_test(test_genetics_and_speciation tests/test_genetics_and_speciation.cpp)
     cc_add_test(test_persistence tests/test_persistence.cpp)
     cc_add_test(test_cells_and_physics tests/test_cells_and_physics.cpp)

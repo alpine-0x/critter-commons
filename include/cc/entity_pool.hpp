@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cc/gp_vm.hpp"
+#include "cc/brain.hpp"
 #include "cc/morphology.hpp"
 #include "cc/types.hpp"
 
@@ -63,9 +63,9 @@ struct EntitySpawnDesc {
     uint64_t parent_id = 0;
     float initial_energy_ratio = -1.0f; // >= 0 overrides energy = max_energy * ratio when use_blueprint == true
 
-    // Linear GP brain & lineage options.
-    bool use_program = false;
-    GpProgram program{};
+    // Plastic CTRNN brain & lineage options.
+    bool use_brain = false;
+    BrainGenome brain{};
     uint32_t generation = 0;
 
     // Social identity & family options.
@@ -151,14 +151,14 @@ public:
     std::vector<float> color_g;
     std::vector<float> color_b;
 
-    // 3D articulated morphology, physiology traits, Linear GP brain, actuators & latch state
+    // 3D articulated morphology, physiology traits, Plastic CTRNN brain, actuators & latch state
     std::vector<BodyBlueprint> blueprint;
     std::vector<BodyState> body;
     std::vector<PhysiologyTraits> traits;
-    std::vector<GpProgram> brain;
-    std::vector<std::array<float, kGpMemoryCount>> brain_mem;
+    std::vector<BrainGenome> brain;
+    std::vector<BrainRuntimeState> brain_state;
     std::vector<ActuatorState> actuators;
-    std::vector<VisionReading> vision;
+    std::vector<MultiVisionReading> vision;
     std::vector<LatchType> latch_type;
     std::vector<EntityHandle> latch_target;
     std::vector<uint8_t> latch_local_cell;
@@ -227,6 +227,10 @@ public:
     std::vector<float> sensed_micro_dist;
     std::vector<float> sensed_micro_ang;
     std::vector<uint32_t> nearest_micro_idx;
+    std::vector<float> sensed_sound_intensity;
+    std::vector<float> sensed_sound_ang;
+    std::vector<float> sensed_sound_pitch;
+    std::vector<float> sensed_sound_is_kin;
 
 private:
     friend struct WorldPersistenceAccess;

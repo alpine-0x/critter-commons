@@ -274,17 +274,33 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg);
 .trait-item { display: flex; justify-content: space-between; font-family: var(--mono); border-bottom: 1px solid rgba(255,255,255,0.05); padding: 2px 0; }
 .trait-item span:first-child { color: var(--muted); font-family: var(--sans); }
 
-.gp-code {
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.45;
-  background: rgba(5, 10, 17, 0.92);
+.drives-grid { display: flex; flex-direction: column; gap: 4px; }
+.drive-row { display: grid; grid-template-columns: 54px 1fr 40px; align-items: center; gap: 6px; font-size: 11px; }
+.drive-label { color: var(--muted); }
+.drive-bar { height: 7px; background: rgba(6, 12, 20, 0.88); border-radius: 4px; overflow: hidden; border: 1px solid rgba(255,255,255,0.08); }
+.drive-fill { height: 100%; width: 0%; transition: width 0.08s linear; border-radius: 4px; }
+.drive-fill.hunger { background: linear-gradient(90deg, #d97706, #fbbf24); }
+.drive-fill.fear { background: linear-gradient(90deg, #e11d48, #fb7185); }
+.drive-fill.mating { background: linear-gradient(90deg, #db2777, #f472b6); }
+.drive-fill.social { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+.drive-fill.fatigue { background: linear-gradient(90deg, #6366f1, #a78bfa); }
+
+#brain-canvas {
+  width: 100%;
+  height: 220px;
+  display: block;
   border-radius: 6px;
-  padding: 7px 8px;
-  max-height: 175px;
-  overflow-y: auto;
-  color: #bae6fd;
-  white-space: pre;
+  background: radial-gradient(circle at 50% 50%, rgba(14, 24, 40, 0.96), rgba(5, 10, 17, 0.98));
+  cursor: crosshair;
+}
+.brain-hover {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  min-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .reg-tabs { display: flex; gap: 3px; }

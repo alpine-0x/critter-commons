@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cc/gp_vm.hpp"
+#include "cc/brain.hpp"
 #include "cc/morphology.hpp"
 #include "cc/rng.hpp"
 #include "cc/types.hpp"
@@ -10,40 +10,40 @@
 
 namespace cc {
 
-// Complete dual GA (morphology + physiology/life-history) + Linear GP genome.
+// Complete dual GA (morphology + physiology/life-history) + Plastic CTRNN genome.
 struct Genome {
     BodyBlueprint blueprint{};
     PhysiologyTraits traits{};
-    GpProgram program{};
+    BrainGenome brain{};
 };
 
 void sanitize_genome(Genome& genome) noexcept;
 void hash_genome(const Genome& genome, StateHasher& hasher) noexcept;
 
-// Builds complete multi-habitat primordial archetype genomes (0..7) and aquatic-origin seed.
+// Builds complete multi-habitat primordial archetype genomes (0..13) and aquatic-origin seed.
 [[nodiscard]] Genome make_archetype_genome(uint32_t archetype_idx) noexcept;
 [[nodiscard]] Genome make_aquatic_origin_seed_genome() noexcept;
 
-// Generates a random valid Linear GP instruction.
-[[nodiscard]] GpInstruction random_gp_instruction(Rng& rng) noexcept;
+// Generates a random valid Plastic CTRNN synapse targeting active hidden or output nodes.
+[[nodiscard]] BrainSynapse random_brain_synapse(uint8_t active_hidden, Rng& rng) noexcept;
 
 // Mutation operators (return count of mutation events applied).
 uint32_t mutate_blueprint(BodyBlueprint& bp, Rng& rng, float rate) noexcept;
 uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept;
-uint32_t mutate_program(GpProgram& prog, Rng& rng, float rate) noexcept;
+uint32_t mutate_brain(BrainGenome& brain, Rng& rng, float rate) noexcept;
 uint32_t mutate_genome(Genome& genome, Rng& rng, float rate_scale = 1.0f) noexcept;
 
 // Crossover operators (recombining two parents deterministically).
 [[nodiscard]] BodyBlueprint crossover_blueprints(const BodyBlueprint& a, const BodyBlueprint& b, Rng& rng) noexcept;
 [[nodiscard]] PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTraits& b, Rng& rng) noexcept;
-[[nodiscard]] GpProgram crossover_programs(const GpProgram& a, const GpProgram& b, Rng& rng) noexcept;
+[[nodiscard]] BrainGenome crossover_brains(const BrainGenome& a, const BrainGenome& b, Rng& rng) noexcept;
 [[nodiscard]] Genome crossover_genomes_raw(const Genome& a, const Genome& b, Rng& rng) noexcept;
 [[nodiscard]] Genome crossover_genomes(const Genome& a, const Genome& b, Rng& rng, float mutation_rate_scale = 1.0f) noexcept;
 
 // Deterministic, symmetric genetic distance metrics in [0, +inf) (typically [0, 1]).
 [[nodiscard]] float compute_blueprint_distance(const BodyBlueprint& a, const BodyBlueprint& b) noexcept;
 [[nodiscard]] float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits& b) noexcept;
-[[nodiscard]] float compute_program_distance(const GpProgram& a, const GpProgram& b) noexcept;
+[[nodiscard]] float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcept;
 [[nodiscard]] float compute_genome_distance(const Genome& a, const Genome& b) noexcept;
 
 // Species clade metadata tracked by PhylogenyTracker.

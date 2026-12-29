@@ -341,12 +341,12 @@ void test_all_14_archetypes_valid_and_viable() {
     for (uint32_t a = 0; a < cc::kArchetypeCount; ++a) {
         const auto bp = cc::make_archetype_blueprint(a);
         const auto tr = cc::make_archetype_traits(a);
-        const auto prog = cc::make_archetype_program(a);
+        const auto brain = cc::make_archetype_brain(a);
         const char* name = cc::archetype_name(static_cast<cc::ArchetypeKind>(a));
 
         CC_CHECK(name != nullptr && std::string(name).size() > 0U);
         CC_CHECK(bp.count >= 5U && bp.count <= cc::kMaxBodySegments);
-        CC_CHECK(prog.length >= 6U && prog.length <= cc::kMaxGpInstructions);
+        CC_CHECK(brain.synapse_count >= 10U && brain.synapse_count <= cc::kMaxBrainSynapses);
 
         // Verify bilateral symmetry involution on every archetype
         const auto sides = cc::compute_segment_sides(bp);

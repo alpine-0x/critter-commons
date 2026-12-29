@@ -1,5 +1,5 @@
 #include "cc/config.hpp"
-#include "cc/gp_vm.hpp"
+#include "cc/brain.hpp"
 #include "cc/persistence.hpp"
 #include "cc/server.hpp"
 #include "cc/simulation.hpp"
@@ -103,7 +103,7 @@ void print_usage(const char* prog) {
         << "  --save-world <path>         Save final world snapshot to .ccworld file (v2)\n"
         << "  --load-world <path>         Load initial world snapshot from .ccworld file (v2)\n"
         << "  --export-genome <path>      Export top living creature's genome to .ccgenome file (v2)\n"
-        << "  --disassemble-top           Print disassembled Linear GP bytecode of top creature\n"
+        << "  --disassemble-top           Print Plastic CTRNN brain topology of top creature\n"
         << "  --report-every <N>          Print telemetry every N ticks (default: 0 = summary only)\n"
         << "  --verify-determinism        Compare 1-thread vs --threads final state hashes\n"
         << "  --benchmark                 Run multi-core thread scaling & determinism benchmark\n"
@@ -612,12 +612,12 @@ int main(int argc, char** argv) {
             std::cout << "  Exported Genome:" << opts.export_genome_path << "\n";
         }
         if (opts.disassemble_top) {
-            std::cout << "\n--- Top Creature GP Brain (id=" << pool.id[top_i]
+            std::cout << "\n--- Top Creature CTRNN Brain (id=" << pool.id[top_i]
                       << " species=" << pool.species_id[top_i]
                       << " gen=" << pool.generation[top_i]
-                      << " cells=" << static_cast<uint32_t>(pool.body[top_i].grown_count)
+                      << " segs=" << static_cast<uint32_t>(pool.body[top_i].grown_count)
                       << " E=" << std::fixed << std::setprecision(2) << pool.energy[top_i] << ") ---\n"
-                      << cc::disassemble_program(pool.brain[top_i]) << "\n";
+                      << cc::describe_brain(pool.brain[top_i], &pool.brain_state[top_i]) << "\n";
         }
     }
 

@@ -124,6 +124,14 @@ struct VisionReading {
     uint32_t target_dense = EntityHandle::kInvalidSlot;
 };
 
+// 3-slot simultaneous 3D vision reading + closest-overall primary summary for HUD/inspector.
+struct MultiVisionReading {
+    VisionReading primary{};        // Closest overall detected target
+    VisionReading threat_or_prey{}; // Slot 0: Closest non-kin/non-groupmate Creature or Spore
+    VisionReading kin_or_mate{};    // Slot 1: Closest Kin, Groupmate, Alpha, or compatible conspecific
+    VisionReading food_or_hazard{}; // Slot 2: Closest Food/Carcass/Egg or Rock obstacle
+};
+
 // 3D articulated body segment gene forming a rooted tree from Core (index 0, parent_idx = -1).
 struct SegmentGene {
     // Topology
@@ -202,6 +210,12 @@ struct ActuatorState {
     float social_signal = 0.0f;                   // [-1, 1]: >0.5 rally/alarm/display, <-0.5 submit/yield
     float share_care = 0.0f;                      // [0, 1]: >0.5 actively feed hungry nearby juveniles/kin
     float dominance_act = 0.0f;                   // [0, 1]: >0.5 challenge rival / stand ground in dominance spar
+    float display = 0.0f;                         // [0, 1]: Crest/frill display & lure flare (Milestone B)
+    float vocal = 0.0f;                           // [0, 1]: Active VocalSac emission intensity (Milestone B)
+    float launch = 0.0f;                          // [0, 1]: BioLauncher projectile fire trigger (Milestone B)
+    float shock = 0.0f;                           // [0, 1]: Electrogen stun pulse trigger (Milestone B)
+    float carry = 0.0f;                           // [0, 1]: Grip object carrying trigger (Milestone C)
+    float court = 0.0f;                           // [0, 1]: Active courtship display/approach drive (Milestone D)
 };
 
 // Forward-kinematics evaluated 3D pose for a single body segment.

@@ -166,6 +166,7 @@ Simulation::Simulation(const WorldConfig& config)
     );
     fields_.init(config_);
     micro_pool_.init(config_);
+    acoustics_.init(config_);
     {
         Rng micro_rng(derive_seed(config_.seed, 0ULL, 0x4D494352ULL));
         micro_pool_.seed_initial(fields_, config_, micro_rng);
@@ -195,6 +196,7 @@ Simulation::Simulation(const WorldConfig& config, UninitializedTag)
         config_.max_entities
     );
     micro_pool_.init(config_);
+    acoustics_.init(config_);
 }
 
 void Simulation::init_scratch_buffers() {
@@ -456,8 +458,8 @@ void Simulation::spawn_initial_population() {
         desc.species_id = is_aquatic_origin ? 1U : (arch_idx + 1U);
         desc.use_blueprint = true;
         desc.blueprint = chosen_g.blueprint;
-        desc.use_program = true;
-        desc.program = chosen_g.program;
+        desc.use_brain = true;
+        desc.brain = chosen_g.brain;
         desc.generation = 0U;
         desc.initial_grown_segments = is_winged
             ? static_cast<uint32_t>(desc.blueprint.count)
@@ -523,7 +525,7 @@ Genome Simulation::extract_genome(uint32_t dense_idx) const noexcept {
     if (dense_idx < pool_.count()) {
         g.blueprint = pool_.blueprint[dense_idx];
         g.traits = pool_.traits[dense_idx];
-        g.program = pool_.brain[dense_idx];
+        g.brain = pool_.brain[dense_idx];
     }
     return g;
 }
@@ -585,14 +587,14 @@ float Simulation::compute_forward_slope(
     return std::clamp((h_ahead - h_here) / std::max(look_ahead, 1.0f), -2.0f, 2.0f);
 }
 
-std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
+std::array<float, kBrainSensorCount> Simulation::build_sensor_inputs(
     uint32_t i,
     float cos_a,
     float sin_a
 ) const noexcept {
-    std::array<float, kGpSensorCount> s{};
+    std::array<float, kBrainSensorCount> s{};
     const PhysiologyTraits& tr = pool_.traits[i];
-    const VisionReading& vis = pool_.vision[i];
+    const MultiVisionReading& mv = pool_.vision[i];
     const auto& pgrad = pool_.sensed_pheromone_grad[i];
 
     // Forward unit vector: (cos_a, sin_a); Left unit vector: (-sin_a, cos_a).
@@ -603,9 +605,9 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
     s[S_HP] = pool_.hp[i] / std::max(pool_.max_hp[i], 1e-4f);
     s[S_OXYGEN] = pool_.oxygen[i];
     s[S_HYDRATION] = pool_.hydration[i];
-    s[S_TOXIN] = std::min(5.0f, pool_.toxin_load[i] * 0.05f);
+    s[S_TOXIN] = std::min(2.0f, pool_.toxin_load[i] * 0.05f);
     s[S_SUN] = pool_.sensed_sunlight[i];
-    s[S_TEMP_DIFF] = (pool_.sensed_temperature[i] - tr.temp_preference) * 0.05f;
+    s[S_TEMP_DIFF] = std::clamp((pool_.sensed_temperature[i] - tr.temp_preference) * 0.05f, -1.0f, 1.0f);
     s[S_NUTRIENT] = pool_.sensed_nutrient[i];
     s[S_PLANT] = pool_.sensed_plant[i];
     s[S_DETRITUS] = pool_.sensed_detritus[i];
@@ -626,16 +628,8 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
     s[S_P0_LAT] = pgrad[0].x * lx_u + pgrad[0].y * ly_u;
     s[S_P1_LAT] = pgrad[1].x * lx_u + pgrad[1].y * ly_u;
 
-    s[S_VIS_DIST] = vis.distance;
-    s[S_VIS_ANG] = vis.rel_angle / kPi;
-    s[S_VIS_PITCH] = vis.rel_pitch / (0.5f * kPi);
-    s[S_VIS_R] = vis.color_r;
-    s[S_VIS_G] = vis.color_g;
-    s[S_VIS_B] = vis.color_b;
-    s[S_VIS_CLASS] = static_cast<float>(vis.target_class);
-
     s[S_TOUCH_ENT] = (pool_.touched_entity[i] != 0U) ? 1.0f : 0.0f;
-    s[S_LATCH] = static_cast<float>(pool_.latch_type[i]);
+    s[S_LATCH] = (pool_.latch_type[i] != LatchType::None) ? 1.0f : 0.0f;
 
     const float clk = static_cast<float>(pool_.age_ticks[i]) * 0.05f;
     s[S_CLOCK_SIN] = std::sin(clk);
@@ -644,16 +638,89 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
     s[S_SOCIAL_ANG] = pool_.sensed_social_ang[i];
     s[S_SOCIAL_DIST] = pool_.sensed_social_dist[i];
     s[S_KIN_DENSITY] = pool_.sensed_kin_density[i];
-    s[S_VIS_REL] = static_cast<float>(vis.social_rel);
     s[S_DOM_DIFF] = pool_.sensed_dom_diff[i];
     s[S_PACK_TGT_ANG] = pool_.sensed_pack_target_ang[i];
     s[S_ALARM] = std::max(pool_.alarm_level[i], pool_.sensed_group_alarm[i]);
-    s[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[i]);
+    s[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[i]) * 0.25f;
     s[S_ALTITUDE] = pool_.sensed_altitude[i];
     s[S_UPDRAFT] = pool_.sensed_updraft[i];
-    s[S_MICRO_DIST] = pool_.sensed_micro_dist[i];
+    s[S_MICRO_DIST] = (pool_.sensed_micro_dist[i] < 0.999f)
+        ? std::clamp(1.0f - pool_.sensed_micro_dist[i], 0.0f, 1.0f)
+        : 0.0f;
     s[S_MICRO_ANG] = pool_.sensed_micro_ang[i];
+
+    // 3-Slot 3D Vision
+    const float self_dom = pool_.dominance_score[i];
+    const VisionReading& vt = mv.threat_or_prey;
+    if (vt.target_class != VisionTargetClass::None) {
+        s[S_THREAT_DIST] = std::clamp(1.0f - vt.distance, 0.05f, 1.0f);
+        s[S_THREAT_ANG] = vt.rel_angle / kPi;
+        s[S_THREAT_PITCH] = vt.rel_pitch / (0.5f * kPi);
+        s[S_THREAT_R] = vt.color_r;
+        s[S_THREAT_G] = vt.color_g;
+        s[S_THREAT_B] = vt.color_b;
+        s[S_THREAT_CONTRAST] = vt.contrast;
+        s[S_THREAT_DOM] = std::tanh((vt.target_dominance - self_dom) * 0.25f);
+    }
+
+    const VisionReading& vm = mv.kin_or_mate;
+    if (vm.target_class != VisionTargetClass::None) {
+        s[S_MATE_DIST] = std::clamp(1.0f - vm.distance, 0.05f, 1.0f);
+        s[S_MATE_ANG] = vm.rel_angle / kPi;
+        s[S_MATE_DOM] = std::tanh((vm.target_dominance - self_dom) * 0.25f);
+        float rel_v = 0.33f;
+        if (vm.social_rel == VisionSocialRelation::Groupmate) rel_v = 0.67f;
+        else if (vm.social_rel == VisionSocialRelation::Alpha) rel_v = 1.0f;
+        s[S_MATE_REL] = rel_v;
+    }
+
+    const VisionReading& vo = mv.food_or_hazard;
+    if (vo.target_class != VisionTargetClass::None) {
+        s[S_OBJ_DIST] = std::clamp(1.0f - vo.distance, 0.05f, 1.0f);
+        s[S_OBJ_ANG] = vo.rel_angle / kPi;
+        s[S_OBJ_PITCH] = vo.rel_pitch / (0.5f * kPi);
+        s[S_OBJ_CLASS] = (vo.target_class == VisionTargetClass::Food) ? 1.0f : -1.0f;
+    }
+
+    // Acoustics & Proprioception
+    s[S_SOUND_INTENSITY] = pool_.sensed_sound_intensity[i];
+    s[S_SOUND_ANG] = pool_.sensed_sound_ang[i];
+    s[S_SOUND_PITCH] = pool_.sensed_sound_pitch[i];
+    s[S_SOUND_IS_KIN] = pool_.sensed_sound_is_kin[i];
+
+    const float spd = std::sqrt(
+        pool_.vx[i] * pool_.vx[i] + pool_.vy[i] * pool_.vy[i] + pool_.vz[i] * pool_.vz[i]
+    );
+    s[S_SPEED] = std::tanh(spd / 25.0f);
+    s[S_SHELTER] = 0.0f; // Reserved for Milestone C shelter cover
+    const float mat_ticks = static_cast<float>(std::max<uint32_t>(config_.juvenile_bond_max_age_ticks, 1U));
+    s[S_AGE_NORM] = std::clamp(static_cast<float>(pool_.age_ticks[i]) / mat_ticks, 0.0f, 1.0f);
     return s;
+}
+
+BrainDriveContext Simulation::build_drive_context(
+    uint32_t i,
+    const std::array<float, kBrainSensorCount>& s
+) const noexcept {
+    const PhysiologyTraits& tr = pool_.traits[i];
+    BrainDriveContext ctx{};
+    ctx.energy_frac = s[S_ENERGY];
+    ctx.hp_frac = s[S_HP];
+    ctx.toxin_norm = s[S_TOXIN];
+    ctx.alarm = s[S_ALARM];
+    ctx.threat_prox = s[S_THREAT_DIST];
+    ctx.threat_dom = s[S_THREAT_DOM];
+    ctx.kin_density = s[S_KIN_DENSITY];
+    ctx.sociability = tr.sociability;
+    ctx.repro_energy_ratio = tr.repro_energy_ratio;
+    ctx.oxygen = s[S_OXYGEN];
+    ctx.hydration = s[S_HYDRATION];
+    ctx.sunlight = s[S_SUN];
+    ctx.speed_norm = s[S_SPEED];
+    ctx.repro_ready = (pool_.age_ticks[i] >= config_.repro_min_age_ticks) &&
+                      (pool_.repro_cooldown[i] == 0U);
+    ctx.is_herbivore = (tr.diet < 0.45f);
+    return ctx;
 }
 
 float Simulation::compute_entity_dominance(uint32_t i) const noexcept {
@@ -704,13 +771,13 @@ VisionSocialRelation Simulation::classify_social_relation(uint32_t observer, uin
     return VisionSocialRelation::PreyOrThreat;
 }
 
-VisionReading Simulation::compute_entity_vision(
+MultiVisionReading Simulation::compute_entity_vision(
     uint32_t i,
     Vec3 root_pos,
     Quat root_orient,
     float sensed_kin_density
 ) const noexcept {
-    VisionReading vis{};
+    MultiVisionReading mv{};
     const BodyBlueprint& bp_i = pool_.blueprint[i];
     const BodyState& body_i = pool_.body[i];
     const uint8_t ent_flags = pool_.flags[i];
@@ -719,7 +786,7 @@ VisionReading Simulation::compute_entity_vision(
     const float eye_base_range = config_.eye_vision_range;
     const uint8_t eye_cnt = body_i.type_counts[static_cast<uint8_t>(OrganType::Eye)];
     if (eye_cnt == 0U || is_spore || !(eye_base_range > 0.0f)) {
-        return vis;
+        return mv;
     }
 
     const float world_w = config_.world_width;
@@ -742,7 +809,10 @@ VisionReading Simulation::compute_entity_vision(
     const Quat q_inv = root_orient.conjugate();
 
     const float max_range = eye_base_range * (is_dormant ? 0.25f : 1.0f);
-    float best_eye_dist = max_range + 1.0f;
+    float best_primary_dist = max_range + 1.0f;
+    float best_threat_dist = max_range + 1.0f;
+    float best_mate_dist = max_range + 1.0f;
+    float best_obj_dist = max_range + 1.0f;
 
     auto ray_blocked_3d = [&](Vec3 origin, Vec3 dir, float dist_lim) noexcept -> bool {
         if (dist_lim <= 1e-4f) {
@@ -857,35 +927,49 @@ VisionReading Simulation::compute_entity_vision(
 
         eyes[num_eyes++] = {eye_off, world_dir};
 
-        if (food_d < rock_d && food_d <= max_range && food_d < best_eye_dist) {
-            best_eye_dist = food_d;
-            vis.distance = std::clamp(food_d / max_range, 0.0f, 1.0f);
-            vis.rel_angle = eye_rel_ang;
-            vis.rel_pitch = food_pitch;
-            vis.color_r = 0.55f;
-            vis.color_g = 0.32f;
-            vis.color_b = 0.16f;
-            vis.contrast = food_contrast;
-            vis.target_class = VisionTargetClass::Food;
-            vis.target_dense = EntityHandle::kInvalidSlot;
-        } else if (rock_d <= max_range && rock_d < best_eye_dist) {
-            best_eye_dist = rock_d;
-            vis.distance = std::clamp(rock_d / max_range, 0.0f, 1.0f);
-            vis.rel_angle = eye_rel_ang;
-            vis.rel_pitch = eye_rel_pitch;
-            vis.color_r = 0.30f;
-            vis.color_g = 0.28f;
-            vis.color_b = 0.26f;
-            vis.contrast = 0.5f;
-            vis.target_class = VisionTargetClass::Rock;
-            vis.target_dense = EntityHandle::kInvalidSlot;
+        auto write_obj = [&](VisionReading& slot, float dist_v, float rel_p,
+                             float cr, float cg, float cb, float cont, VisionTargetClass cls) noexcept {
+            slot.distance = std::clamp(dist_v / max_range, 0.0f, 1.0f);
+            slot.rel_angle = eye_rel_ang;
+            slot.rel_pitch = rel_p;
+            slot.color_r = cr;
+            slot.color_g = cg;
+            slot.color_b = cb;
+            slot.contrast = cont;
+            slot.target_class = cls;
+            slot.social_rel = VisionSocialRelation::None;
+            slot.target_dominance = 0.0f;
+            slot.target_dense = EntityHandle::kInvalidSlot;
+        };
+
+        if (food_d < rock_d && food_d <= max_range) {
+            if (food_d < best_obj_dist) {
+                best_obj_dist = food_d;
+                write_obj(mv.food_or_hazard, food_d, food_pitch, 0.55f, 0.32f, 0.16f, food_contrast, VisionTargetClass::Food);
+            }
+            if (food_d < best_primary_dist) {
+                best_primary_dist = food_d;
+                mv.primary = mv.food_or_hazard;
+            }
+        } else if (rock_d <= max_range) {
+            if (rock_d < best_obj_dist) {
+                best_obj_dist = rock_d;
+                write_obj(mv.food_or_hazard, rock_d, eye_rel_pitch, 0.30f, 0.28f, 0.26f, 0.5f, VisionTargetClass::Rock);
+            }
+            if (rock_d < best_primary_dist) {
+                best_primary_dist = rock_d;
+                mv.primary = mv.food_or_hazard;
+            }
         }
     }
+
+    const uint32_t my_sp = pool_.species_id[i];
+    const BiologicalSex my_sex = pool_.sex[i];
 
     spatial_hash_.query_circle(
         px, py, max_range + r_i, xs, ys, radii, true,
         [&](uint32_t j, float dx, float dy, float /*dist_sq*/) {
-            if (j == i) {
+            if (j == i || j >= pool_.count()) {
                 return;
             }
             const float dz = zs[j] - pz;
@@ -915,6 +999,21 @@ VisionReading Simulation::compute_entity_vision(
                 : contrast_raw;
             const float eff_range = max_range * (0.25f + 0.75f * contrast);
 
+            const bool target_is_spore = (pool_.flags[j] & kEntityFlagSpore) != 0U;
+            const VisionSocialRelation rel = classify_social_relation(i, j);
+            const bool compat_mate = !target_is_spore && (pool_.species_id[j] == my_sp) &&
+                (my_sex == BiologicalSex::Hermaphrodite ||
+                 pool_.sex[j] == BiologicalSex::Hermaphrodite ||
+                 my_sex != pool_.sex[j]);
+            const bool is_kin_or_mate = !target_is_spore &&
+                (rel == VisionSocialRelation::Kin ||
+                 rel == VisionSocialRelation::Groupmate ||
+                 rel == VisionSocialRelation::Alpha ||
+                 compat_mate);
+
+            VisionReading& slot = is_kin_or_mate ? mv.kin_or_mate : mv.threat_or_prey;
+            float& best_slot_dist = is_kin_or_mate ? best_mate_dist : best_threat_dist;
+
             for (uint32_t e = 0; e < num_eyes; ++e) {
                 const Vec3 to_tgt{dx - eyes[e].off.x, dy - eyes[e].off.y, dz - eyes[e].off.z};
                 const float center_d_sq = to_tgt.length_sq();
@@ -926,8 +1025,11 @@ VisionReading Simulation::compute_entity_vision(
                 if (surface_d > eff_range) {
                     continue;
                 }
-                if (surface_d > best_eye_dist ||
-                    (surface_d == best_eye_dist && j >= vis.target_dense)) {
+                const bool beats_slot = (surface_d < best_slot_dist) ||
+                    (surface_d == best_slot_dist && j < slot.target_dense);
+                const bool beats_primary = (surface_d < best_primary_dist) ||
+                    (surface_d == best_primary_dist && j < mv.primary.target_dense);
+                if (!beats_slot && !beats_primary) {
                     continue;
                 }
                 const Vec3 dir_w = to_tgt * (1.0f / center_d);
@@ -939,28 +1041,37 @@ VisionReading Simulation::compute_entity_vision(
                     continue;
                 }
 
-                best_eye_dist = surface_d;
-                vis.distance = std::clamp(surface_d / max_range, 0.0f, 1.0f);
+                VisionReading cand{};
+                cand.distance = std::clamp(surface_d / max_range, 0.0f, 1.0f);
                 const Vec3 local_to_tgt = q_inv.rotate_vec(to_tgt);
-                vis.rel_angle = wrap_angle(std::atan2(local_to_tgt.y, local_to_tgt.x));
-                vis.rel_pitch = std::atan2(
+                cand.rel_angle = wrap_angle(std::atan2(local_to_tgt.y, local_to_tgt.x));
+                cand.rel_pitch = std::atan2(
                     local_to_tgt.z,
                     std::max(std::hypot(local_to_tgt.x, local_to_tgt.y), 1e-5f)
                 );
-                vis.color_r = tr_c;
-                vis.color_g = tg_c;
-                vis.color_b = tb_c;
-                vis.contrast = contrast;
-                vis.target_class = ((pool_.flags[j] & kEntityFlagSpore) != 0U)
+                cand.color_r = tr_c;
+                cand.color_g = tg_c;
+                cand.color_b = tb_c;
+                cand.contrast = contrast;
+                cand.target_class = target_is_spore
                     ? VisionTargetClass::Spore
                     : VisionTargetClass::Creature;
-                vis.social_rel = classify_social_relation(i, j);
-                vis.target_dominance = pool_.dominance_score[j];
-                vis.target_dense = j;
+                cand.social_rel = rel;
+                cand.target_dominance = pool_.dominance_score[j];
+                cand.target_dense = j;
+
+                if (beats_slot) {
+                    best_slot_dist = surface_d;
+                    slot = cand;
+                }
+                if (beats_primary) {
+                    best_primary_dist = surface_d;
+                    mv.primary = cand;
+                }
             }
         }
     );
-    return vis;
+    return mv;
 }
 
 Simulation::SocialSenseSample Simulation::compute_entity_social_sensors(uint32_t i) const noexcept {
@@ -1008,7 +1119,7 @@ Simulation::SocialSenseSample Simulation::compute_entity_social_sensors(uint32_t
     spatial_hash_.query_circle(
         px, py, social_r, xs, ys, radii, true,
         [&](uint32_t j, float dx, float dy, float dist_sq) {
-            if (j == i) {
+            if (j == i || j >= count) {
                 return;
             }
             const float dz = zs[j] - pz;
@@ -1139,7 +1250,7 @@ Simulation::SocialSenseSample Simulation::compute_entity_social_sensors(uint32_t
     return out;
 }
 
-bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& out) const noexcept {
+bool Simulation::evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState& out) const noexcept {
     if (dense_idx >= pool_.count()) {
         return false;
     }
@@ -1155,10 +1266,10 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     const Vec3 root_pos{px, py, pz};
     const Quat q_root = Quat::from_euler_yxz(ang, pool_.pitch[dense_idx], pool_.roll[dense_idx]);
 
-    // Sample live environmental fields, social neighborhood, and 3D Eye vision without mutating pool_
-    // so live GP inspection works identically before step(), after step(), and right after .ccworld reload.
+    // Sample live environmental fields, social neighborhood, 3-slot vision, and acoustics without mutating pool_
+    // so live inspection works identically before step(), after step(), and right after .ccworld reload.
     const SocialSenseSample soc = compute_entity_social_sensors(dense_idx);
-    const VisionReading vis = compute_entity_vision(dense_idx, root_pos, q_root, soc.kin_density);
+    const MultiVisionReading mv = compute_entity_vision(dense_idx, root_pos, q_root, soc.kin_density);
     const Vec2 flow = fields_.sample_flow(px, py);
     const std::array<Vec2, 3> pgrad = {{
         fields_.sample_pheromone_gradient(0, px, py),
@@ -1166,25 +1277,37 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
         fields_.sample_pheromone_gradient(2, px, py),
     }};
     const PhysiologyTraits& tr = pool_.traits[dense_idx];
+    const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
+    const float core_rz = std::max(0.5f, pool_.blueprint[dense_idx].segments[0].radius_y);
+    const float wdepth_d = fields_.sample_water_depth(px, py);
+    const float sea_z_d = fields_.sea_level_z();
+    const float terr_z_d = sea_z_d - wdepth_d;
+    const bool is_underwater = (pz < sea_z_d);
+    const bool is_spore = (pool_.flags[dense_idx] & kEntityFlagSpore) != 0U;
 
-    std::array<float, kGpSensorCount> sensors{};
+    AcousticSenseResult snd{};
+    if (!is_spore) {
+        snd = acoustics_.sense(
+            px, py, pz, ang, is_underwater,
+            pool_.id[dense_idx], pool_.species_id[dense_idx], pool_.group_id[dense_idx], pool_.family_id[dense_idx],
+            1.0f, config_
+        );
+    }
+
+    std::array<float, kBrainSensorCount> sensors{};
     sensors[S_ENERGY] = pool_.energy[dense_idx] / std::max(pool_.max_energy[dense_idx], 1e-4f);
     sensors[S_HP] = pool_.hp[dense_idx] / std::max(pool_.max_hp[dense_idx], 1e-4f);
     sensors[S_OXYGEN] = pool_.oxygen[dense_idx];
     sensors[S_HYDRATION] = pool_.hydration[dense_idx];
-    sensors[S_TOXIN] = std::min(5.0f, pool_.toxin_load[dense_idx] * 0.05f);
+    sensors[S_TOXIN] = std::min(2.0f, pool_.toxin_load[dense_idx] * 0.05f);
     sensors[S_SUN] = fields_.sample_sunlight(px, py);
-    sensors[S_TEMP_DIFF] = (fields_.sample_temperature(px, py) - tr.temp_preference) * 0.05f;
+    sensors[S_TEMP_DIFF] = std::clamp((fields_.sample_temperature(px, py) - tr.temp_preference) * 0.05f, -1.0f, 1.0f);
     const float inv_area = 1.0f / fields_.cell_area_scale();
     sensors[S_NUTRIENT] = fields_.sample_nutrient(px, py) * inv_area;
     sensors[S_PLANT] = fields_.sample_plant(px, py) * inv_area;
     sensors[S_DETRITUS] = fields_.sample_detritus(px, py) * inv_area;
 
-    const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
-    const float core_rz = std::max(0.5f, pool_.blueprint[dense_idx].segments[0].radius_y);
-    const float terr_z_d = fields_.sample_height(px, py);
-    const float sea_z_d = fields_.sea_level_z();
-    sensors[S_WATER_DEPTH] = std::clamp(fields_.sample_water_depth(px, py) / depth_scale, -2.0f, 2.0f);
+    sensors[S_WATER_DEPTH] = std::clamp(wdepth_d / depth_scale, -2.0f, 2.0f);
     sensors[S_SLOPE_FWD] = compute_forward_slope(px, py, pz, core_rz, cos_a, sin_a, look_ahead, pool_.touched_rock[dense_idx]);
     sensors[S_PITCH] = pool_.pitch[dense_idx];
     sensors[S_LIMB_CONTACT] = pool_.limb_contact_frac[dense_idx];
@@ -1196,16 +1319,9 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     sensors[S_PHERO2] = fields_.sample_pheromone(2, px, py);
     sensors[S_P0_LAT] = pgrad[0].x * lx_u + pgrad[0].y * ly_u;
     sensors[S_P1_LAT] = pgrad[1].x * lx_u + pgrad[1].y * ly_u;
-    sensors[S_VIS_DIST] = vis.distance;
-    sensors[S_VIS_ANG] = vis.rel_angle / kPi;
-    sensors[S_VIS_PITCH] = vis.rel_pitch / (0.5f * kPi);
-    sensors[S_VIS_R] = vis.color_r;
-    sensors[S_VIS_G] = vis.color_g;
-    sensors[S_VIS_B] = vis.color_b;
-    sensors[S_VIS_CLASS] = static_cast<float>(vis.target_class);
 
     sensors[S_TOUCH_ENT] = (pool_.touched_entity[dense_idx] != 0U) ? 1.0f : 0.0f;
-    sensors[S_LATCH] = static_cast<float>(pool_.latch_type[dense_idx]);
+    sensors[S_LATCH] = (pool_.latch_type[dense_idx] != LatchType::None) ? 1.0f : 0.0f;
 
     const float clk = static_cast<float>(pool_.age_ticks[dense_idx]) * 0.05f;
     sensors[S_CLOCK_SIN] = std::sin(clk);
@@ -1214,23 +1330,74 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     sensors[S_SOCIAL_ANG] = soc.social_ang;
     sensors[S_SOCIAL_DIST] = soc.social_dist;
     sensors[S_KIN_DENSITY] = soc.kin_density;
-    sensors[S_VIS_REL] = static_cast<float>(vis.social_rel);
     sensors[S_DOM_DIFF] = soc.dom_diff;
     sensors[S_PACK_TGT_ANG] = soc.pack_target_ang;
     sensors[S_ALARM] = std::max(pool_.alarm_level[dense_idx], soc.group_alarm);
-    sensors[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[dense_idx]);
+    sensors[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[dense_idx]) * 0.25f;
     sensors[S_ALTITUDE] = std::clamp(std::max(0.0f, pz - std::max(terr_z_d, sea_z_d)) / depth_scale, 0.0f, 1.0f);
     sensors[S_UPDRAFT] = fields_.sample_updraft(px, py);
-    {
+    if (config_.enable_micro_fauna && !is_spore && micro_pool_.count() > 0U) {
         const float m_search = std::max(config_.sensor_radius, 64.0f);
         const MicroQueryResult mq = micro_pool_.find_nearest_edible(px, py, pz, ang, m_search, config_);
-        sensors[S_MICRO_DIST] = (mq.index != kInvalidMicroIdx) ? std::clamp(mq.distance / m_search, 0.0f, 1.0f) : 1.0f;
-        sensors[S_MICRO_ANG] = (mq.index != kInvalidMicroIdx) ? (mq.rel_yaw / kPi) : 0.0f;
+        if (mq.index != kInvalidMicroIdx) {
+            const float norm_d = std::clamp(mq.distance / m_search, 0.0f, 1.0f);
+            sensors[S_MICRO_DIST] = (norm_d < 0.999f)
+                ? std::clamp(1.0f - norm_d, 0.0f, 1.0f)
+                : 0.0f;
+            sensors[S_MICRO_ANG] = mq.rel_yaw / kPi;
+        }
     }
 
-    auto mem_copy = pool_.brain_mem[dense_idx];
-    std::array<float, kGpOutputCount> outputs{};
-    (void)execute_gp_program(pool_.brain[dense_idx], sensors, mem_copy, outputs, &out);
+    const float self_dom = pool_.dominance_score[dense_idx];
+    const VisionReading& vt = mv.threat_or_prey;
+    if (vt.target_class != VisionTargetClass::None) {
+        sensors[S_THREAT_DIST] = std::clamp(1.0f - vt.distance, 0.05f, 1.0f);
+        sensors[S_THREAT_ANG] = vt.rel_angle / kPi;
+        sensors[S_THREAT_PITCH] = vt.rel_pitch / (0.5f * kPi);
+        sensors[S_THREAT_R] = vt.color_r;
+        sensors[S_THREAT_G] = vt.color_g;
+        sensors[S_THREAT_B] = vt.color_b;
+        sensors[S_THREAT_CONTRAST] = vt.contrast;
+        sensors[S_THREAT_DOM] = std::tanh((vt.target_dominance - self_dom) * 0.25f);
+    }
+
+    const VisionReading& vm = mv.kin_or_mate;
+    if (vm.target_class != VisionTargetClass::None) {
+        sensors[S_MATE_DIST] = std::clamp(1.0f - vm.distance, 0.05f, 1.0f);
+        sensors[S_MATE_ANG] = vm.rel_angle / kPi;
+        sensors[S_MATE_DOM] = std::tanh((vm.target_dominance - self_dom) * 0.25f);
+        float rel_v = 0.33f;
+        if (vm.social_rel == VisionSocialRelation::Groupmate) rel_v = 0.67f;
+        else if (vm.social_rel == VisionSocialRelation::Alpha) rel_v = 1.0f;
+        sensors[S_MATE_REL] = rel_v;
+    }
+
+    const VisionReading& vo = mv.food_or_hazard;
+    if (vo.target_class != VisionTargetClass::None) {
+        sensors[S_OBJ_DIST] = std::clamp(1.0f - vo.distance, 0.05f, 1.0f);
+        sensors[S_OBJ_ANG] = vo.rel_angle / kPi;
+        sensors[S_OBJ_PITCH] = vo.rel_pitch / (0.5f * kPi);
+        sensors[S_OBJ_CLASS] = (vo.target_class == VisionTargetClass::Food) ? 1.0f : -1.0f;
+    }
+
+    sensors[S_SOUND_INTENSITY] = snd.intensity;
+    sensors[S_SOUND_ANG] = snd.rel_ang;
+    sensors[S_SOUND_PITCH] = snd.pitch;
+    sensors[S_SOUND_IS_KIN] = snd.is_kin;
+    const float spd = std::sqrt(
+        pool_.vx[dense_idx] * pool_.vx[dense_idx] +
+        pool_.vy[dense_idx] * pool_.vy[dense_idx] +
+        pool_.vz[dense_idx] * pool_.vz[dense_idx]
+    );
+    sensors[S_SPEED] = std::tanh(spd / 25.0f);
+    sensors[S_SHELTER] = 0.0f;
+    const float mat_ticks = static_cast<float>(std::max<uint32_t>(config_.juvenile_bond_max_age_ticks, 1U));
+    sensors[S_AGE_NORM] = std::clamp(static_cast<float>(pool_.age_ticks[dense_idx]) / mat_ticks, 0.0f, 1.0f);
+
+    const BrainDriveContext dctx = build_drive_context(dense_idx, sensors);
+    BrainRuntimeState state_copy = pool_.brain_state[dense_idx];
+    std::array<float, kBrainOutputCount> outputs{};
+    step_brain(pool_.brain[dense_idx], sensors, dctx, config_.dt, state_copy, outputs, &out, false);
     return true;
 }
 
@@ -1239,14 +1406,17 @@ void Simulation::step() {
     if (config_.enable_micro_fauna) {
         micro_pool_.rebuild_spatial_grid(config_);
     }
+    if (acoustics_.is_grid_dirty()) {
+        acoustics_.rebuild_spatial_grid(config_);
+    }
     phase1_parallel_compute();
     phase2_ordered_commit();
     run_abiogenesis_floor();
     ++tick_;
     fields_.step(tick_, config_.dt, &thread_pool_);
+    spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count());
     if (config_.enable_social && config_.social_update_interval_ticks > 0U &&
         (tick_ % config_.social_update_interval_ticks) == 0ULL) {
-        spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count());
         update_social_groups();
     }
 }
@@ -1283,7 +1453,7 @@ void Simulation::phase1_parallel_compute() {
     //   1. 3D environmental field sensing
     //   2. Broadphase XY CSR + 3D Z-interval & capsule-vs-capsule narrowphase
     //   3. 3D Eye directional vision cones with ridge/rock LOS occlusion
-    //   4. Linear GP Bytecode VM execution -> actuators
+    //   4. Sparse Plastic CTRNN + Homeostatic Drives execution -> actuators
     // ========================================================================
     thread_pool_.parallel_for(0, count, 64, [&](size_t begin, size_t end) {
         for (size_t idx_s = begin; idx_s < end; ++idx_s) {
@@ -1715,17 +1885,37 @@ void Simulation::phase1_parallel_compute() {
                 pool_.sensed_herd_align_dir[i] = Vec2{0.0f, 0.0f};
             }
 
-            // 3. 3D Eye directional vision cones with heightfield ridge & rock LOS occlusion.
+            // 3. 3-Slot 3D Eye directional vision cones with heightfield ridge & rock LOS occlusion.
             pool_.vision[i] = compute_entity_vision(i, root_pos, q_i, pool_.sensed_kin_density[i]);
 
-            // 4. Linear GP Register-Based Bytecode VM execution (skipped when manual override is set).
+            // 3B. Acoustic / vibration stealth sensing (read-only parallel query).
+            if (!is_spore) {
+                const bool listener_underwater = (pz < sea_z);
+                const AcousticSenseResult snd = acoustics_.sense(
+                    px, py, pz, ang, listener_underwater,
+                    pool_.id[i], pool_.species_id[i], pool_.group_id[i], pool_.family_id[i],
+                    1.0f, config_
+                );
+                pool_.sensed_sound_intensity[i] = snd.intensity;
+                pool_.sensed_sound_ang[i] = snd.rel_ang;
+                pool_.sensed_sound_pitch[i] = snd.pitch;
+                pool_.sensed_sound_is_kin[i] = snd.is_kin;
+            } else {
+                pool_.sensed_sound_intensity[i] = 0.0f;
+                pool_.sensed_sound_ang[i] = 0.0f;
+                pool_.sensed_sound_pitch[i] = 0.0f;
+                pool_.sensed_sound_is_kin[i] = 0.0f;
+            }
+
+            // 4. Sparse Plastic CTRNN + Homeostatic Drives execution (skipped when manual override is set).
             ActuatorState act = pool_.actuators[i];
             if (!manual_ctrl) {
-                if (!is_spore && pool_.brain[i].length > 0U) {
+                if (!is_spore) {
                     const auto sensors = build_sensor_inputs(i, cos_a, sin_a);
-                    std::array<float, kGpOutputCount> outputs{};
-                    (void)execute_gp_program(pool_.brain[i], sensors, pool_.brain_mem[i], outputs);
-                    act = actuators_from_gp_outputs(outputs);
+                    const BrainDriveContext dctx = build_drive_context(i, sensors);
+                    std::array<float, kBrainOutputCount> outputs{};
+                    step_brain(pool_.brain[i], sensors, dctx, dt, pool_.brain_state[i], outputs);
+                    act = actuators_from_brain_outputs(outputs);
                 } else {
                     act = ActuatorState{};
                 }
@@ -2505,6 +2695,22 @@ void Simulation::apply_cell_combat(
     }
 
     auto on_melee_hit_social = [&]() noexcept {
+        // Emit sharp acoustic combat impact vibration regardless of social toggle.
+        AcousticEvent impact{};
+        impact.x = pool_.x[defender];
+        impact.y = pool_.y[defender];
+        impact.z = pool_.z[defender];
+        impact.intensity = 0.72f;
+        impact.radius = config_.sensor_radius * 1.15f;
+        impact.pitch = 0.45f;
+        impact.source_id = pool_.id[attacker];
+        impact.species_id = pool_.species_id[attacker];
+        impact.group_id = pool_.group_id[attacker];
+        impact.family_id = pool_.family_id[attacker];
+        impact.kind = SoundKind::Movement;
+        impact.is_underwater = (pool_.z[defender] < fields_.sea_level_z()) ? 1U : 0U;
+        (void)acoustics_.emit(impact);
+
         if (!config_.enable_social) {
             return;
         }
@@ -2591,10 +2797,13 @@ void Simulation::apply_cell_combat(
 }
 
 void Simulation::phase2_ordered_commit() {
+    acoustics_.clear();
     const uint32_t count = pool_.count();
     if (count == 0U) {
+        acoustics_.rebuild_spatial_grid(config_);
         if (config_.enable_micro_fauna) {
             micro_pool_.phase2_commit(fields_, config_, tick_);
+            micro_pool_.rebuild_spatial_grid(config_);
         }
         return;
     }
@@ -2838,8 +3047,8 @@ void Simulation::phase2_ordered_commit() {
                                             pb.desc.flags = kEntityFlagAlive;
                                             pb.desc.use_blueprint = true;
                                             pb.desc.blueprint = child_g.blueprint;
-                                            pb.desc.use_program = true;
-                                            pb.desc.program = child_g.program;
+                                            pb.desc.use_brain = true;
+                                            pb.desc.brain = child_g.brain;
                                             pb.desc.generation = std::max(pool_.generation[i], pool_.generation[j]) + 1U;
                                             pb.desc.initial_grown_segments = 1U;
                                             pb.desc.drag_scale = config_.linear_drag;
@@ -4186,8 +4395,8 @@ void Simulation::phase2_ordered_commit() {
                             pb.desc.flags = kEntityFlagAlive;
                             pb.desc.use_blueprint = true;
                             pb.desc.blueprint = child_g.blueprint;
-                            pb.desc.use_program = true;
-                            pb.desc.program = child_g.program;
+                            pb.desc.use_brain = true;
+                            pb.desc.brain = child_g.brain;
                             pb.desc.generation = pool_.generation[i] + 1U;
                             pb.desc.initial_grown_segments = 1U;
                             pb.desc.drag_scale = config_.linear_drag;
@@ -4291,8 +4500,8 @@ void Simulation::phase2_ordered_commit() {
                                 pb.desc.flags = static_cast<uint8_t>(kEntityFlagAlive | kEntityFlagSpore);
                                 pb.desc.use_blueprint = true;
                                 pb.desc.blueprint = spore_g.blueprint;
-                                pb.desc.use_program = true;
-                                pb.desc.program = spore_g.program;
+                                pb.desc.use_brain = true;
+                                pb.desc.brain = spore_g.brain;
                                 pb.desc.generation = pool_.generation[i] + 1U;
                                 pb.desc.initial_grown_segments = 1U;
                                 pb.desc.drag_scale = config_.linear_drag;
@@ -4336,7 +4545,7 @@ void Simulation::phase2_ordered_commit() {
                 if (act.social_signal > 0.55f && tr.diet < 0.50f) {
                     al = std::max(al, 0.75f);
                 }
-                const VisionReading& vis_i = pool_.vision[i];
+                const VisionReading& vis_i = pool_.vision[i].threat_or_prey;
                 if (vis_i.target_class == VisionTargetClass::Creature &&
                     vis_i.social_rel == VisionSocialRelation::PreyOrThreat &&
                     vis_i.target_dense < count) {
@@ -4454,6 +4663,68 @@ void Simulation::phase2_ordered_commit() {
             // Finalize deterministic post-commit 3D world poses so post-step inspection,
             // next-tick narrowphase, and .ccworld save/load reload are 100% bitwise identical.
             sync_entity_poses(i);
+
+            // Emit deterministic acoustic / vibration pulses for next-tick Phase 1A sensing.
+            // Slow creeping emits zero noise (emergent ambush & stealth).
+            if (!is_spore && !dormant) {
+                const bool manual_ctrl = (pool_.flags[i] & kEntityFlagManualControl) != 0U;
+                const float eff_drive = (std::abs(act.gait_drive) > 1e-6f || !manual_ctrl) ? act.gait_drive : act.thrust;
+                const float spd = std::sqrt(
+                    pool_.vx[i] * pool_.vx[i] + pool_.vy[i] * pool_.vy[i] + pool_.vz[i] * pool_.vz[i]
+                );
+                const float drive_mag = std::abs(eff_drive);
+                const bool is_uw = (pool_.z[i] < sea_z);
+                const float wing_flap_bonus = (b.total_wing_area > 2.0f && !is_uw &&
+                    pool_.z[i] > fields_.sample_height(pool_.x[i], pool_.y[i]) + 2.5f)
+                    ? (0.20f * drive_mag)
+                    : 0.0f;
+
+                // Active social alarm / rally call emission (high priority).
+                if (config_.enable_social && act.social_signal > 0.55f) {
+                    const bool is_alarm_call = (tr.diet < 0.50f) || (pool_.alarm_level[i] > 0.45f);
+                    AcousticEvent cev{};
+                    cev.x = pool_.x[i];
+                    cev.y = pool_.y[i];
+                    cev.z = pool_.z[i];
+                    cev.intensity = is_alarm_call ? 0.70f : 0.62f;
+                    cev.radius = config_.social_radius * (is_alarm_call ? 0.95f : 0.90f);
+                    cev.pitch = is_alarm_call ? 0.85f : 0.55f;
+                    cev.source_id = pool_.id[i];
+                    cev.species_id = pool_.species_id[i];
+                    cev.group_id = pool_.group_id[i];
+                    cev.family_id = pool_.family_id[i];
+                    cev.kind = is_alarm_call ? SoundKind::Alarm : SoundKind::Rally;
+                    cev.is_underwater = is_uw ? 1U : 0U;
+                    (void)acoustics_.emit(cev);
+                }
+
+                // Passive movement vibration (reserves headroom for active calls & combat impacts).
+                constexpr uint32_t kAcousticCallReserve = 128U;
+                if (acoustics_.count() + kAcousticCallReserve < acoustics_.capacity() &&
+                    (spd >= 3.5f || drive_mag >= 0.30f || wing_flap_bonus > 0.08f)) {
+                    const float mass_f = std::clamp(std::sqrt(std::max(0.25f, pool_.mass[i])) * 0.50f, 0.50f, 1.80f);
+                    const float noise = std::clamp(
+                        (std::max(0.0f, spd - 3.0f) / 28.0f * (0.45f + 0.55f * drive_mag) + wing_flap_bonus) * mass_f,
+                        0.0f, 1.0f
+                    );
+                    if (noise > 0.05f) {
+                        AcousticEvent mev{};
+                        mev.x = pool_.x[i];
+                        mev.y = pool_.y[i];
+                        mev.z = pool_.z[i];
+                        mev.intensity = noise;
+                        mev.radius = config_.sensor_radius * (0.35f + 1.15f * noise);
+                        mev.pitch = std::clamp(0.18f + 0.22f * (spd / 35.0f), 0.0f, 1.0f);
+                        mev.source_id = pool_.id[i];
+                        mev.species_id = pool_.species_id[i];
+                        mev.group_id = pool_.group_id[i];
+                        mev.family_id = pool_.family_id[i];
+                        mev.kind = SoundKind::Movement;
+                        mev.is_underwater = is_uw ? 1U : 0U;
+                        (void)acoustics_.emit(mev);
+                    }
+                }
+            }
         }
     }
 
@@ -4493,6 +4764,7 @@ void Simulation::phase2_ordered_commit() {
                 pool_.body[idx].segment_hp[0] *= 0.50f;
                 pool_.body[idx].total_hp = pool_.body[idx].segment_hp[0];
                 pool_.hp[idx] = pool_.body[idx].total_hp;
+                pool_.brain_state[idx].prev_hp_frac = pool_.hp[idx] / std::max(pool_.max_hp[idx], 1e-4f);
 
                 const float terr_z = fields_.sample_height(pool_.x[idx], pool_.y[idx]);
                 const float clearance = compute_standing_clearance(pool_.blueprint[idx], pool_.body[idx]);
@@ -4528,7 +4800,12 @@ void Simulation::phase2_ordered_commit() {
 
     if (config_.enable_micro_fauna) {
         micro_pool_.phase2_commit(fields_, config_, tick_);
+        micro_pool_.rebuild_spatial_grid(config_);
     }
+
+    // Finalize acoustic spatial index immediately after Phase 2 so live debug inspection
+    // matches .ccworld save/reload bitwise and next-tick Phase 1A can query read-only directly.
+    acoustics_.rebuild_spatial_grid(config_);
 }
 
 void Simulation::update_social_groups() noexcept {
@@ -4963,8 +5240,8 @@ void Simulation::run_abiogenesis_floor() {
         tr.mating_preference = 0.50f;
         tr.mutation_rate = abio_rng.uniform_f32(0.06f, 0.14f);
 
-        GpProgram prog = make_primordial_seed_program();
-        Genome g{bp, tr, prog};
+        BrainGenome seed_brain = make_aquatic_origin_seed_brain();
+        Genome g{bp, tr, seed_brain};
         sanitize_genome(g);
 
         EntitySpawnDesc desc{};
@@ -4979,8 +5256,8 @@ void Simulation::run_abiogenesis_floor() {
         desc.flags = kEntityFlagAlive;
         desc.use_blueprint = true;
         desc.blueprint = g.blueprint;
-        desc.use_program = true;
-        desc.program = g.program;
+        desc.use_brain = true;
+        desc.brain = g.brain;
         desc.generation = 0U;
         desc.initial_grown_segments = 1U;
         desc.drag_scale = config_.linear_drag;
@@ -5044,7 +5321,7 @@ SimStats Simulation::compute_stats() const noexcept {
     for (uint32_t i = 0; i < pool_.count(); ++i) {
         entity_bio += static_cast<double>(pool_.biomass[i]);
         energy_sum += static_cast<double>(pool_.energy[i]);
-        genome_len_sum += static_cast<double>(pool_.brain[i].length);
+        genome_len_sum += static_cast<double>(pool_.brain[i].synapse_count);
         const PhysiologyTraits& tr = pool_.traits[i];
         mut_rate_sum += static_cast<double>(tr.mutation_rate);
         diet_sum += static_cast<double>(tr.diet);
@@ -5587,7 +5864,14 @@ bool Simulation::kill_entity_by_id(uint64_t entity_id) {
 void Simulation::apply_mutated_genome(uint32_t i, const Genome& g) noexcept {
     pool_.blueprint[i] = g.blueprint;
     pool_.traits[i] = g.traits;
-    pool_.brain[i] = g.program;
+    pool_.brain[i] = g.brain;
+    init_brain_runtime(
+        pool_.brain_state[i],
+        pool_.brain[i],
+        pool_.energy[i] / std::max(pool_.max_energy[i], 1e-4f),
+        pool_.hp[i] / std::max(pool_.max_hp[i], 1e-4f),
+        std::min(2.0f, pool_.toxin_load[i] * 0.05f)
+    );
     pool_.color_r[i] = g.traits.base_r;
     pool_.color_g[i] = g.traits.base_g;
     pool_.color_b[i] = g.traits.base_b;
@@ -5701,8 +5985,8 @@ EntityHandle Simulation::spawn_archetype_at(uint32_t archetype_idx, float wx, fl
     desc.flags = kEntityFlagAlive;
     desc.use_blueprint = true;
     desc.blueprint = g.blueprint;
-    desc.use_program = true;
-    desc.program = g.program;
+    desc.use_brain = true;
+    desc.brain = g.brain;
     desc.generation = 0U;
     desc.initial_grown_segments = 0U; // Fully grown for immediate sandbox fun
     desc.drag_scale = config_.linear_drag;
@@ -5755,8 +6039,8 @@ EntityHandle Simulation::spawn_genome_at(
     desc.flags = kEntityFlagAlive;
     desc.use_blueprint = true;
     desc.blueprint = g.blueprint;
-    desc.use_program = true;
-    desc.program = g.program;
+    desc.use_brain = true;
+    desc.brain = g.brain;
     desc.generation = generation;
     desc.initial_grown_segments = 0U;
     desc.drag_scale = config_.linear_drag;
@@ -5869,14 +6153,13 @@ uint64_t Simulation::compute_state_hash() const noexcept {
 
         const Genome g = extract_genome(i);
         hash_genome(g, hasher);
-        for (float m : pool_.brain_mem[i]) {
-            hasher.mix_f32(m);
-        }
+        hash_brain_runtime(pool_.brain_state[i], pool_.brain[i].synapse_count, hasher);
     }
 
     phylogeny_.hash_state(hasher);
     fields_.hash_state(hasher);
     micro_pool_.hash_state(hasher);
+    acoustics_.hash_state(hasher);
     return hasher.finish();
 }
 

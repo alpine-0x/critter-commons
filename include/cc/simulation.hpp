@@ -1,10 +1,11 @@
 #pragma once
 
+#include "cc/acoustics.hpp"
+#include "cc/brain.hpp"
 #include "cc/config.hpp"
 #include "cc/entity_pool.hpp"
 #include "cc/field_grid.hpp"
 #include "cc/genetics.hpp"
-#include "cc/gp_vm.hpp"
 #include "cc/micro_fauna.hpp"
 #include "cc/morphology.hpp"
 #include "cc/spatial_hash.hpp"
@@ -148,7 +149,7 @@ struct PendingBirth {
 
 // Deterministic multi-threaded simulation core using a two-phase step:
 //   Phase 1 (Parallel Read/Compute): 3D field sensing, Eye directional vision with ridge/rock LOS,
-//            3D capsule-vs-capsule segment narrowphase contact detection, Linear GP bytecode VM
+//            3D capsule-vs-capsule segment narrowphase contact detection, Plastic CTRNN brain
 //            execution, CPG forward kinematics, articulated limb-impulse ground contact & hydrodynamics.
 //   Phase 2 (Ordered Commit): pairwise 3D rigid-body impulses, sexual crossover mating, segment combat
 //            (Spike/Mouth/Venom/Grip), segment severing & disconnection pruning, Grip latches,
@@ -172,11 +173,11 @@ public:
     // Automatically resolves position according to topology and registers its species in phylogeny.
     EntityHandle spawn_entity(EntitySpawnDesc desc);
 
-    // Extracts the full Genome (blueprint + traits + Linear GP program) of a living entity.
+    // Extracts the full Genome (blueprint + traits + Plastic CTRNN brain) of a living entity.
     [[nodiscard]] Genome extract_genome(uint32_t dense_idx) const noexcept;
 
-    // Non-mutating debug evaluation of entity `dense_idx`'s Linear GP VM for live register inspection.
-    bool evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& out) const noexcept;
+    // Non-mutating debug evaluation of entity `dense_idx`'s Plastic CTRNN brain for live inspection.
+    bool evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState& out) const noexcept;
 
     // Interactive inspection & God-mode sandbox helpers (caller invokes between steps).
     [[nodiscard]] uint32_t find_dense_by_id(uint64_t entity_id) const noexcept;
@@ -211,6 +212,8 @@ public:
     [[nodiscard]] FieldGrid& fields_mut() noexcept { return fields_; }
     [[nodiscard]] const MicroFaunaPool& micro_fauna() const noexcept { return micro_pool_; }
     [[nodiscard]] MicroFaunaPool& micro_fauna_mut() noexcept { return micro_pool_; }
+    [[nodiscard]] const AcousticField& acoustics() const noexcept { return acoustics_; }
+    [[nodiscard]] AcousticField& acoustics_mut() noexcept { return acoustics_; }
     [[nodiscard]] const SpatialHashGrid& spatial_hash() const noexcept { return spatial_hash_; }
     [[nodiscard]] const PhylogenyTracker& phylogeny() const noexcept { return phylogeny_; }
 
@@ -247,16 +250,20 @@ private:
     };
 
     [[nodiscard]] SocialSenseSample compute_entity_social_sensors(uint32_t dense_idx) const noexcept;
-    [[nodiscard]] VisionReading compute_entity_vision(
+    [[nodiscard]] MultiVisionReading compute_entity_vision(
         uint32_t dense_idx,
         Vec3 root_pos,
         Quat root_orient,
         float sensed_kin_density
     ) const noexcept;
-    [[nodiscard]] std::array<float, kGpSensorCount> build_sensor_inputs(
+    [[nodiscard]] std::array<float, kBrainSensorCount> build_sensor_inputs(
         uint32_t dense_idx,
         float cos_a,
         float sin_a
+    ) const noexcept;
+    [[nodiscard]] BrainDriveContext build_drive_context(
+        uint32_t dense_idx,
+        const std::array<float, kBrainSensorCount>& sensors
     ) const noexcept;
     void phase1_parallel_compute();
     void phase2_ordered_commit();
@@ -292,6 +299,7 @@ private:
     SpatialHashGrid spatial_hash_;
     FieldGrid fields_;
     MicroFaunaPool micro_pool_;
+    AcousticField acoustics_;
     PhylogenyTracker phylogeny_;
 
     // Pre-allocated Phase 1 -> Phase 2 scratch buffers (zero per-tick heap allocations).
