@@ -22,6 +22,7 @@ constexpr std::array<OrganSpec, kOrganTypeCount> kOrganSpecs = {{
     {OrganType::PheromoneGland,   "PheromoneGland",   0.80f,  8.0f, 0.20f, 0.12f,  3.0f, 0.25f, 0.00f},
     {OrganType::Grip,             "Grip",             1.00f, 12.0f, 0.26f, 0.14f,  3.0f, 0.30f, 0.10f},
     {OrganType::SporeSac,         "SporeSac",         1.00f,  9.0f, 0.24f, 0.14f,  8.0f, 0.35f, 0.00f},
+    {OrganType::Wing,             "Wing",             0.42f,  7.0f, 0.16f, 0.11f,  2.0f, 0.22f, 0.00f},
 }};
 
 constexpr std::array<const char*, kArchetypeCount> kArchetypeNames = {{
@@ -33,6 +34,12 @@ constexpr std::array<const char*, kArchetypeCount> kArchetypeNames = {{
     "Quadruped Meadow Grazer",
     "Raptorial Land Predator",
     "Armored Scavenger",
+    "Sky Glider",
+    "Aerial Raptor",
+    "Hover Pollinator",
+    "Abyssal Serpent",
+    "Saltatorial Hopper",
+    "Canopy Flora",
 }};
 
 [[nodiscard]] inline float canonical_zero(float v) noexcept {
@@ -240,6 +247,25 @@ float segment_fin_area(const SegmentGene& seg) noexcept {
     return len * broad_width * flat_boost;
 }
 
+float segment_wing_area(const SegmentGene& seg) noexcept {
+    const float len = sanitize_clamp(seg.length, kSegLengthMin, kSegLengthMax, kSegRefLength);
+    const float rx = sanitize_clamp(seg.radius_x, kSegRadiusMin, kSegRadiusMax, kSegRefRadius);
+    const float ry = sanitize_clamp(seg.radius_y, kSegRadiusMin, kSegRadiusMax, kSegRefRadius);
+    const float flat = segment_flatness(seg);
+    if (seg.type == OrganType::Wing) {
+        const float broad_width = 2.0f * std::max(rx, ry);
+        const float flat_boost = std::clamp(0.45f + 0.50f * (flat - 1.0f), 0.45f, 2.2f);
+        return len * broad_width * flat_boost * 1.35f;
+    }
+    if ((seg.type == OrganType::Muscle || seg.type == OrganType::Photosynthesizer) &&
+        flat >= 2.0f && rx > ry) {
+        const float broad_width = 2.0f * rx;
+        const float flat_boost = std::clamp(0.45f + 0.40f * (flat - 1.0f), 0.45f, 1.8f);
+        return 0.30f * len * broad_width * flat_boost;
+    }
+    return 0.0f;
+}
+
 float segment_bounding_radius(const SegmentGene& seg) noexcept {
     const float rx = sanitize_clamp(seg.radius_x, kSegRadiusMin, kSegRadiusMax, kSegRefRadius);
     const float ry = sanitize_clamp(seg.radius_y, kSegRadiusMin, kSegRadiusMax, kSegRefRadius);
@@ -248,6 +274,14 @@ float segment_bounding_radius(const SegmentGene& seg) noexcept {
 
 bool segment_is_fin_like(const SegmentGene& seg) noexcept {
     return segment_flatness(seg) >= 1.8f;
+}
+
+bool segment_is_wing_like(const SegmentGene& seg) noexcept {
+    if (seg.type == OrganType::Wing) {
+        return true;
+    }
+    return (seg.type == OrganType::Muscle || seg.type == OrganType::Photosynthesizer) &&
+           segment_flatness(seg) >= 2.0f && seg.radius_x > seg.radius_y;
 }
 
 bool segment_is_leg_like(const SegmentGene& seg) noexcept {
@@ -692,6 +726,7 @@ Vec3 recompute_body_physics(
     Vec3 sum_mpos{};
     float sum_drag = 0.0f;
     float sum_fin = 0.0f;
+    float sum_wing = 0.0f;
     float sum_max_e = 0.0f;
     float sum_max_hp = 0.0f;
     float sum_hp = 0.0f;
@@ -737,6 +772,7 @@ Vec3 recompute_body_physics(
         sum_mpos += mid * m_k;
         sum_drag += segment_drag(seg);
         sum_fin += segment_fin_area(seg);
+        sum_wing += segment_wing_area(seg);
         sum_max_e += segment_energy_capacity(seg);
         sum_max_hp += max_hp_k;
         body.segment_hp[k] = std::clamp(body.segment_hp[k], 0.0f, max_hp_k);
@@ -759,6 +795,7 @@ Vec3 recompute_body_physics(
         body.inertia_diag = {8.0f, 8.0f, 8.0f};
         body.total_inertia = 8.0f;
         body.total_fin_area = 0.0f;
+        body.total_wing_area = 0.0f;
         body.total_drag = safe_drag_scale;
         body.total_max_energy = 1.0f;
         body.total_max_hp = 1.0f;
@@ -824,6 +861,7 @@ Vec3 recompute_body_physics(
     };
     body.total_inertia = body.inertia_diag.z;
     body.total_fin_area = sum_fin;
+    body.total_wing_area = sum_wing;
     body.total_drag = safe_drag_scale * 4.0f * (sum_drag / sum_mass);
     body.total_max_energy = std::max(sum_max_e, 1.0f);
     body.total_max_hp = std::max(sum_max_hp, 1.0f);
@@ -1453,7 +1491,307 @@ PhysiologyTraits make_armored_scavenger_traits() noexcept {
     return sanitize_traits(t);
 }
 
-// 9. Aquatic-Origin Seed: simple evolvable aquatic primordial ancestor for StartOrigin::AquaticOrigin.
+// 9. Sky Glider: broad high-aspect soaring glider with synchronized 2-segment wings, tail stabilizer & flocking pheromone.
+BodyBlueprint make_sky_glider_blueprint() noexcept {
+    BodyBlueprint raw{};
+    raw.bilateral_symmetry = true;
+    uint8_t n = 0;
+    raw.segments[n++] = make_seg(-1, OrganType::Core, 0.0f, 0.0f, 0.0f, 5.0f, 1.3f, 1.1f);
+    raw.segments[n++] = make_seg(0, OrganType::Mouth, 1.0f, 0.0f, -0.08f, 2.4f, 0.90f, 0.78f);
+    raw.segments[n++] = make_seg(0, OrganType::Eye, 0.86f, 0.42f, 0.20f, 1.6f, 0.65f, 0.65f);
+    // Broad 2-segment bilateral soaring Wing pair (cpg_mirror_phase = 0 for synchronized flapping)
+    const int8_t wing_in = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        0, OrganType::Wing, 0.62f, 1.48f, 0.08f, 7.5f, 2.6f, 0.35f,
+        0.04f, 0.0f, 0.55f, 0.12f, 1.35f, 0.0f, 0.0f, 0.35f, 1U
+    );
+    raw.segments[n++] = make_seg(
+        wing_in, OrganType::Wing, 1.0f, -0.08f, 0.04f, 6.5f, 2.2f, 0.35f,
+        0.02f, 0.0f, 0.42f, 0.08f, 1.35f, 0.42f, 0.0f, 0.35f, 1U
+    );
+    // Feathered horizontal tail Wing stabilizer
+    raw.segments[n++] = make_seg(
+        0, OrganType::Wing, 0.0f, kPi, 0.05f, 4.6f, 2.1f, 0.35f,
+        0.05f, 0.0f, 0.10f, 0.15f, 1.35f, 0.0f, 0.0f, 0.50f, 1U
+    );
+    // Dorsal flock-trail PheromoneGland (channel 0)
+    raw.segments[n++] = make_seg(0, OrganType::PheromoneGland, 0.28f, 0.0f, 0.85f, 2.0f, 0.55f, 0.85f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
+    raw.count = n;
+    return sanitize_blueprint(raw);
+}
+
+PhysiologyTraits make_sky_glider_traits() noexcept {
+    PhysiologyTraits t{};
+    t.diet = 0.35f;
+    t.toxin_resistance = 0.18f;
+    t.temp_preference = 21.0f;
+    t.aquatic_terrestrial = 0.92f;
+    t.buoyancy_bias = 0.15f;
+    t.base_r = 0.78f;
+    t.base_g = 0.88f;
+    t.base_b = 0.96f;
+    t.repro_energy_ratio = 0.66f;
+    t.sociability = 0.72f;
+    t.dominance_drive = 0.25f;
+    t.parental_care = 0.55f;
+    t.pack_coordination = 0.25f;
+    t.sexual_dimorphism = 0.45f;
+    return sanitize_traits(t);
+}
+
+// 10. Aerial Raptor: agile flapping diving predator with muscular wing shoulders, wide primaries, ventral Spike talons & tail rudder.
+BodyBlueprint make_aerial_raptor_blueprint() noexcept {
+    BodyBlueprint raw{};
+    raw.bilateral_symmetry = true;
+    uint8_t n = 0;
+    raw.segments[n++] = make_seg(-1, OrganType::Core, 0.0f, 0.0f, 0.0f, 5.4f, 1.4f, 1.2f);
+    raw.segments[n++] = make_seg(0, OrganType::Mouth, 1.0f, 0.0f, -0.10f, 2.6f, 0.95f, 0.85f, 0, 0, 0, 0, 1, 0, 0, 1, 2U);
+    raw.segments[n++] = make_seg(0, OrganType::Eye, 0.88f, 0.38f, 0.22f, 1.7f, 0.68f, 0.68f);
+    // Powered bilateral wings: Muscle shoulder -> Wing primary -> Wing tip
+    const int8_t shoulder = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        0, OrganType::Muscle, 0.65f, 1.44f, 0.10f, 3.6f, 1.45f, 0.45f,
+        0.04f, 0.0f, 0.68f, 0.18f, 1.90f, 0.0f, 0.0f, 0.45f, 1U
+    );
+    const int8_t primary = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        shoulder, OrganType::Wing, 1.0f, -0.06f, 0.02f, 6.8f, 2.45f, 0.35f,
+        0.02f, 0.0f, 0.58f, 0.12f, 1.90f, 0.35f, 0.0f, 0.35f, 1U
+    );
+    raw.segments[n++] = make_seg(
+        primary, OrganType::Wing, 1.0f, -0.10f, 0.02f, 5.4f, 1.95f, 0.35f,
+        0.0f, 0.0f, 0.38f, 0.08f, 1.90f, 0.72f, 0.0f, 0.35f, 1U
+    );
+    // Ventral striking Spike talons (gp_channel = 2)
+    raw.segments[n++] = make_seg(
+        0, OrganType::Spike, 0.46f, 0.52f, -0.95f, 3.2f, 0.62f, 0.60f,
+        -0.15f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 2U
+    );
+    // Steering tail Wing
+    raw.segments[n++] = make_seg(
+        0, OrganType::Wing, 0.0f, kPi, 0.06f, 4.4f, 1.95f, 0.35f,
+        0.04f, 0.0f, 0.12f, 0.22f, 1.90f, 0.0f, 0.0f, 0.50f, 1U
+    );
+    raw.count = n;
+    return sanitize_blueprint(raw);
+}
+
+PhysiologyTraits make_aerial_raptor_traits() noexcept {
+    PhysiologyTraits t{};
+    t.diet = 0.95f;
+    t.toxin_resistance = 0.35f;
+    t.temp_preference = 22.0f;
+    t.aquatic_terrestrial = 0.96f;
+    t.buoyancy_bias = 0.05f;
+    t.base_r = 0.62f;
+    t.base_g = 0.34f;
+    t.base_b = 0.18f;
+    t.sociability = 0.30f;
+    t.dominance_drive = 0.78f;
+    t.parental_care = 0.58f;
+    t.pack_coordination = 0.40f;
+    t.sexual_dimorphism = 0.60f;
+    return sanitize_traits(t);
+}
+
+// 11. Hover Pollinator / Insect: tiny, fast-reproducing 4-wing buzzer with high-frequency CPG wings & food-trail gland.
+BodyBlueprint make_hover_insect_blueprint() noexcept {
+    BodyBlueprint raw{};
+    raw.bilateral_symmetry = true;
+    uint8_t n = 0;
+    raw.segments[n++] = make_seg(-1, OrganType::Core, 0.0f, 0.0f, 0.0f, 2.6f, 0.95f, 0.85f);
+    raw.segments[n++] = make_seg(0, OrganType::Mouth, 1.0f, 0.0f, -0.18f, 1.6f, 0.55f, 0.50f);
+    raw.segments[n++] = make_seg(0, OrganType::Eye, 0.88f, 0.52f, 0.20f, 1.5f, 0.55f, 0.55f);
+    // Fore buzzing Wing pair
+    raw.segments[n++] = make_seg(
+        0, OrganType::Wing, 0.72f, 1.38f, 0.22f, 4.6f, 1.60f, 0.35f,
+        0.05f, 0.0f, 0.85f, 0.28f, 3.20f, 0.0f, 0.0f, 0.30f, 1U
+    );
+    // Hind buzzing Wing pair (phase-offset for continuous hover lift)
+    raw.segments[n++] = make_seg(
+        0, OrganType::Wing, 0.36f, 1.55f, 0.18f, 4.0f, 1.40f, 0.35f,
+        0.04f, 0.0f, 0.78f, 0.22f, 3.20f, 1.15f, 0.0f, 0.30f, 1U
+    );
+    // Posterior PheromoneGland (channel 0: flower/plant trail)
+    raw.segments[n++] = make_seg(0, OrganType::PheromoneGland, 0.0f, kPi, -0.05f, 2.2f, 0.72f, 0.68f, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0);
+    raw.count = n;
+    return sanitize_blueprint(raw);
+}
+
+PhysiologyTraits make_hover_insect_traits() noexcept {
+    PhysiologyTraits t{};
+    t.diet = 0.15f;
+    t.toxin_resistance = 0.20f;
+    t.temp_preference = 23.0f;
+    t.aquatic_terrestrial = 0.90f;
+    t.buoyancy_bias = 0.10f;
+    t.base_r = 0.95f;
+    t.base_g = 0.80f;
+    t.base_b = 0.18f;
+    t.growth_energy_ratio = 0.45f;
+    t.repro_energy_ratio = 0.52f;
+    t.offspring_energy_share = 0.38f;
+    t.sociability = 0.60f;
+    t.dominance_drive = 0.15f;
+    t.parental_care = 0.15f;
+    t.pack_coordination = 0.15f;
+    t.sexual_dimorphism = 0.20f;
+    return sanitize_traits(t);
+}
+
+// 12. Abyssal Serpent: 7-segment articulated traveling-wave undulating aquatic eel/sea-snake with Venom tail tip.
+BodyBlueprint make_abyssal_serpent_blueprint() noexcept {
+    BodyBlueprint raw{};
+    raw.bilateral_symmetry = true;
+    uint8_t n = 0;
+    raw.segments[n++] = make_seg(-1, OrganType::Core, 0.0f, 0.0f, 0.0f, 5.2f, 1.4f, 1.5f);
+    raw.segments[n++] = make_seg(0, OrganType::Mouth, 1.0f, 0.0f, 0.0f, 2.8f, 1.0f, 1.0f, 0, 0, 0, 0, 1, 0, 0, 1, 2U);
+    raw.segments[n++] = make_seg(0, OrganType::Eye, 0.86f, 0.48f, 0.22f, 1.6f, 0.65f, 0.65f);
+    // 4 chained undulating Muscle body segments + Fat + Venom tip (traveling wave phase 0.0 -> 3.0)
+    const int8_t seg1 = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        0, OrganType::Muscle, 0.0f, kPi, 0.0f, 4.6f, 0.60f, 1.95f,
+        0.0f, 0.0f, 0.0f, 0.55f, 1.60f, 0.00f, 0.0f, 1.60f, 0U
+    );
+    const int8_t seg2 = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        seg1, OrganType::Muscle, 1.0f, 0.0f, 0.0f, 4.4f, 0.55f, 2.05f,
+        0.0f, 0.0f, 0.0f, 0.60f, 1.60f, 0.75f, 0.0f, 1.65f, 0U
+    );
+    const int8_t seg3 = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        seg2, OrganType::Muscle, 1.0f, 0.0f, 0.0f, 4.2f, 0.50f, 2.10f,
+        0.0f, 0.0f, 0.0f, 0.65f, 1.60f, 1.50f, 0.0f, 1.65f, 0U
+    );
+    const int8_t seg4 = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        seg3, OrganType::Muscle, 1.0f, 0.0f, 0.0f, 4.0f, 0.45f, 2.15f,
+        0.0f, 0.0f, 0.0f, 0.70f, 1.60f, 2.25f, 0.0f, 1.70f, 0U
+    );
+    const int8_t fat_seg = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        seg4, OrganType::Fat, 1.0f, 0.0f, 0.0f, 3.4f, 0.45f, 1.85f,
+        0.0f, 0.0f, 0.0f, 0.55f, 1.60f, 2.85f, 0.0f, 1.65f, 0U
+    );
+    raw.segments[n++] = make_seg(
+        fat_seg, OrganType::Venom, 1.0f, 0.0f, 0.0f, 3.4f, 0.45f, 1.45f,
+        0.0f, 0.0f, 0.0f, 0.50f, 1.60f, 3.00f, 0.0f, 1.65f, 0U
+    );
+    raw.count = n;
+    return sanitize_blueprint(raw);
+}
+
+PhysiologyTraits make_abyssal_serpent_traits() noexcept {
+    PhysiologyTraits t{};
+    t.diet = 0.75f;
+    t.toxin_resistance = 0.48f;
+    t.temp_preference = 16.0f;
+    t.aquatic_terrestrial = 0.12f;
+    t.buoyancy_bias = -0.05f;
+    t.base_r = 0.16f;
+    t.base_g = 0.42f;
+    t.base_b = 0.88f;
+    t.sociability = 0.22f;
+    t.dominance_drive = 0.50f;
+    t.parental_care = 0.18f;
+    t.pack_coordination = 0.25f;
+    t.sexual_dimorphism = 0.35f;
+    return sanitize_traits(t);
+}
+
+// 13. Saltatorial Hopper: frog/hopper with compact torso, raised Eyes, stabilizing forelegs & synchronized bilateral jumping hind legs.
+BodyBlueprint make_saltatorial_hopper_blueprint() noexcept {
+    BodyBlueprint raw{};
+    raw.bilateral_symmetry = true;
+    uint8_t n = 0;
+    raw.segments[n++] = make_seg(-1, OrganType::Core, 0.0f, 0.0f, 0.0f, 4.4f, 1.7f, 1.4f);
+    raw.segments[n++] = make_seg(0, OrganType::Mouth, 1.0f, 0.0f, -0.05f, 2.4f, 1.05f, 0.85f);
+    raw.segments[n++] = make_seg(0, OrganType::Eye, 0.85f, 0.45f, 0.46f, 1.6f, 0.68f, 0.68f);
+    // Small stabilizing forelegs
+    raw.segments[n++] = make_seg(
+        0, OrganType::Muscle, 0.76f, 1.20f, -0.65f, 3.2f, 0.72f, 0.72f,
+        -0.25f, 0.0f, 0.28f, 0.35f, 1.25f, 0.0f, 0.0f, 0.90f, 0U
+    );
+    // Oversized folded 2-segment bilateral hind jumping legs (cpg_mirror_phase = 0, gp_channel = 1 for synchronized leaps)
+    const int8_t femur = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        0, OrganType::Muscle, 0.20f, 1.42f, -0.45f, 5.2f, 1.15f, 1.05f,
+        0.22f, 0.0f, 0.65f, 0.45f, 1.40f, 0.0f, 0.0f, 1.15f, 1U
+    );
+    raw.segments[n++] = make_seg(
+        femur, OrganType::Muscle, 1.0f, 0.0f, -0.85f, 5.4f, 0.82f, 0.78f,
+        -0.45f, 0.0f, 0.55f, 0.25f, 1.40f, 0.40f, 0.0f, 1.25f, 1U
+    );
+    raw.segments[n++] = make_seg(0, OrganType::Fat, 0.05f, kPi, 0.12f, 2.6f, 1.35f, 1.15f);
+    raw.count = n;
+    return sanitize_blueprint(raw);
+}
+
+PhysiologyTraits make_saltatorial_hopper_traits() noexcept {
+    PhysiologyTraits t{};
+    t.diet = 0.45f;
+    t.toxin_resistance = 0.25f;
+    t.temp_preference = 22.0f;
+    t.aquatic_terrestrial = 0.65f;
+    t.buoyancy_bias = -0.10f;
+    t.base_r = 0.34f;
+    t.base_g = 0.82f;
+    t.base_b = 0.28f;
+    t.sociability = 0.38f;
+    t.dominance_drive = 0.30f;
+    t.parental_care = 0.30f;
+    t.pack_coordination = 0.15f;
+    t.sexual_dimorphism = 0.40f;
+    return sanitize_traits(t);
+}
+
+// 14. Canopy Flora: rooted terrestrial photosynthetic plant-animal with broad solar fronds, Fat tuber, Venom thorns & SporeSac.
+BodyBlueprint make_canopy_flora_blueprint() noexcept {
+    BodyBlueprint raw{};
+    raw.bilateral_symmetry = true;
+    uint8_t n = 0;
+    raw.segments[n++] = make_seg(-1, OrganType::Core, 0.0f, 0.0f, 0.0f, 4.2f, 1.8f, 1.6f);
+    // Primary ascending Photosynthesizer stem at index 1 so 2-segment juveniles photosynthesize immediately
+    const int8_t stem = static_cast<int8_t>(n);
+    raw.segments[n++] = make_seg(
+        0, OrganType::Photosynthesizer, 0.65f, 0.0f, 1.20f, 5.8f, 1.7f, 0.55f,
+        0.0f, 0.0f, 0.08f, 0.10f, 0.45f, 0.0f, 0.0f, 1.0f
+    );
+    // Depth-1 SporeSac & ventral Grip root anchor & basal Fat storage tuber (parallels KelpAutotroph resilience)
+    raw.segments[n++] = make_seg(0, OrganType::SporeSac, 0.20f, kPi, 0.55f, 2.8f, 1.35f, 1.35f);
+    raw.segments[n++] = make_seg(0, OrganType::Grip, 0.35f, 0.0f, -1.25f, 3.8f, 1.15f, 1.15f);
+    raw.segments[n++] = make_seg(0, OrganType::Eye, 1.0f, 0.0f, 0.30f, 1.6f, 0.70f, 0.70f);
+    raw.segments[n++] = make_seg(0, OrganType::Fat, 0.10f, kPi, -0.20f, 3.2f, 1.50f, 1.40f);
+    // Broad bilateral solar fronds
+    raw.segments[n++] = make_seg(
+        stem, OrganType::Photosynthesizer, 0.72f, 1.25f, 0.20f, 5.8f, 2.8f, 0.40f,
+        0.10f, 0.0f, 0.12f, 0.12f, 0.45f, 0.35f, kPi, 1.0f
+    );
+    // Defensive bilateral Venom thorns on Core
+    raw.segments[n++] = make_seg(0, OrganType::Venom, 0.62f, 1.10f, 0.45f, 3.2f, 0.55f, 0.55f);
+    raw.count = n;
+    return sanitize_blueprint(raw);
+}
+
+PhysiologyTraits make_canopy_flora_traits() noexcept {
+    PhysiologyTraits t{};
+    t.diet = 0.0f;
+    t.toxin_resistance = 0.45f;
+    t.temp_preference = 23.0f;
+    t.aquatic_terrestrial = 0.92f;
+    t.buoyancy_bias = -0.35f;
+    t.base_r = 0.26f;
+    t.base_g = 0.76f;
+    t.base_b = 0.22f;
+    t.sociability = 0.08f;
+    t.dominance_drive = 0.05f;
+    t.parental_care = 0.05f;
+    t.pack_coordination = 0.05f;
+    t.sexual_dimorphism = 0.05f;
+    return sanitize_traits(t);
+}
+
+// 15. Aquatic-Origin Seed: simple evolvable aquatic primordial ancestor for StartOrigin::AquaticOrigin.
 BodyBlueprint make_aquatic_origin_seed_blueprint() noexcept {
     BodyBlueprint raw{};
     raw.bilateral_symmetry = true;
@@ -1493,7 +1831,13 @@ BodyBlueprint make_archetype_blueprint(uint32_t archetype_idx) noexcept {
         case 4U: return make_coastal_parasite_blueprint();
         case 5U: return make_quadruped_grazer_blueprint();
         case 6U: return make_raptorial_predator_blueprint();
-        default: return make_armored_scavenger_blueprint();
+        case 7U: return make_armored_scavenger_blueprint();
+        case 8U: return make_sky_glider_blueprint();
+        case 9U: return make_aerial_raptor_blueprint();
+        case 10U: return make_hover_insect_blueprint();
+        case 11U: return make_abyssal_serpent_blueprint();
+        case 12U: return make_saltatorial_hopper_blueprint();
+        default: return make_canopy_flora_blueprint();
     }
 }
 
@@ -1506,7 +1850,13 @@ PhysiologyTraits make_archetype_traits(uint32_t archetype_idx) noexcept {
         case 4U: return make_coastal_parasite_traits();
         case 5U: return make_quadruped_grazer_traits();
         case 6U: return make_raptorial_predator_traits();
-        default: return make_armored_scavenger_traits();
+        case 7U: return make_armored_scavenger_traits();
+        case 8U: return make_sky_glider_traits();
+        case 9U: return make_aerial_raptor_traits();
+        case 10U: return make_hover_insect_traits();
+        case 11U: return make_abyssal_serpent_traits();
+        case 12U: return make_saltatorial_hopper_traits();
+        default: return make_canopy_flora_traits();
     }
 }
 

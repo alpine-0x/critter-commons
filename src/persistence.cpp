@@ -530,6 +530,15 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
     w.write_f32(c.parental_feed_rate);
     w.write_f32(c.parental_biomass_feed_rate);
     w.write_u32(c.juvenile_bond_max_age_ticks);
+
+    w.write_f32(c.aero_lift_scale);
+    w.write_f32(c.aero_flap_scale);
+    w.write_f32(c.aero_updraft_scale);
+    w.write_f32(c.wing_energy_cost);
+    w.write_bool(c.enable_micro_fauna);
+    w.write_u32(c.max_micro_fauna);
+    w.write_u32(c.initial_micro_fauna);
+    w.write_f32(c.micro_eat_energy_scale);
 }
 
 bool read_config(BinaryReader& r, WorldConfig& c) {
@@ -651,7 +660,15 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_u32(c.dominance_cooldown_ticks) &&
         r.read_finite_f32(c.parental_feed_rate) &&
         r.read_finite_f32(c.parental_biomass_feed_rate) &&
-        r.read_u32(c.juvenile_bond_max_age_ticks);
+        r.read_u32(c.juvenile_bond_max_age_ticks) &&
+        r.read_finite_f32(c.aero_lift_scale) &&
+        r.read_finite_f32(c.aero_flap_scale) &&
+        r.read_finite_f32(c.aero_updraft_scale) &&
+        r.read_finite_f32(c.wing_energy_cost) &&
+        r.read_bool(c.enable_micro_fauna) &&
+        r.read_u32(c.max_micro_fauna) &&
+        r.read_u32(c.initial_micro_fauna) &&
+        r.read_finite_f32(c.micro_eat_energy_scale);
     if (!ok) return false;
     if (c.max_entities > kMaxSerializedEntities) return false;
     return !c.validate().has_value();
@@ -726,6 +743,7 @@ void write_body_state(BinaryWriter& w, const BodyState& b, uint8_t bp_count) {
     w.write_f32(b.inertia_diag.y);
     w.write_f32(b.inertia_diag.z);
     w.write_f32(b.total_fin_area);
+    w.write_f32(b.total_wing_area);
     w.write_f32(b.total_drag);
     w.write_f32(b.total_max_energy);
     w.write_f32(b.total_max_hp);
@@ -819,6 +837,7 @@ bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
         r.read_finite_f32(b.inertia_diag.y) && b.inertia_diag.y > 0.0f &&
         r.read_finite_f32(b.inertia_diag.z) && b.inertia_diag.z > 0.0f &&
         r.read_finite_f32(b.total_fin_area) && b.total_fin_area >= 0.0f &&
+        r.read_finite_f32(b.total_wing_area) && b.total_wing_area >= 0.0f &&
         r.read_finite_f32(b.total_drag) && b.total_drag >= 0.0f &&
         r.read_finite_f32(b.total_max_energy) && b.total_max_energy > 0.0f &&
         r.read_finite_f32(b.total_max_hp) && b.total_max_hp > 0.0f &&
@@ -1055,6 +1074,24 @@ struct WorldPersistenceAccess {
             write_genome(w, rec.representative);
         }
 
+        // 6. MicroFaunaPool state
+        const MicroFaunaPool& mp = sim.micro_pool_;
+        w.write_u32(mp.count_);
+        for (uint32_t i = 0; i < mp.count_; ++i) {
+            w.write_u8(mp.guild[i]);
+            w.write_f32(mp.x[i]);
+            w.write_f32(mp.y[i]);
+            w.write_f32(mp.z[i]);
+            w.write_f32(mp.vx[i]);
+            w.write_f32(mp.vy[i]);
+            w.write_f32(mp.vz[i]);
+            w.write_f32(mp.yaw[i]);
+            w.write_f32(mp.biomass[i]);
+            w.write_f32(mp.energy[i]);
+            w.write_u32(mp.age_ticks[i]);
+            w.write_f32(mp.phase[i]);
+        }
+
         return wrap_with_header(kWorldMagic, kWorldFormatVersion, w.buffer());
     }
 
@@ -1248,6 +1285,7 @@ struct WorldPersistenceAccess {
             const Vec3 saved_inertia_diag = p.body[i].inertia_diag;
             const float saved_inertia = p.body[i].total_inertia;
             const float saved_fin_area = p.body[i].total_fin_area;
+            const float saved_wing_area = p.body[i].total_wing_area;
             const float saved_max_e = p.body[i].total_max_energy;
             const float saved_max_hp = p.body[i].total_max_hp;
             const float saved_hp = p.body[i].total_hp;
@@ -1263,6 +1301,7 @@ struct WorldPersistenceAccess {
             p.body[i].inertia_diag = saved_inertia_diag;
             p.body[i].total_inertia = saved_inertia;
             p.body[i].total_fin_area = saved_fin_area;
+            p.body[i].total_wing_area = saved_wing_area;
             p.body[i].total_max_energy = saved_max_e;
             p.body[i].total_max_hp = saved_max_hp;
             p.body[i].total_hp = saved_hp;
@@ -1496,6 +1535,35 @@ struct WorldPersistenceAccess {
                 return fail("Entity references unregistered species_id in .ccworld");
             }
         }
+
+        // 6. MicroFaunaPool state
+        MicroFaunaPool& mp = sim->micro_pool_;
+        uint32_t micro_cnt = 0U;
+        if (!r.read_u32(micro_cnt) || micro_cnt > mp.capacity_) {
+            return fail("Invalid MicroFaunaPool count in .ccworld");
+        }
+        if (static_cast<uint64_t>(micro_cnt) * 45ULL > static_cast<uint64_t>(r.remaining())) {
+            return fail("Truncated MicroFaunaPool payload in .ccworld");
+        }
+        mp.count_ = micro_cnt;
+        for (uint32_t i = 0; i < micro_cnt; ++i) {
+            if (!r.read_u8(mp.guild[i]) || mp.guild[i] >= kMicroGuildCount ||
+                !r.read_finite_f32(mp.x[i]) || mp.x[i] < 0.0f || mp.x[i] > cfg.world_width ||
+                !r.read_finite_f32(mp.y[i]) || mp.y[i] < 0.0f || mp.y[i] > cfg.world_height ||
+                !r.read_finite_f32(mp.z[i]) || std::abs(mp.z[i]) > 1e6f ||
+                !r.read_finite_f32(mp.vx[i]) ||
+                !r.read_finite_f32(mp.vy[i]) ||
+                !r.read_finite_f32(mp.vz[i]) ||
+                !r.read_finite_f32(mp.yaw[i]) ||
+                !r.read_finite_f32(mp.biomass[i]) || mp.biomass[i] < 0.0f ||
+                !r.read_finite_f32(mp.energy[i]) || mp.energy[i] < 0.0f ||
+                !r.read_u32(mp.age_ticks[i]) ||
+                !r.read_finite_f32(mp.phase[i])) {
+                return fail("Invalid MicroFaunaPool entry in .ccworld");
+            }
+            mp.eaten_flag[i] = 0U;
+        }
+        mp.rebuild_spatial_grid(cfg);
 
         if (r.remaining() != 0U) {
             return fail("Unexpected trailing bytes in .ccworld payload");

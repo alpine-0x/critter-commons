@@ -20,6 +20,8 @@ cc::WorldConfig make_open_calm_config() {
     cfg.num_threads = 2;
     cfg.max_entities = 256;
     cfg.initial_entities = 0;
+    cfg.enable_micro_fauna = false;
+    cfg.initial_micro_fauna = 0;
     cfg.rock_threshold = 2.0f; // Open water (no rocks)
     cfg.sea_level = 0.95f;
     cfg.terrain_height_scale = 24.0f;

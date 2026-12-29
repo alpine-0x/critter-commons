@@ -170,6 +170,7 @@ export class CreatureInspector {
     else if (aq > 0.67) badges.push('Terrestrial (Lungs)');
     else badges.push('Amphibious');
     if (data.limb_contact > 0.05) badges.push(`Grounded ${(data.limb_contact * 100).toFixed(0)}%`);
+    if ((data.altitude || 0) > 4.0 && wd <= 0.5) badges.push(`Airborne (alt ${data.altitude.toFixed(1)})`);
     if ((data.flags & 2) !== 0) badges.push('Dormant');
     if ((data.flags & 8) !== 0) badges.push('Spore');
     if (data.latch_type === 1) badges.push('Substrate Grip');
@@ -239,6 +240,10 @@ export class CreatureInspector {
       ['Pack Coord', `${((tr.pack_coordination ?? 0.30) * 100).toFixed(0)}%`],
       ['Dimorphism', `${((tr.sexual_dimorphism ?? 0.35) * 100).toFixed(0)}%`],
     ];
+    if ((data.wing_area || 0) > 0.1) {
+      items.push(['Wing Area', `${data.wing_area.toFixed(1)}`]);
+      items.push(['Wing Load', `${(data.wing_loading || 0).toFixed(4)}`]);
+    }
     this.elTraits.innerHTML = items
       .map(([k, v]) => `<div class="trait-item"><span>${k}</span><span>${v}</span></div>`)
       .join('');
@@ -457,7 +462,9 @@ export class CreatureInspector {
     if (hit) {
       const rx = hit.rx || 0, ry = hit.ry || 0, len = hit.length || 0;
       const flat = Math.max(rx, ry) / Math.max(Math.min(rx, ry), 0.1);
-      const shapeTag = flat > 1.6 ? 'Fin' : (len / Math.max(rx, ry, 0.1) > 2.6 ? 'Leg' : 'Body');
+      const shapeTag = hit.type === 12
+        ? 'Wing'
+        : (flat > 1.6 ? 'Fin' : (len / Math.max(rx, ry, 0.1) > 2.6 ? 'Leg' : 'Body'));
       const ch = GP_CHANNEL_NAMES[hit.gp_ch || 0] || 'CPG';
       const cpgStr = (Math.abs(hit.cpg_amp_pitch || 0) > 0.01 || Math.abs(hit.cpg_amp_yaw || 0) > 0.01)
         ? ` CPG(${(hit.cpg_amp_pitch || 0).toFixed(2)}/${(hit.cpg_amp_yaw || 0).toFixed(2)} @${(hit.cpg_freq || 1).toFixed(1)}x ${ch})`
@@ -470,9 +477,9 @@ export class CreatureInspector {
   }
 
   _renderRegs(regs) {
-    let lo = 0, hi = 40;
-    if (this.activeBank === 'memory') { lo = 40; hi = 56; }
-    else if (this.activeBank === 'outputs') { lo = 56; hi = 76; }
+    let lo = 0, hi = 44;
+    if (this.activeBank === 'memory') { lo = 44; hi = 60; }
+    else if (this.activeBank === 'outputs') { lo = 60; hi = 80; }
 
     const slice = regs.slice(lo, hi);
     const html = slice.map((r) => {

@@ -142,6 +142,11 @@ void EntityPool::init(uint32_t capacity) {
     sensed_pack_target_ang.assign(capacity, 0.0f);
     sensed_group_alarm.assign(capacity, 0.0f);
     sensed_herd_align_dir.assign(capacity, Vec2{});
+    sensed_altitude.assign(capacity, 0.0f);
+    sensed_updraft.assign(capacity, 0.0f);
+    sensed_micro_dist.assign(capacity, 1.0f);
+    sensed_micro_ang.assign(capacity, 0.0f);
+    nearest_micro_idx.assign(capacity, EntityHandle::kInvalidSlot);
 
     dense_to_slot_.assign(capacity, EntityHandle::kInvalidSlot);
     slot_to_dense_.assign(capacity, EntityHandle::kInvalidSlot);
@@ -390,6 +395,11 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     sensed_pack_target_ang[idx] = 0.0f;
     sensed_group_alarm[idx] = 0.0f;
     sensed_herd_align_dir[idx] = Vec2{};
+    sensed_altitude[idx] = 0.0f;
+    sensed_updraft[idx] = 0.0f;
+    sensed_micro_dist[idx] = 1.0f;
+    sensed_micro_ang[idx] = 0.0f;
+    nearest_micro_idx[idx] = EntityHandle::kInvalidSlot;
 
     return EntityHandle{slot, slot_generation_[slot]};
 }
@@ -565,6 +575,11 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     sensed_pack_target_ang[dst] = sensed_pack_target_ang[src];
     sensed_group_alarm[dst] = sensed_group_alarm[src];
     sensed_herd_align_dir[dst] = sensed_herd_align_dir[src];
+    sensed_altitude[dst] = sensed_altitude[src];
+    sensed_updraft[dst] = sensed_updraft[src];
+    sensed_micro_dist[dst] = sensed_micro_dist[src];
+    sensed_micro_ang[dst] = sensed_micro_ang[src];
+    nearest_micro_idx[dst] = nearest_micro_idx[src];
 }
 
 } // namespace cc

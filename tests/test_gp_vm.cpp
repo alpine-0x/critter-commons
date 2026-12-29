@@ -30,14 +30,18 @@ void test_instruction_packing_and_immediates() {
     CC_CHECK_EQ(cc::gp_normalize_dst(cc::O_DOMINANCE), cc::O_DOMINANCE);
     CC_CHECK_EQ(cc::gp_normalize_src(255U), static_cast<uint8_t>(255U % cc::kGpTotalRegs));
 
-    // All 76 register names must be unique and include all 3D + social sensors/outputs.
+    // All 80 register names must be unique and include all 3D + social + aerial sensors/outputs.
     std::set<std::string> reg_names;
     for (uint8_t r = 0; r < cc::kGpTotalRegs; ++r) {
         const char* rn = cc::gp_register_name(r);
         CC_CHECK(rn != nullptr && std::string(rn).size() > 0);
         reg_names.insert(rn);
     }
-    CC_CHECK_EQ(reg_names.size(), 76U);
+    CC_CHECK_EQ(reg_names.size(), 80U);
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_ALTITUDE)) == "S_ALTITUDE");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_UPDRAFT)) == "S_UPDRAFT");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_MICRO_DIST)) == "S_MICRO_DIST");
+    CC_CHECK(std::string(cc::gp_register_name(cc::S_MICRO_ANG)) == "S_MICRO_ANG");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_WATER_DEPTH)) == "S_WATER_DEPTH");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_SLOPE_FWD)) == "S_SLOPE_FWD");
     CC_CHECK(std::string(cc::gp_register_name(cc::S_OXYGEN)) == "S_OXYGEN");

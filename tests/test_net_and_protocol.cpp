@@ -243,6 +243,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
     cfg.grid_height = 32;
     cfg.initial_entities = 60;
     cfg.max_entities = 256;
+    cfg.initial_micro_fauna = 48;
     cfg.num_threads = 2;
     cfg.seed = 12345;
     cfg.map_preset = cc::MapPreset::VolcanicAtoll;
@@ -307,6 +308,9 @@ void test_binary_delta_protocol_and_trophic_stats() {
         off += static_cast<size_t>(latch_cnt) * 33U;
         const uint32_t sl_cnt = read_le32(kf.data() + off); off += 4;
         off += static_cast<size_t>(sl_cnt) * 33U;
+        const uint32_t mf_cnt = read_le32(kf.data() + off); off += 4;
+        CC_CHECK_EQ(mf_cnt, static_cast<uint32_t>(snap0.micro_fauna.size()));
+        off += static_cast<size_t>(mf_cnt) * 8U;
         CC_CHECK_EQ(off, kf.size());
     }
 
@@ -351,10 +355,18 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK(insp.find("\"O_SOCIAL_COHESION\"") != std::string::npos);
     CC_CHECK(insp.find("\"social\":{") != std::string::npos);
     CC_CHECK(insp.find("\"sociability\":") != std::string::npos);
+    CC_CHECK(insp.find("\"altitude\":") != std::string::npos);
+    CC_CHECK(insp.find("\"wing_area\":") != std::string::npos);
+    CC_CHECK(insp.find("\"S_ALTITUDE\"") != std::string::npos);
+    CC_CHECK(insp.find("\"S_UPDRAFT\"") != std::string::npos);
+    CC_CHECK(insp.find("\"S_MICRO_DIST\"") != std::string::npos);
 
     const std::string anal = cc::encode_analytics_json(st, 60.0f, false, false, 10);
     CC_CHECK(anal.find("\"active_groups\":") != std::string::npos);
     CC_CHECK(anal.find("\"mean_sociability\":") != std::string::npos);
+    CC_CHECK(anal.find("\"habitat_aerial\":") != std::string::npos);
+    CC_CHECK(anal.find("\"micro_fauna\":") != std::string::npos);
+    CC_CHECK(anal.find("\"micro_bio\":") != std::string::npos);
 
     // 3D ray picking & 3D point picking
     const auto& pool = sim.entities();

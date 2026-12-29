@@ -11,7 +11,7 @@ namespace cc {
 
 constexpr uint32_t kMaxBodySegments = 24;
 constexpr uint32_t kMaxBodyCells = kMaxBodySegments; // Compatibility alias for Milestone 7/8 transition
-constexpr uint32_t kArchetypeCount = 8;
+constexpr uint32_t kArchetypeCount = 14;
 
 // Physical bounds for sanitized SegmentGene fields.
 constexpr float kSegAttachUMin = 0.0f;
@@ -51,7 +51,8 @@ enum class OrganType : uint8_t {
     PheromoneGland = 9,   // Emits selected pheromone channel into world grid
     Grip = 10,            // Anchors to substrate/cliffs OR latches onto living host to siphon energy
     SporeSac = 11,        // Launches low-cost drifting propagule spores
-    Count = 12
+    Wing = 12,            // Lightweight aerodynamic airfoil membrane producing lift & flapping thrust
+    Count = 13
 };
 
 using CellType = OrganType; // Compatibility alias for Milestone 7/8 transition
@@ -67,7 +68,13 @@ enum class ArchetypeKind : uint8_t {
     QuadrupedGrazer = 5,
     RaptorialPredator = 6,
     ArmoredScavenger = 7,
-    Count = 8
+    SkyGlider = 8,
+    AerialRaptor = 9,
+    HoverInsect = 10,
+    AbyssalSerpent = 11,
+    SaltatorialHopper = 12,
+    CanopyFlora = 13,
+    Count = 14
 };
 
 struct OrganSpec {
@@ -231,6 +238,7 @@ struct BodyState {
     Vec3 inertia_diag{8.0f, 8.0f, 8.0f};                 // 3D principal inertia (Ix, Iy, Iz) about CoM
     float total_inertia = 8.0f;                          // Yaw inertia (= inertia_diag.z)
     float total_fin_area = 0.0f;                         // Hydrodynamic fin area summed over grown segments
+    float total_wing_area = 0.0f;                        // Aerodynamic wing area summed over grown segments
     float total_drag = 1.0f;
     float total_max_energy = 24.0f;
     float total_max_hp = 18.0f;
@@ -267,8 +275,10 @@ struct BodyState {
 [[nodiscard]] float segment_drag(const SegmentGene& seg) noexcept;
 [[nodiscard]] float segment_flatness(const SegmentGene& seg) noexcept;
 [[nodiscard]] float segment_fin_area(const SegmentGene& seg) noexcept;
+[[nodiscard]] float segment_wing_area(const SegmentGene& seg) noexcept;
 [[nodiscard]] float segment_bounding_radius(const SegmentGene& seg) noexcept;
 [[nodiscard]] bool segment_is_fin_like(const SegmentGene& seg) noexcept;
+[[nodiscard]] bool segment_is_wing_like(const SegmentGene& seg) noexcept;
 [[nodiscard]] bool segment_is_leg_like(const SegmentGene& seg) noexcept;
 
 // Symmetry helpers for 3D segment trees.
@@ -355,7 +365,7 @@ inline uint32_t prune_disconnected_cells(
 }
 
 // ============================================================================
-// 8 Multi-Habitat 3D Primordial Archetypes + Aquatic-Origin Seed
+// 14 Multi-Habitat 3D Primordial Archetypes + Aquatic-Origin Seed
 // ============================================================================
 [[nodiscard]] const char* archetype_name(ArchetypeKind kind) noexcept;
 
@@ -367,6 +377,12 @@ inline uint32_t prune_disconnected_cells(
 [[nodiscard]] BodyBlueprint make_quadruped_grazer_blueprint() noexcept;
 [[nodiscard]] BodyBlueprint make_raptorial_predator_blueprint() noexcept;
 [[nodiscard]] BodyBlueprint make_armored_scavenger_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_sky_glider_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_aerial_raptor_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_hover_insect_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_abyssal_serpent_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_saltatorial_hopper_blueprint() noexcept;
+[[nodiscard]] BodyBlueprint make_canopy_flora_blueprint() noexcept;
 [[nodiscard]] BodyBlueprint make_aquatic_origin_seed_blueprint() noexcept;
 
 [[nodiscard]] PhysiologyTraits make_aquatic_grazer_traits() noexcept;
@@ -377,6 +393,12 @@ inline uint32_t prune_disconnected_cells(
 [[nodiscard]] PhysiologyTraits make_quadruped_grazer_traits() noexcept;
 [[nodiscard]] PhysiologyTraits make_raptorial_predator_traits() noexcept;
 [[nodiscard]] PhysiologyTraits make_armored_scavenger_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_sky_glider_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_aerial_raptor_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_hover_insect_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_abyssal_serpent_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_saltatorial_hopper_traits() noexcept;
+[[nodiscard]] PhysiologyTraits make_canopy_flora_traits() noexcept;
 [[nodiscard]] PhysiologyTraits make_aquatic_origin_seed_traits() noexcept;
 
 [[nodiscard]] BodyBlueprint make_archetype_blueprint(uint32_t archetype_idx) noexcept;

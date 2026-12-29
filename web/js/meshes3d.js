@@ -428,3 +428,83 @@ export function createRockMesh() {
   s.normals = normArr;
   return s;
 }
+
+// 12. Swept Cambered Airfoil Wing along +X [0..1.18] (leading edge +Y, tapered membrane -Y, cambered +Z).
+export function createWingMesh() {
+  const segs = 8;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= segs; ++i) {
+    const u = i / segs;
+    const x = u * 1.18;
+    // Swept broad airfoil planform tapering gracefully at wingtip
+    const spanEnv = Math.sin(Math.pow(u, 0.65) * Math.PI * 0.96 + 0.06);
+    const leadY = (0.35 + 0.58 * spanEnv) * (1.0 - 0.12 * u);
+    const trailY = -(0.55 + 0.92 * spanEnv) * (1.0 - 0.30 * u * u);
+    const camberZ = (0.24 * spanEnv) * (1.0 - 0.35 * u);
+    const sparThick = (0.42 - 0.28 * u);
+    // 4-point airfoil cross section: leading spar, dorsal ridge, trailing edge, ventral ridge
+    positions.push(
+      x, leadY, camberZ * 0.35,
+      x, leadY * 0.25, camberZ + sparThick,
+      x, trailY, camberZ * 0.10 - 0.05,
+      x, leadY * 0.15, camberZ - sparThick * 0.45
+    );
+    uvs.push(u, 0.0, u, 0.35, u, 1.0, u, 0.65);
+  }
+
+  for (let i = 0; i < segs; ++i) {
+    const b0 = i * 4;
+    const b1 = (i + 1) * 4;
+    for (let k = 0; k < 4; ++k) {
+      const kn = (k + 1) & 3;
+      indices.push(b0 + k, b1 + k, b0 + kn, b1 + k, b1 + kn, b0 + kn);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return { positions: posArr, normals: computeSmoothNormals(posArr, idxArr), uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+// 13. Lightweight Stylized Micro-Fauna Swarm Unit Mesh (fuselage + flutter wing quads; uv.y > 0.5 = wingtip).
+export function createMicroSwarmMesh() {
+  const positions = new Float32Array([
+    // Central elongated diamond body (0..5)
+     0.65,  0.00,  0.00, // 0 nose
+    -0.65,  0.00,  0.00, // 1 tail
+     0.05,  0.22,  0.16, // 2 top-left
+     0.05, -0.22,  0.16, // 3 top-right
+     0.05,  0.00, -0.18, // 4 bottom
+    // Left wing triangle (5..7)
+     0.22,  0.10,  0.06, // 5 root front
+    -0.25,  0.10,  0.04, // 6 root back
+    -0.06,  1.15,  0.22, // 7 left tip
+    // Right wing triangle (8..10)
+     0.22, -0.10,  0.06, // 8 root front
+    -0.25, -0.10,  0.04, // 9 root back
+    -0.06, -1.15,  0.22, // 10 right tip
+  ]);
+  const uvs = new Float32Array([
+    0.0, 0.0,
+    1.0, 0.0,
+    0.5, 0.1,
+    0.5, 0.1,
+    0.5, 0.0,
+    0.4, 0.2,
+    0.7, 0.2,
+    0.5, 1.0,
+    0.4, 0.2,
+    0.7, 0.2,
+    0.5, 1.0,
+  ]);
+  const indices = new Uint16Array([
+    0, 2, 3,  0, 4, 2,  0, 3, 4,
+    1, 3, 2,  1, 2, 4,  1, 4, 3,
+    5, 7, 6,
+    8, 9, 10,
+  ]);
+  return { positions, normals: computeSmoothNormals(positions, indices), uvs, indices };
+}

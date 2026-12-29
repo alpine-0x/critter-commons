@@ -33,7 +33,7 @@ bool segments_bitwise_eq(const cc::SegmentGene& a, const cc::SegmentGene& b) {
 }
 
 void test_all_12_organ_specs() {
-    CC_CHECK_EQ(cc::kOrganTypeCount, 12U);
+    CC_CHECK_EQ(cc::kOrganTypeCount, 13U);
 
     std::set<std::string> names;
     for (uint32_t i = 0; i < cc::kOrganTypeCount; ++i) {
@@ -50,13 +50,16 @@ void test_all_12_organ_specs() {
         CC_CHECK(std::isfinite(sp.biomass_cost) && sp.biomass_cost > 0.0f);
         CC_CHECK(std::isfinite(sp.damage_reduction) && sp.damage_reduction >= 0.0f && sp.damage_reduction < 1.0f);
     }
-    CC_CHECK_EQ(names.size(), 12U);
+    CC_CHECK_EQ(names.size(), 13U);
 
     const auto& armor = cc::organ_spec(cc::OrganType::Armor);
     const auto& fat = cc::organ_spec(cc::OrganType::Fat);
     const auto& spike = cc::organ_spec(cc::OrganType::Spike);
     const auto& core = cc::organ_spec(cc::OrganType::Core);
     const auto& eye = cc::organ_spec(cc::OrganType::Eye);
+    const auto& wing = cc::organ_spec(cc::OrganType::Wing);
+    CC_CHECK(wing.mass < eye.mass);
+    CC_CHECK(wing.max_hp < core.max_hp);
 
     CC_CHECK(armor.max_hp > core.max_hp);
     CC_CHECK(armor.mass > core.mass * 1.8f);

@@ -27,6 +27,7 @@ import {
   createEyeMesh,
   createFinFrondMesh,
   createKelpMesh,
+  createMicroSwarmMesh,
   createRockMesh,
   createShadowDiscMesh,
   createShrubMesh,
@@ -34,6 +35,7 @@ import {
   createSpikeMesh,
   createTaperedCapsule,
   createTreeMesh,
+  createWingMesh,
 } from './meshes3d.js';
 import { FIELD_LAYER } from './protocol.js';
 
@@ -57,6 +59,7 @@ const ORGAN_TINT = [
   [0.20, 0.88, 0.78, 0.34], // 9 Pheromone
   [0.90, 0.48, 0.92, 0.34], // 10 Grip
   [0.68, 0.94, 0.24, 0.42], // 11 SporeSac
+  [0.78, 0.90, 0.98, 0.28], // 12 Wing
 ];
 
 // ============================================================================
@@ -536,6 +539,14 @@ void main() {
     float vein = 1.0 - smoothstep(0.0, 0.16, abs(v_uv.y - 0.5));
     base = mix(base, base * 1.35 + vec3(0.06, 0.14, 0.04), vein * 0.45);
     specStr = 0.20;
+  } else if (u_meshKind == 6) {
+    // Wing: aerodynamic feather/membrane ribbing + bright leading spar
+    float spar = 1.0 - smoothstep(0.0, 0.24, v_uv.y);
+    float feather = 0.5 + 0.5 * sin(v_uv.x * 28.0);
+    base = mix(base * 1.12, base * 0.80 + vec3(0.10, 0.12, 0.16), spar * 0.45);
+    base *= 0.92 + 0.12 * feather * v_uv.y;
+    specPow = 36.0;
+    specStr = 0.32;
   }
 
   // Damage & Dormancy / Spore visual indicators
@@ -620,6 +631,101 @@ void main() {
   if (r2 > 1.0) discard;
   float a = exp(-r2 * 3.2) * (1.0 - r2) * v_alpha;
   outColor = vec4(0.02, 0.04, 0.07, a);
+}
+`;
+
+const MICRO_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 3) in vec4 a_mPosYaw;   // x, y, z, yaw
+layout(location = 4) in vec4 a_mMeta;     // guild, phase, scale, 0
+
+uniform mat4 u_viewProj;
+uniform float u_time;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out float v_guild;
+out float v_wingMask;
+
+void main() {
+  float guild = a_mMeta.x;
+  float ph = a_mMeta.y;
+  float sc = a_mMeta.z;
+  vec3 lp = a_pos;
+  // Guild 0 = Flying Insect (rapid wing flutter), Guild 1 = Ground Beetle (compact shell), Guild 2 = Zooplankton (gentle shimmer)
+  if (guild < 0.5) {
+    float flap = sin(u_time * 32.0 + ph) * 0.65 * a_uv.y;
+    lp.z += flap;
+  } else if (guild < 1.5) {
+    lp.y *= mix(1.0, 0.30, a_uv.y);
+    lp.z *= 0.72;
+  } else {
+    float sw = sin(u_time * 7.0 + ph) * 0.28 * a_uv.y;
+    lp.z += sw;
+    lp.y *= 0.65;
+  }
+  lp *= sc;
+
+  float c = cos(a_mPosYaw.w);
+  float s = sin(a_mPosYaw.w);
+  vec3 rotP = vec3(lp.x * c - lp.y * s, lp.x * s + lp.y * c, lp.z);
+  vec3 rotN = normalize(vec3(a_normal.x * c - a_normal.y * s, a_normal.x * s + a_normal.y * c, a_normal.z));
+  vec3 wp = a_mPosYaw.xyz + rotP;
+
+  v_worldPos = wp;
+  v_normal = rotN;
+  v_guild = guild;
+  v_wingMask = a_uv.y;
+  gl_Position = u_viewProj * vec4(wp, 1.0);
+}
+`;
+
+const MICRO_FS = `#version 300 es
+precision highp float;
+
+in vec3 v_worldPos;
+in vec3 v_normal;
+in float v_guild;
+in float v_wingMask;
+
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform vec2 u_fogStartEnd;
+
+out vec4 outColor;
+
+void main() {
+  vec3 N = normalize(v_normal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 base;
+  float glow = 0.0;
+  if (v_guild < 0.5) {
+    // Flying Insect: amber-gold body + iridescent translucent pale wings
+    base = mix(vec3(0.95, 0.78, 0.22), vec3(0.88, 0.95, 1.0), smoothstep(0.3, 0.9, v_wingMask));
+    glow = 0.22;
+  } else if (v_guild < 1.5) {
+    // Ground Beetle: warm bronze-copper carapace
+    base = vec3(0.68, 0.42, 0.20);
+  } else {
+    // Zooplankton: luminous cyan-aquamarine krill
+    base = mix(vec3(0.24, 0.88, 0.92), vec3(0.75, 0.98, 1.0), v_wingMask);
+    glow = 0.42;
+  }
+
+  float ndl = clamp((dot(N, u_sunDir) + 0.35) / 1.35, 0.0, 1.0);
+  vec3 hemi = mix(vec3(0.22, 0.25, 0.28), u_skyColor * 0.9, N.z * 0.5 + 0.5);
+  vec3 lit = base * (hemi + u_sunColor * (ndl * 0.95)) + base * glow;
+
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  lit = mix(lit, u_horizonColor, fogT * fogT);
+  outColor = vec4(lit, 1.0);
 }
 `;
 
@@ -963,6 +1069,7 @@ export class WorldRenderer {
     this.creatureProg = linkProgram(gl, CREATURE_VS, CREATURE_FS);
     this.shadowProg = linkProgram(gl, SHADOW_VS, SHADOW_FS);
     this.floraProg = linkProgram(gl, FLORA_VS, FLORA_FS);
+    this.microProg = linkProgram(gl, MICRO_VS, MICRO_FS);
 
     this.uTerrain = this._getUniforms(this.terrainProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
@@ -981,6 +1088,10 @@ export class WorldRenderer {
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
       'u_seaZ', 'u_time', 'u_swayAmp', 'u_swayFreq', 'u_floraKind', 'u_fogStartEnd',
     ]);
+    this.uMicro = this._getUniforms(this.microProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_time', 'u_fogStartEnd',
+    ]);
 
     const creatureAttribs = [
       { loc: 3, size: 4, offset: 0 },
@@ -995,6 +1106,11 @@ export class WorldRenderer {
       spike:  createInstancedBucket(gl, createSpikeMesh(8, 5),       2048, 16, creatureAttribs),
       armor:  createInstancedBucket(gl, createArmorPlateMesh(),      2048, 16, creatureAttribs),
       frond:  createInstancedBucket(gl, createFinFrondMesh(),        2048, 16, creatureAttribs),
+      wing:   createInstancedBucket(gl, createWingMesh(),            2048, 16, creatureAttribs),
+      micro:  createInstancedBucket(gl, createMicroSwarmMesh(),      2048, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
       shadow: createInstancedBucket(gl, createShadowDiscMesh(),      2048, 8, [
         { loc: 3, size: 4, offset: 0 },
         { loc: 4, size: 4, offset: 4 },
@@ -1708,6 +1824,7 @@ export class WorldRenderer {
       { bucket: this.buckets.spike, kind: 3, cull: true },
       { bucket: this.buckets.armor, kind: 4, cull: true },
       { bucket: this.buckets.frond, kind: 5, cull: false },
+      { bucket: this.buckets.wing,  kind: 6, cull: false },
     ];
     for (const cp of creaturePasses) {
       if (cp.bucket.count === 0) continue;
@@ -1717,6 +1834,23 @@ export class WorldRenderer {
       drawCalls += this._drawInstancedBucket(cp.bucket);
     }
     gl.enable(gl.CULL_FACE);
+
+    // 3c. Lightweight Micro-Fauna Swarms (1 Instanced Draw Call)
+    this._populateMicroBucket(state);
+    if (this.buckets.micro.count > 0) {
+      gl.disable(gl.CULL_FACE);
+      gl.useProgram(this.microProg);
+      gl.uniformMatrix4fv(this.uMicro.u_viewProj, false, this.viewProj);
+      gl.uniform3fv(this.uMicro.u_camPos, this.camera.eye);
+      gl.uniform3fv(this.uMicro.u_sunDir, sunDir);
+      gl.uniform3fv(this.uMicro.u_sunColor, sunColor);
+      gl.uniform3fv(this.uMicro.u_skyColor, skyColor);
+      gl.uniform3fv(this.uMicro.u_horizonColor, horizonColor);
+      gl.uniform1f(this.uMicro.u_time, timeSec);
+      gl.uniform2f(this.uMicro.u_fogStartEnd, fogStart, fogEnd);
+      drawCalls += this._drawInstancedBucket(this.buckets.micro);
+      gl.enable(gl.CULL_FACE);
+    }
 
     // ------------------------------------------------------------------------
     // PASS 4: Translucent Animated Water Surface (1 Draw Call)
@@ -1871,6 +2005,7 @@ export class WorldRenderer {
     const bSpike = this.buckets.spike;
     const bArmor = this.buckets.armor;
     const bFrond = this.buckets.frond;
+    const bWing = this.buckets.wing;
     const bShadow = this.buckets.shadow;
 
     bBody.count = 0;
@@ -1879,6 +2014,7 @@ export class WorldRenderer {
     bSpike.count = 0;
     bArmor.count = 0;
     bFrond.count = 0;
+    bWing.count = 0;
     bShadow.count = 0;
 
     const world = state.world;
@@ -1920,14 +2056,14 @@ export class WorldRenderer {
       const isSelected = ent.id === this.selectedId;
       const flagsPacked = (ent.flags & 63) | (isSelected ? 64 : 0);
 
-      // Cheap soft ground contact shadow decal directly beneath torso
+      // Cheap soft ground contact & aerial shadow decal directly beneath torso
       if (showShadows) {
         const terrZ = sampleHeightBilinear(x, y, world, fields);
         const hAbove = Math.max(0, z - terrZ);
-        if (hAbove < 55) {
-          const shAlpha = 0.42 * Math.exp(-hAbove * 0.055);
-          if (shAlpha > 0.03) {
-            const shRad = Math.max(2.6, ent.boundingRadius * (0.95 + hAbove * 0.015));
+        if (hAbove < 140) {
+          const shAlpha = 0.42 * Math.exp(-hAbove * 0.024);
+          if (shAlpha > 0.025) {
+            const shRad = Math.max(2.6, ent.boundingRadius * (0.95 + hAbove * 0.012));
             pushShadowInstance(gl, bShadow, x, y, terrZ + 0.24, shRad, shAlpha, yaw, 1.25);
           }
         }
@@ -1978,6 +2114,9 @@ export class WorldRenderer {
         } else if (ot === 6) {
           // Photosynthesizer Solar Frond
           pushCreatureInstance(gl, bFrond, jx, jy, jz, sLen, q, sRx * 1.15, sRy * 1.05, hp, glow, sr, sg, sb, flagsPacked);
+        } else if (ot === 12) {
+          // Wing Airfoil Membrane
+          pushCreatureInstance(gl, bWing, jx, jy, jz, sLen, q, sRx * 1.12, sRy * 1.05, hp, glow, sr, sg, sb, flagsPacked);
         } else {
           // Organic tapered limb/torso segment (vertical fins roll 90 deg around +X to align wide blade with ry)
           const isHorizFin = k > 0 && seg.rx > seg.ry * 1.65 && ot === 4;
@@ -2001,6 +2140,44 @@ export class WorldRenderer {
         }
       }
     }
+  }
+
+  _populateMicroBucket(state) {
+    const gl = this.gl;
+    const bMicro = this.buckets.micro;
+    bMicro.count = 0;
+    const mf = state.microFauna;
+    if (!mf || mf.count === 0) return;
+
+    const cnt = mf.count;
+    if (cnt > bMicro.capacity) {
+      ensureBucketCapacity(gl, bMicro, cnt);
+    }
+    const d = bMicro.data;
+    const ex = this.camera.eye[0];
+    const ey = this.camera.eye[1];
+    const maxDistSq = Math.max(1800, this.qualityCfg.floraDist * 1.15) ** 2;
+    let out = 0;
+    for (let i = 0; i < cnt; ++i) {
+      const mx = mf.x[i];
+      const my = mf.y[i];
+      const dx = mx - ex;
+      const dy = my - ey;
+      if (dx * dx + dy * dy > maxDistSq) continue;
+      const g = mf.guild[i];
+      const sc = g === 0 ? 1.55 : (g === 1 ? 1.40 : 1.35);
+      const o = out * 8;
+      d[o]     = mx;
+      d[o + 1] = my;
+      d[o + 2] = mf.z[i];
+      d[o + 3] = mf.yaw[i];
+      d[o + 4] = g;
+      d[o + 5] = mf.phase[i];
+      d[o + 6] = sc;
+      d[o + 7] = 0;
+      ++out;
+    }
+    bMicro.count = out;
   }
 
   // ==========================================================================

@@ -80,7 +80,7 @@ constexpr std::array<const char*, kGpOpcodeCount> kOpcodeNames = {{
 }};
 
 constexpr std::array<const char*, kGpTotalRegs> kRegNames = {{
-    // Sensors [0..39]
+    // Sensors [0..43]
     "S_ENERGY", "S_HP", "S_OXYGEN", "S_HYDRATION",
     "S_TOXIN", "S_SUN", "S_TEMP_DIFF", "S_NUTRIENT",
     "S_PLANT", "S_DETRITUS", "S_WATER_DEPTH", "S_SLOPE_FWD",
@@ -91,10 +91,11 @@ constexpr std::array<const char*, kGpTotalRegs> kRegNames = {{
     "S_TOUCH_ENT", "S_LATCH", "S_CLOCK_SIN", "S_CLOCK_COS",
     "S_SOCIAL_ANG", "S_SOCIAL_DIST", "S_KIN_DENSITY", "S_VIS_REL",
     "S_DOM_DIFF", "S_PACK_TGT_ANG", "S_ALARM", "S_SOCIAL_ROLE",
-    // Memory [40..55]
+    "S_ALTITUDE", "S_UPDRAFT", "S_MICRO_DIST", "S_MICRO_ANG",
+    // Memory [44..59]
     "M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7",
     "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15",
-    // Outputs [56..75]
+    // Outputs [60..79]
     "O_GAIT_DRIVE", "O_TURN", "O_PITCH_JUMP", "O_LIMB_ACTION",
     "O_INGEST", "O_LATCH", "O_VENOM", "O_PHERO0",
     "O_PHERO1", "O_PHERO2", "O_COLOR_RGB", "O_GLOW",
@@ -788,7 +789,231 @@ GpProgram make_armored_scavenger_program() noexcept {
     return b.p;
 }
 
-// 9. Aquatic-Origin Seed: minimal evolvable aquatic primordial ancestor.
+// 9. Sky Glider: soars on thermals, maintains cruise altitude, dips toward micro-fauna swarms, flocks with kin.
+GpProgram make_sky_glider_program() noexcept {
+    ProgBuilder b;
+    b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.70f));
+    // Thermal check (S_UPDRAFT > 0.25) -> glide gently; low altitude (< 0.16) or submerged -> flap strongly
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M0, S_UPDRAFT, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_ALTITUDE, 0.16f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_WATER_DEPTH, 0.01f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M1, M1, M2));
+    b.emit(gp_inst_imm(M3, 0.28f));
+    b.emit(gp_inst_imm(M4, 0.68f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M5, M0, M3, M4));
+    b.emit(gp_inst_imm(M6, 0.96f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M1, M6, M5));
+    // Altitude hold: climb when below target (0.28), dip gently toward nearby micro-fauna (S_MICRO_DIST < 0.75)
+    b.emit(gp_inst_binary_imm(GpOpcode::Sub, M7, S_ALTITUDE, 0.28f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M7, M7, -2.4f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M8, S_MICRO_DIST, 0.75f));
+    b.emit(gp_inst_imm(M9, -0.35f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M10, M8, M9, M7));
+    b.emit(gp_inst_imm(M11, 0.85f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_PITCH_JUMP, M1, M11, M10));
+    // Steer toward micro-fauna swarms, else flock/soar patrol
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M12, S_MICRO_ANG, 2.2f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M13, S_CLOCK_SIN, 0.35f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M14, S_SOCIAL_DIST, 0.28f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M15, S_SOCIAL_ANG, 1.25f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M15, M15, M14));
+    b.emit(gp_inst_binary(GpOpcode::Add, M13, M13, M15));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M8, M12, M13));
+    // Flock trail & reproduction
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO0, M8, 0.45f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.66f));
+    sanitize_program(b.p);
+    return b.p;
+}
+
+// 10. Aerial Raptor: cruises high, locks onto visible prey or micro-insects, dives with pitch control & talon strike.
+GpProgram make_aerial_raptor_program() noexcept {
+    ProgBuilder b;
+    b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.30f));
+    // Visible non-groupmate prey lock (S_VIS_CLASS == 1 && S_VIS_REL == 4)
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M0, S_VIS_CLASS, 1.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M1, S_VIS_REL, 4.0f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M0, M0, M1));
+    // Fallback micro-fauna lock (S_MICRO_DIST < 0.60)
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M2, S_MICRO_DIST, 0.60f));
+    // Talon strike when close to prey or touching
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M3, S_VIS_DIST, 0.35f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M3, M0, M3));
+    b.emit(gp_inst_binary(GpOpcode::Max, O_LIMB_ACTION, M3, S_TOUCH_ENT));
+    // Steering: visual prey > micro-fauna > circling patrol
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M4, S_VIS_ANG, 2.5f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M5, S_MICRO_ANG, 2.1f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M6, S_CLOCK_SIN, 0.42f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M7, M2, M5, M6));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M0, M4, M7));
+    // Altitude & dive pitch control: emergency climb if too low (< 0.12) or touching water
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M8, S_ALTITUDE, 0.12f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M9, S_WATER_DEPTH, 0.01f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M8, M8, M9));
+    b.emit(gp_inst_binary_imm(GpOpcode::Sub, M10, S_ALTITUDE, 0.35f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, M10, -2.2f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_VIS_PITCH, 1.8f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M12, M0, M11, M10));
+    b.emit(gp_inst_imm(M13, 0.90f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_PITCH_JUMP, M8, M13, M12));
+    // Gait drive: high flapping on climb/hunt, cruise otherwise
+    b.emit(gp_inst_binary(GpOpcode::Max, M14, M0, M8));
+    b.emit(gp_inst_imm(M15, 1.0f));
+    b.emit(gp_inst_imm(M6, 0.72f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M14, M15, M6));
+    // Aposematic flash while diving
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_COLOR_RGB, M0, 0.60f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SHARE_CARE, S_ENERGY, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
+    sanitize_program(b.p);
+    return b.p;
+}
+
+// 11. Hover Pollinator / Insect: agile buzzing flight at low canopy height, descends to graze plants, flees alarm, breeds fast.
+GpProgram make_hover_insect_program() noexcept {
+    ProgBuilder b;
+    b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.55f));
+    // Danger check: alarm or injured
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M0, S_ALARM, 0.20f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_HP, 0.70f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M0, M0, M1));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_SOCIAL_SIGNAL, M0, 0.80f));
+    // Rich plant patch below -> descend gently to graze; else maintain low canopy altitude (0.14)
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M2, S_PLANT, 0.16f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Sub, M3, S_ALTITUDE, 0.14f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M3, M3, -3.0f));
+    b.emit(gp_inst_imm(M4, -0.45f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M5, M2, M4, M3));
+    // Climb away from water or danger
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M6, S_WATER_DEPTH, 0.01f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M7, M6, M0));
+    b.emit(gp_inst_imm(M8, 0.90f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_PITCH_JUMP, M7, M8, M5));
+    // Buzzing drive: slow to graze on rich plants, full speed when fleeing or foraging
+    b.emit(gp_inst_imm(M9, 0.45f));
+    b.emit(gp_inst_imm(M10, 0.88f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M11, M2, M9, M10));
+    b.emit(gp_inst_imm(M12, 1.0f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M7, M12, M11));
+    // Steer with food pheromone + rapid zig-zag search; turn away from water
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M13, S_P0_LAT, 2.8f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M14, S_CLOCK_SIN, 0.65f));
+    b.emit(gp_inst_binary(GpOpcode::Add, M13, M13, M14));
+    b.emit(gp_inst_imm(M15, 0.95f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M6, M15, M13));
+    // Food trail pheromone & rapid r-strategist reproduction
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_PHERO0, M2, 0.60f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.46f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.52f));
+    sanitize_program(b.p);
+    return b.p;
+}
+
+// 12. Abyssal Serpent: deep-water undulating hunter chasing zooplankton or prey, pulsing bioluminescent glow in dark water.
+GpProgram make_abyssal_serpent_program() noexcept {
+    ProgBuilder b;
+    b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_unary(GpOpcode::Mov, O_VENOM, S_TOUCH_ENT));
+    // Visible prey (S_VIS_CLASS == 1 && S_VIS_REL == 4) or nearby micro-plankton (S_MICRO_DIST < 0.70)
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M0, S_VIS_CLASS, 1.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpEq, M1, S_VIS_REL, 4.0f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M0, M0, M1));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M2, S_MICRO_DIST, 0.70f));
+    // Bite/strike when close
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M3, S_VIS_DIST, 0.35f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, M3, M0, M3));
+    b.emit(gp_inst_binary(GpOpcode::Max, O_LIMB_ACTION, M3, S_TOUCH_ENT));
+    // Steer: prey > micro-plankton > smooth serpentine sweep; avoid shallow land
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M4, S_VIS_ANG, 2.3f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M5, S_MICRO_ANG, 2.0f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M6, S_CLOCK_SIN, 0.45f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M7, M2, M5, M6));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M8, M0, M4, M7));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M9, S_WATER_DEPTH, 0.08f));
+    b.emit(gp_inst_imm(M10, -0.95f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M9, M10, M8));
+    // Dive deeper when too shallow, else track prey pitch
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_VIS_PITCH, 1.8f));
+    b.emit(gp_inst_imm(M12, -0.55f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_PITCH_JUMP, M9, M12, M11));
+    // Undulation drive
+    b.emit(gp_inst_binary(GpOpcode::Max, M13, M0, M2));
+    b.emit(gp_inst_imm(M14, 0.95f));
+    b.emit(gp_inst_imm(M15, 0.68f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M13, M14, M15));
+    // Bioluminescent lure glow in dim/deep water when hunting
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M14, S_SUN, 0.55f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_GLOW, M14, 0.75f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.52f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.70f));
+    sanitize_program(b.p);
+    return b.p;
+}
+
+// 13. Saltatorial Hopper: stalks micro-insects & grazes marsh/meadow plants, fires synchronized leaps on prey or alarm.
+GpProgram make_saltatorial_hopper_program() noexcept {
+    ProgBuilder b;
+    b.emit(gp_inst_imm(O_INGEST, 1.0f));
+    b.emit(gp_inst_imm(O_SOCIAL_COHESION, 0.35f));
+    // Alarm/injury or nearby micro-prey triggers explosive synchronized hop
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M0, S_ALARM, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_HP, 0.65f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M0, M0, M1));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M2, S_MICRO_DIST, 0.55f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M3, M0, M2));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M4, S_LIMB_CONTACT, 0.15f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_PITCH_JUMP, M3, M4));
+    // Slow down on rich plant patches unless stalking or fleeing
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M5, S_PLANT, 0.22f));
+    b.emit(gp_inst_imm(M6, 0.22f));
+    b.emit(gp_inst_imm(M7, 0.72f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M8, M5, M6, M7));
+    b.emit(gp_inst_imm(M9, 0.98f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_GAIT_DRIVE, M3, M9, M8));
+    // Steer toward micro-prey, else patrol; avoid deep water (> 0.25) & steep cliffs
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M10, S_MICRO_ANG, 2.4f));
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, M11, S_CLOCK_SIN, 0.35f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, M12, M2, M10, M11));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M13, S_WATER_DEPTH, 0.25f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, M14, S_SLOPE_FWD, 0.52f));
+    b.emit(gp_inst_binary(GpOpcode::Max, M13, M13, M14));
+    b.emit(gp_inst_imm(M15, 0.92f));
+    b.emit(gp_inst_ternary(GpOpcode::Select, O_TURN, M13, M15, M12));
+    // Reproduction
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.50f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.66f));
+    sanitize_program(b.p);
+    return b.p;
+}
+
+// 14. Canopy Flora: anchors to dry land, photosynthesizes in daylight, sleeps in dark, disperses wind spores & defends with venom.
+GpProgram make_canopy_flora_program() noexcept {
+    ProgBuilder b;
+    // Anchor roots on dry land (S_WATER_DEPTH <= 0.02)
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLe, O_LATCH, S_WATER_DEPTH, 0.02f));
+    // Defensive venom activation on contact
+    b.emit(gp_inst_unary(GpOpcode::Mov, O_VENOM, S_TOUCH_ENT));
+    // Gentle frond sway in sun
+    b.emit(gp_inst_binary_imm(GpOpcode::Mul, O_GAIT_DRIVE, S_CLOCK_SIN, 0.12f));
+    // Dormancy in darkness when energy is modest
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M0, S_SUN, 0.10f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpLt, M1, S_ENERGY, 0.28f));
+    b.emit(gp_inst_binary(GpOpcode::Mul, O_DORMANT, M0, M1));
+    // Launch wind-dispersed spores & reproduce on surplus energy
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_SPORE, S_ENERGY, 0.62f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_ASEX, S_ENERGY, 0.72f));
+    b.emit(gp_inst_binary_imm(GpOpcode::CmpGt, O_REPRO_SEX, S_ENERGY, 0.54f));
+    sanitize_program(b.p);
+    return b.p;
+}
+
+// 15. Aquatic-Origin Seed: minimal evolvable aquatic primordial ancestor.
 GpProgram make_aquatic_origin_seed_program() noexcept {
     ProgBuilder b;
     b.emit(gp_inst_imm(O_INGEST, 1.0f));
@@ -813,7 +1038,13 @@ GpProgram make_archetype_program(uint32_t archetype_idx) noexcept {
         case 4U: return make_coastal_parasite_program();
         case 5U: return make_quadruped_grazer_program();
         case 6U: return make_raptorial_predator_program();
-        default: return make_armored_scavenger_program();
+        case 7U: return make_armored_scavenger_program();
+        case 8U: return make_sky_glider_program();
+        case 9U: return make_aerial_raptor_program();
+        case 10U: return make_hover_insect_program();
+        case 11U: return make_abyssal_serpent_program();
+        case 12U: return make_saltatorial_hopper_program();
+        default: return make_canopy_flora_program();
     }
 }
 

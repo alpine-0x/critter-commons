@@ -11,6 +11,18 @@ namespace cc {
 
 namespace {
 
+constexpr float kRockBarrierHeight = 10.0f;
+
+[[nodiscard]] inline bool blueprint_has_wings(const BodyBlueprint& bp) noexcept {
+    const uint32_t n = std::min<uint32_t>(bp.count, kMaxBodySegments);
+    for (uint32_t k = 1; k < n; ++k) {
+        if (bp.segments[k].type == OrganType::Wing) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] inline float clamp_finite(float v, float lo, float hi) noexcept {
     return std::isfinite(v) ? std::clamp(v, lo, hi) : 0.0f;
 }
@@ -153,6 +165,11 @@ Simulation::Simulation(const WorldConfig& config)
         config_.max_entities
     );
     fields_.init(config_);
+    micro_pool_.init(config_);
+    {
+        Rng micro_rng(derive_seed(config_.seed, 0ULL, 0x4D494352ULL));
+        micro_pool_.seed_initial(fields_, config_, micro_rng);
+    }
     spawn_initial_population();
 
     // Build initial spatial index so callers inspecting before first step see valid data.
@@ -177,6 +194,7 @@ Simulation::Simulation(const WorldConfig& config, UninitializedTag)
         config_.topology,
         config_.max_entities
     );
+    micro_pool_.init(config_);
 }
 
 void Simulation::init_scratch_buffers() {
@@ -315,23 +333,36 @@ void Simulation::spawn_initial_population() {
     for (uint32_t i = 0; i < config_.initial_entities; ++i) {
         uint32_t arch_idx = 0;
         if (!is_aquatic_origin) {
-            // Bottom-heavy ecological trophic pyramid:
-            // 75% producers / grazers / omnivores, 10% scavengers, 15% predators & parasites.
-            const uint32_t roll = rng.range_u32(20U);
-            if (roll < 4U) {
+            // Bottom-heavy 14-archetype multi-habitat trophic pyramid:
+            // 20% producers (Kelp + CanopyFlora), 48% grazers/omnivores/flyers/hoppers,
+            // 10% scavengers, 22% predators & parasites across water, land, and air.
+            const uint32_t roll = rng.range_u32(100U);
+            if (roll < 11U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticGrazer);
-            } else if (roll < 8U) {
+            } else if (roll < 22U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::KelpAutotroph);
-            } else if (roll < 12U) {
+            } else if (roll < 31U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::CanopyFlora);
+            } else if (roll < 42U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::QuadrupedGrazer);
-            } else if (roll < 15U) {
+            } else if (roll < 49U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::AmphibiousCrawler);
-            } else if (roll < 17U) {
+            } else if (roll < 56U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::SkyGlider);
+            } else if (roll < 63U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::HoverInsect);
+            } else if (roll < 68U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::SaltatorialHopper);
+            } else if (roll < 78U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::ArmoredScavenger);
-            } else if (roll == 17U) {
+            } else if (roll < 83U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::AquaticHunter);
-            } else if (roll == 18U) {
+            } else if (roll < 88U) {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::RaptorialPredator);
+            } else if (roll < 92U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AerialRaptor);
+            } else if (roll < 96U) {
+                arch_idx = static_cast<uint32_t>(ArchetypeKind::AbyssalSerpent);
             } else {
                 arch_idx = static_cast<uint32_t>(ArchetypeKind::CoastalParasite);
             }
@@ -397,11 +428,14 @@ void Simulation::spawn_initial_population() {
         }
 
         const float ang = rng.uniform_f32(-kPi, kPi);
-        const float init_speed = rng.uniform_f32(2.0f, 12.0f);
+        const bool is_winged = blueprint_has_wings(chosen_g.blueprint);
+        const float init_speed = is_winged ? rng.uniform_f32(14.0f, 24.0f) : rng.uniform_f32(2.0f, 12.0f);
         const float terr_z = fields_.sample_height(px, py);
         const float water_depth = sea_z - terr_z;
         float pz = terr_z;
-        if (water_depth > 4.0f && (is_aquatic_origin || at < 0.45f)) {
+        if (is_winged) {
+            pz = std::max(terr_z, sea_z) + rng.uniform_f32(18.0f, 36.0f);
+        } else if (water_depth > 4.0f && (is_aquatic_origin || at < 0.45f)) {
             if (!is_aquatic_origin && arch_idx == static_cast<uint32_t>(ArchetypeKind::KelpAutotroph)) {
                 pz = terr_z + std::min(3.5f, 0.35f * water_depth);
             } else {
@@ -425,11 +459,13 @@ void Simulation::spawn_initial_population() {
         desc.use_program = true;
         desc.program = chosen_g.program;
         desc.generation = 0U;
-        desc.initial_grown_segments = std::clamp<uint32_t>(
-            (desc.blueprint.count + 1U) / 2U + rng.range_u32(3U),
-            2U,
-            desc.blueprint.count
-        );
+        desc.initial_grown_segments = is_winged
+            ? static_cast<uint32_t>(desc.blueprint.count)
+            : std::clamp<uint32_t>(
+                (desc.blueprint.count + 1U) / 2U + rng.range_u32(3U),
+                2U,
+                desc.blueprint.count
+            );
         desc.drag_scale = config_.linear_drag;
         desc.use_traits_color = true;
         desc.initial_energy_ratio = rng.uniform_f32(0.48f, 0.82f);
@@ -519,6 +555,8 @@ void Simulation::sync_entity_poses(uint32_t i) noexcept {
 float Simulation::compute_forward_slope(
     float px,
     float py,
+    float pz,
+    float core_rz,
     float cos_a,
     float sin_a,
     float look_ahead,
@@ -532,11 +570,18 @@ float Simulation::compute_forward_slope(
     const bool wall_ahead = (config_.topology == Topology::Bounded) &&
         (probe_x < 0.0f || probe_x >= config_.world_width ||
          probe_y < 0.0f || probe_y >= config_.world_height);
-    if (wall_ahead || fields_.is_rock_at(probe_x, probe_y)) {
+    if (wall_ahead) {
         return 1.0f;
     }
     const float h_here = fields_.sample_height(px, py);
     const float h_ahead = fields_.sample_height(probe_x, probe_y);
+    const bool overflying_rock = (pz - core_rz) > (h_ahead + kRockBarrierHeight);
+    if (!overflying_rock && fields_.is_rock_at(probe_x, probe_y)) {
+        return 1.0f;
+    }
+    if (overflying_rock && (pz - core_rz) > (std::max(h_here, h_ahead) + kRockBarrierHeight)) {
+        return 0.0f;
+    }
     return std::clamp((h_ahead - h_here) / std::max(look_ahead, 1.0f), -2.0f, 2.0f);
 }
 
@@ -604,6 +649,10 @@ std::array<float, kGpSensorCount> Simulation::build_sensor_inputs(
     s[S_PACK_TGT_ANG] = pool_.sensed_pack_target_ang[i];
     s[S_ALARM] = std::max(pool_.alarm_level[i], pool_.sensed_group_alarm[i]);
     s[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[i]);
+    s[S_ALTITUDE] = pool_.sensed_altitude[i];
+    s[S_UPDRAFT] = pool_.sensed_updraft[i];
+    s[S_MICRO_DIST] = pool_.sensed_micro_dist[i];
+    s[S_MICRO_ANG] = pool_.sensed_micro_ang[i];
     return s;
 }
 
@@ -707,10 +756,11 @@ VisionReading Simulation::compute_entity_vision(
                 (rx < 0.0f || rx >= world_w || ry < 0.0f || ry >= world_h)) {
                 return true;
             }
-            if (fields_.is_rock_at(rx, ry)) {
+            const float h_ray = fields_.sample_height(rx, ry);
+            if (fields_.is_rock_at(rx, ry) && rz <= h_ray + kRockBarrierHeight) {
                 return true;
             }
-            if (rz < fields_.sample_height(rx, ry) - kRidgeClearance) {
+            if (rz < h_ray - kRidgeClearance) {
                 return true;
             }
         }
@@ -722,10 +772,11 @@ VisionReading Simulation::compute_entity_vision(
                 (rx < 0.0f || rx >= world_w || ry < 0.0f || ry >= world_h)) {
                 return true;
             }
-            if (fields_.is_rock_at(rx, ry)) {
+            const float h_ray = fields_.sample_height(rx, ry);
+            if (fields_.is_rock_at(rx, ry) && rz <= h_ray + kRockBarrierHeight) {
                 return true;
             }
-            if (rz < fields_.sample_height(rx, ry) - kRidgeClearance) {
+            if (rz < h_ray - kRidgeClearance) {
                 return true;
             }
         }
@@ -772,11 +823,11 @@ VisionReading Simulation::compute_entity_vision(
             int rgy = 0;
             fields_.world_to_grid(rx, ry, rgx, rgy);
             const size_t ridx = static_cast<size_t>(rgy) * fg_w + static_cast<size_t>(rgx);
-            if (rock_arr[ridx] != 0U) {
+            const float terr_h = fields_.sample_height(rx, ry);
+            if (rock_arr[ridx] != 0U && rz <= terr_h + kRockBarrierHeight) {
                 rock_d = d;
                 break;
             }
-            const float terr_h = fields_.sample_height(rx, ry);
             if (rz < terr_h - kRidgeClearance) {
                 if (fields_.sample_slope(rx, ry) >= 0.55f) {
                     rock_d = d;
@@ -1130,8 +1181,11 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     sensors[S_DETRITUS] = fields_.sample_detritus(px, py) * inv_area;
 
     const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
+    const float core_rz = std::max(0.5f, pool_.blueprint[dense_idx].segments[0].radius_y);
+    const float terr_z_d = fields_.sample_height(px, py);
+    const float sea_z_d = fields_.sea_level_z();
     sensors[S_WATER_DEPTH] = std::clamp(fields_.sample_water_depth(px, py) / depth_scale, -2.0f, 2.0f);
-    sensors[S_SLOPE_FWD] = compute_forward_slope(px, py, cos_a, sin_a, look_ahead, pool_.touched_rock[dense_idx]);
+    sensors[S_SLOPE_FWD] = compute_forward_slope(px, py, pz, core_rz, cos_a, sin_a, look_ahead, pool_.touched_rock[dense_idx]);
     sensors[S_PITCH] = pool_.pitch[dense_idx];
     sensors[S_LIMB_CONTACT] = pool_.limb_contact_frac[dense_idx];
 
@@ -1165,6 +1219,14 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
     sensors[S_PACK_TGT_ANG] = soc.pack_target_ang;
     sensors[S_ALARM] = std::max(pool_.alarm_level[dense_idx], soc.group_alarm);
     sensors[S_SOCIAL_ROLE] = static_cast<float>(pool_.social_role[dense_idx]);
+    sensors[S_ALTITUDE] = std::clamp(std::max(0.0f, pz - std::max(terr_z_d, sea_z_d)) / depth_scale, 0.0f, 1.0f);
+    sensors[S_UPDRAFT] = fields_.sample_updraft(px, py);
+    {
+        const float m_search = std::max(config_.sensor_radius, 64.0f);
+        const MicroQueryResult mq = micro_pool_.find_nearest_edible(px, py, pz, ang, m_search, config_);
+        sensors[S_MICRO_DIST] = (mq.index != kInvalidMicroIdx) ? std::clamp(mq.distance / m_search, 0.0f, 1.0f) : 1.0f;
+        sensors[S_MICRO_ANG] = (mq.index != kInvalidMicroIdx) ? (mq.rel_yaw / kPi) : 0.0f;
+    }
 
     auto mem_copy = pool_.brain_mem[dense_idx];
     std::array<float, kGpOutputCount> outputs{};
@@ -1174,6 +1236,9 @@ bool Simulation::evaluate_entity_gp_debug(uint32_t dense_idx, GpVmDebugState& ou
 
 void Simulation::step() {
     spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count());
+    if (config_.enable_micro_fauna) {
+        micro_pool_.rebuild_spatial_grid(config_);
+    }
     phase1_parallel_compute();
     phase2_ordered_commit();
     run_abiogenesis_floor();
@@ -1193,6 +1258,9 @@ void Simulation::step_n(uint64_t steps) {
 }
 
 void Simulation::phase1_parallel_compute() {
+    if (config_.enable_micro_fauna) {
+        micro_pool_.phase1_parallel_compute(fields_, config_, tick_, &thread_pool_);
+    }
     const uint32_t count = pool_.count();
     if (count == 0U) {
         return;
@@ -1258,13 +1326,34 @@ void Simulation::phase1_parallel_compute() {
             pool_.sensed_plant[i] = plant;
             pool_.sensed_detritus[i] = detr;
             pool_.sensed_water_depth[i] = std::clamp(wdepth / depth_scale, -2.0f, 2.0f);
-            pool_.sensed_slope_fwd[i] = compute_forward_slope(px, py, cos_a, sin_a, look_ahead, pool_.touched_rock[i]);
+            const float core_rz_i = std::max(0.5f, bp_i.segments[0].radius_y);
+            pool_.sensed_slope_fwd[i] = compute_forward_slope(px, py, pz, core_rz_i, cos_a, sin_a, look_ahead, pool_.touched_rock[i]);
             pool_.sensed_flow_x[i] = flow.x;
             pool_.sensed_flow_y[i] = flow.y;
             pool_.sensed_pheromone_0[i] = p0;
             pool_.sensed_pheromone_1[i] = p1;
             pool_.sensed_pheromone_2[i] = p2;
             pool_.sensed_pheromone_grad[i] = {grad_p0, grad_p1, grad_p2};
+
+            const float terr_z_i = sea_z - wdepth;
+            const float alt_i = std::max(0.0f, pz - std::max(terr_z_i, sea_z));
+            pool_.sensed_altitude[i] = std::clamp(alt_i / depth_scale, 0.0f, 1.0f);
+            pool_.sensed_updraft[i] = fields_.sample_updraft(px, py);
+            if (config_.enable_micro_fauna && !is_spore && micro_pool_.count() > 0U) {
+                const float micro_search_r = std::max(sensor_r, 64.0f);
+                const MicroQueryResult mq = micro_pool_.find_nearest_edible(px, py, pz, ang, micro_search_r, config_);
+                pool_.nearest_micro_idx[i] = mq.index;
+                pool_.sensed_micro_dist[i] = (mq.index != kInvalidMicroIdx)
+                    ? std::clamp(mq.distance / micro_search_r, 0.0f, 1.0f)
+                    : 1.0f;
+                pool_.sensed_micro_ang[i] = (mq.index != kInvalidMicroIdx)
+                    ? (mq.rel_yaw / kPi)
+                    : 0.0f;
+            } else {
+                pool_.nearest_micro_idx[i] = kInvalidMicroIdx;
+                pool_.sensed_micro_dist[i] = 1.0f;
+                pool_.sensed_micro_ang[i] = 0.0f;
+            }
 
             // Precompute 3D root-relative segment capsule endpoints and Z-intervals for entity i.
             std::array<Vec3, kMaxBodySegments> cap_a0{};
@@ -2002,6 +2091,113 @@ void Simulation::phase1_parallel_compute() {
                             }
                         }
                     }
+
+                    // B2. Emergent 3D Aerodynamics: gliding airfoil lift/damping, updraft soaring,
+                    //     and flapping CPG lift/thrust/rudder for winged (or airborne proto-gliding) segments.
+                    const float air_frac = 1.0f - seg_sub;
+                    const float wing_area = segment_wing_area(seg);
+                    const bool is_true_wing = (seg.type == OrganType::Wing);
+                    const bool airborne_body = (pool_.limb_contact_frac[i] < 0.01f) &&
+                                               (pen <= -kFootMargin) &&
+                                               ((pz - std::max(terr_z, sea_z)) > (core_rz + 5.0f)) &&
+                                               (water_blend < 0.20f);
+                    if (air_frac > 0.01f && wing_area > 0.1f && (is_true_wing || airborne_body)) {
+                        const Vec3 r_mid = p_mid - root_pos;
+                        const Vec3 n_wing = pose.world_orient.up();
+                        const int8_t seg_side = body_i.segment_side[k];
+                        const bool is_tail_stab = (seg_side == 0 && pose.local_mid().x < -0.5f);
+                        const float local_updraft = pool_.sensed_updraft[i];
+                        const Vec3 v_air{0.0f, 0.0f, local_updraft * 34.0f * config_.aero_updraft_scale};
+                        const Vec3 v_wing_rel = (v_torso + w_world.cross(r_mid)) - v_air;
+                        const float v_fwd = std::max(0.0f, v_wing_rel.dot(q_root.forward()));
+                        const float vn_air = v_wing_rel.dot(n_wing);
+
+                        // Helper to apply aerodynamic torque: preserve full roll & yaw authority
+                        // (so asymmetric wing damage induces roll and differential flapping steers)
+                        // while damping pitch moment from minor fore/aft CoM offsets.
+                        auto add_aero_torque = [&](const Vec3& f_vec, float scale) noexcept {
+                            const Vec3 raw_tau = r_mid.cross(f_vec);
+                            const Vec3 f_ax = q_root.forward();
+                            const Vec3 r_ax = q_root.right();
+                            const float t_roll = raw_tau.dot(f_ax) * scale;
+                            const float t_pitch = raw_tau.dot(r_ax) * (scale * 0.16f);
+                            tau_world += f_ax * t_roll + r_ax * t_pitch;
+                            tau_world.z += raw_tau.z * scale;
+                        };
+
+                        // 1. Gliding airfoil lift + vertical aerodynamic damping + glide-slope forward conversion
+                        if (config_.aero_lift_scale > 0.0f) {
+                            const float pj_bias = (seg.gp_channel == 1U && !eff_dormant && !is_spore)
+                                ? pitch_jump_cmd
+                                : 0.0f;
+                            const float aoa_term = std::clamp(vn_air / std::max(v_fwd, 12.0f), -0.65f, 0.65f);
+                            const float base_camber = is_tail_stab ? 0.0f : 0.22f;
+                            const float cl = std::clamp(base_camber + 0.26f * pj_bias - aoa_term, -0.35f, 1.45f);
+                            const float lift_mag = std::clamp(
+                                air_frac * wing_area * 0.048f * v_fwd * cl * config_.aero_lift_scale,
+                                -m * 110.0f,
+                                m * 150.0f
+                            );
+                            const float damp_k = std::min(
+                                0.032f * wing_area * air_frac * config_.aero_lift_scale,
+                                0.20f * m / safe_dt
+                            );
+                            const Vec3 f_damp = -n_wing * std::clamp(damp_k * vn_air, -m * 140.0f, m * 140.0f);
+                            const Vec3 lift_dir = (Vec3{0.0f, 0.0f, 0.45f} + q_root.up() * 0.55f).normalized({0.0f, 0.0f, 1.0f});
+                            const Vec3 f_lift = lift_dir * lift_mag;
+                            // Descending through air converts part of vertical airflow into forward glide speed
+                            const float sink_spd = std::max(0.0f, -v_wing_rel.z);
+                            const float glide_fwd = is_tail_stab ? 0.0f : std::min(
+                                0.016f * wing_area * sink_spd * air_frac * config_.aero_lift_scale,
+                                m * 35.0f
+                            );
+                            const Vec3 f_glide_conv = q_root.forward() * glide_fwd;
+                            const Vec3 f_para_drag = -v_wing_rel * std::min(
+                                0.0022f * wing_area * air_frac,
+                                0.05f * m / safe_dt
+                            );
+                            const Vec3 f_aero_glide = f_lift + f_damp + f_glide_conv + f_para_drag;
+                            f_tot += f_aero_glide;
+                            add_aero_torque(f_aero_glide, 0.35f);
+                        }
+
+                        // 2. Active flapping CPG lift + thrust + rudder steering (dedicated Wing segments only)
+                        if (is_true_wing && !eff_dormant && !is_spore && has_cpg && config_.aero_flap_scale > 0.0f) {
+                            const float v_beat = std::abs(v_sweep.dot(n_wing));
+                            if (!is_tail_stab) {
+                                const float climb_mod = std::clamp(0.75f + 0.65f * pitch_jump_cmd, 0.10f, 1.50f);
+                                const float flap_lift_mag = std::min(
+                                    0.072f * air_frac * wing_area * v_beat * climb_mod * config_.aero_flap_scale,
+                                    m * 150.0f
+                                );
+                                float seg_drive = drive_cmd;
+                                if (seg_side > 0) {
+                                    seg_drive = std::clamp(drive_cmd - 0.85f * turn_cmd, -1.0f, 1.0f);
+                                } else if (seg_side < 0) {
+                                    seg_drive = std::clamp(drive_cmd + 0.85f * turn_cmd, -1.0f, 1.0f);
+                                }
+                                const float flap_thrust_mag = std::clamp(
+                                    0.032f * air_frac * wing_area * v_beat * seg_drive * config_.aero_flap_scale,
+                                    -m * 60.0f,
+                                    m * 85.0f
+                                );
+                                const Vec3 flap_up = (Vec3{0.0f, 0.0f, 0.65f} + q_root.up() * 0.35f).normalized({0.0f, 0.0f, 1.0f});
+                                const Vec3 f_flap = flap_up * flap_lift_mag + q_root.forward() * flap_thrust_mag;
+                                f_tot += f_flap;
+                                add_aero_torque(f_flap, 0.45f);
+                            } else if (std::abs(turn_cmd) > 1e-4f) {
+                                // Centerline tail wing steering rudder in air
+                                tau_world.z += turn_cmd * air_frac * wing_area * (0.65f + 0.05f * v_fwd);
+                            }
+                        }
+
+                        // 3. Dedicated Wing energy burn (cheap while gliding, scales with flapping effort)
+                        if (is_true_wing && !eff_dormant && !is_spore) {
+                            const float effort = std::abs(drive_cmd) + 0.35f * std::max(0.0f, pitch_jump_cmd);
+                            const float area_factor = std::min(2.5f, wing_area / 80.0f);
+                            m_burn += effort * config_.wing_energy_cost * area_factor * air_frac;
+                        }
+                    }
                 }
 
                 // C. Muscle energy burn + non-CPG direct muscle thrust (peristaltic / zero-CPG morphologies).
@@ -2031,14 +2227,14 @@ void Simulation::phase1_parallel_compute() {
             f_tot.x += (flow.x - v_torso.x) * flow_couple * m;
             f_tot.y += (flow.y - v_torso.y) * flow_couple * m;
 
-            // Upright pitch & roll stabilization torque (righting reflex + slope alignment).
+            // Upright pitch & roll stabilization torque (righting reflex + slope alignment + airborne banking).
             const Vec3 fwd_xy{cos_a, sin_a, 0.0f};
             const float land_pitch = std::clamp(
                 std::atan2(-fwd_xy.dot(n_terr), std::max(0.20f, n_terr.z)),
                 -0.75f, 0.75f
             );
             const float water_pitch = (eff_dormant || is_spore) ? 0.0f : (0.45f * pitch_jump_cmd);
-            const float target_pitch = land_pitch * (1.0f - water_blend) + water_pitch * water_blend;
+            float target_pitch = land_pitch * (1.0f - water_blend) + water_pitch * water_blend;
 
             const Vec3 right_xy{sin_a, -cos_a, 0.0f};
             const float land_roll = std::clamp(
@@ -2046,7 +2242,15 @@ void Simulation::phase1_parallel_compute() {
                 -0.55f, 0.55f
             );
             const float water_roll = (eff_dormant || is_spore) ? 0.0f : (-0.25f * turn_cmd);
-            const float target_roll = land_roll * (1.0f - water_blend) + water_roll * water_blend;
+            float target_roll = land_roll * (1.0f - water_blend) + water_roll * water_blend;
+
+            const float alt_above_surf = pz - std::max(terr_z, sea_z);
+            const bool has_true_wings = (body_i.type_counts[static_cast<uint8_t>(OrganType::Wing)] > 0U);
+            if (pool_.limb_contact_frac[i] < 0.01f && alt_above_surf > core_rz + 4.5f &&
+                water_blend < 0.20f && (has_true_wings || body_i.total_wing_area > 2.0f)) {
+                target_pitch = (eff_dormant || is_spore) ? 0.0f : std::clamp(0.32f * pitch_jump_cmd, -0.55f, 0.55f);
+                target_roll = (eff_dormant || is_spore) ? 0.0f : std::clamp(-0.50f * turn_cmd, -0.65f, 0.65f);
+            }
 
             const float ix_body = std::max(0.5f, body_i.inertia_diag.x);
             const float iy_body = std::max(0.5f, body_i.inertia_diag.y);
@@ -2389,6 +2593,9 @@ void Simulation::apply_cell_combat(
 void Simulation::phase2_ordered_commit() {
     const uint32_t count = pool_.count();
     if (count == 0U) {
+        if (config_.enable_micro_fauna) {
+            micro_pool_.phase2_commit(fields_, config_, tick_);
+        }
         return;
     }
 
@@ -3068,6 +3275,7 @@ void Simulation::phase2_ordered_commit() {
     auto eval_body_rock = [&](
         float px, float py, float cos_a, float sin_a,
         const BodyBlueprint& bp_ref, const BodyState& b_ref,
+        bool skip_rocks,
         float& out_push_x, float& out_push_y,
         int& out_center_hits, float& out_max_pen
     ) noexcept {
@@ -3091,7 +3299,7 @@ void Simulation::phase2_ordered_commit() {
             const float cx = px + off.x;
             const float cy = py + off.y;
 
-            if (fields_.is_rock_at(cx, cy) ||
+            if ((!skip_rocks && fields_.is_rock_at(cx, cy)) ||
                 (bounded && (cx < 0.0f || cx >= world_w || cy < 0.0f || cy >= world_h))) {
                 ++out_center_hits;
             }
@@ -3108,7 +3316,7 @@ void Simulation::phase2_ordered_commit() {
             for (int ty = gy0; ty <= gy1; ++ty) {
                 for (int tx = gx0; tx <= gx1; ++tx) {
                     const bool out_wall = bounded && (tx < 0 || tx >= grid_w || ty < 0 || ty >= grid_h);
-                    if (!out_wall && !fields_.is_rock_cell(tx, ty)) {
+                    if (!out_wall && (skip_rocks || !fields_.is_rock_cell(tx, ty))) {
                         continue;
                     }
                     const float rx0 = static_cast<float>(tx) * tile_w;
@@ -3271,8 +3479,9 @@ void Simulation::phase2_ordered_commit() {
             ny = wrap_coord(ny, world_h);
         }
 
-        // Resolve center rock barrier collisions (slide along open axis or bounce back).
-        if (fields_.is_rock_at(nx, ny)) {
+        // Resolve center rock barrier collisions (altitude-aware: flyers above terrain_z + kRockBarrierHeight soar over rocks).
+        const bool overflying_rock = (nz - core_rz) > (fields_.sample_height(nx, ny) + kRockBarrierHeight);
+        if (!overflying_rock && fields_.is_rock_at(nx, ny)) {
             pool_.touched_rock[i] = 1U;
             const bool can_slide_x = !fields_.is_rock_at(nx, old_y);
             const bool can_slide_y = !fields_.is_rock_at(old_x, ny);
@@ -3302,7 +3511,7 @@ void Simulation::phase2_ordered_commit() {
             const int bgy0 = static_cast<int>(std::floor((ny - br) * inv_tile_h));
             const int bgy1 = static_cast<int>(std::floor((ny + br) * inv_tile_h));
             bool near_any_solid = bounded && (bgx0 < 0 || bgx1 >= grid_w || bgy0 < 0 || bgy1 >= grid_h);
-            if (!near_any_solid) {
+            if (!near_any_solid && !overflying_rock) {
                 for (int ty = bgy0; ty <= bgy1 && !near_any_solid; ++ty) {
                     for (int tx = bgx0; tx <= bgx1; ++tx) {
                         if (fields_.is_rock_cell(tx, ty)) {
@@ -3321,7 +3530,7 @@ void Simulation::phase2_ordered_commit() {
                 bool had_overlap = false;
 
                 for (int iter = 0; iter < 2; ++iter) {
-                    eval_body_rock(nx, ny, cos_na, sin_na, bp, b, push_x, push_y, center_hits, max_pen);
+                    eval_body_rock(nx, ny, cos_na, sin_na, bp, b, overflying_rock, push_x, push_y, center_hits, max_pen);
                     if (max_pen <= 1e-4f) {
                         break;
                     }
@@ -3331,7 +3540,7 @@ void Simulation::phase2_ordered_commit() {
                     if (plen_sq > 1e-8f) {
                         const float cand_x = apply_topology_coord(nx + push_x, world_w, topo);
                         const float cand_y = apply_topology_coord(ny + push_y, world_h, topo);
-                        if (!fields_.is_rock_at(cand_x, cand_y)) {
+                        if (overflying_rock || !fields_.is_rock_at(cand_x, cand_y)) {
                             nx = cand_x;
                             ny = cand_y;
                         }
@@ -3351,7 +3560,7 @@ void Simulation::phase2_ordered_commit() {
                 // Re-check after pushout; if any peripheral segment center is still inside rock (e.g., from
                 // fast rotation or entering a narrow corridor), block rotation and/or translation cleanly!
                 if (had_overlap) {
-                    eval_body_rock(nx, ny, cos_na, sin_na, bp, b, push_x, push_y, center_hits, max_pen);
+                    eval_body_rock(nx, ny, cos_na, sin_na, bp, b, overflying_rock, push_x, push_y, center_hits, max_pen);
                     if (center_hits > 0) {
                         pool_.touched_rock[i] = 1U;
                         const float cos_oa = std::cos(old_angle);
@@ -3359,14 +3568,14 @@ void Simulation::phase2_ordered_commit() {
 
                         float op_x = 0.0f, op_y = 0.0f, op_pen = 0.0f;
                         int old_hits = 0;
-                        eval_body_rock(old_x, old_y, cos_oa, sin_oa, bp, b, op_x, op_y, old_hits, op_pen);
+                        eval_body_rock(old_x, old_y, cos_oa, sin_oa, bp, b, overflying_rock, op_x, op_y, old_hits, op_pen);
 
                         bool resolved = false;
                         // 1) Try blocking rotation only (keep translation).
                         if (std::abs(wrap_angle(new_angle - old_angle)) > 1e-5f) {
                             float tpx = 0.0f, tpy = 0.0f, tpen = 0.0f;
                             int thits = 0;
-                            eval_body_rock(nx, ny, cos_oa, sin_oa, bp, b, tpx, tpy, thits, tpen);
+                            eval_body_rock(nx, ny, cos_oa, sin_oa, bp, b, overflying_rock, tpx, tpy, thits, tpen);
                             if (thits < center_hits) {
                                 new_angle = old_angle;
                                 cos_na = cos_oa;
@@ -3380,7 +3589,7 @@ void Simulation::phase2_ordered_commit() {
                         if (!resolved) {
                             float tpx = 0.0f, tpy = 0.0f, tpen = 0.0f;
                             int thits = 0;
-                            eval_body_rock(old_x, old_y, cos_na, sin_na, bp, b, tpx, tpy, thits, tpen);
+                            eval_body_rock(old_x, old_y, cos_na, sin_na, bp, b, overflying_rock, tpx, tpy, thits, tpen);
                             if (thits < center_hits) {
                                 nx = old_x;
                                 ny = old_y;
@@ -3406,8 +3615,8 @@ void Simulation::phase2_ordered_commit() {
             }
         }
 
-        // Final rock containment guarantee for center.
-        if (fields_.is_rock_at(nx, ny)) {
+        // Final rock containment guarantee for center (skipped when overflying above rock barrier).
+        if (!overflying_rock && fields_.is_rock_at(nx, ny)) {
             nx = old_x;
             ny = old_y;
             vx *= -0.3f;
@@ -3740,6 +3949,34 @@ void Simulation::phase2_ordered_commit() {
                         pool_.biomass[i] += assimilated;
                         if (respired > 0.0f) {
                             (void)fields_.deposit_nutrient(mx, my, respired);
+                        }
+                    }
+                }
+
+                // Strictly matter-conserving predation on nearby micro-fauna swarms (insects/beetles/plankton).
+                if (config_.enable_micro_fauna &&
+                    (pool_.energy[i] < pool_.max_energy[i] || pool_.biomass[i] < b.max_biomass)) {
+                    const uint32_t midx = pool_.nearest_micro_idx[i];
+                    if (midx < micro_pool_.count() && micro_pool_.eaten_flag[midx] == 0U) {
+                        const float mdx = shortest_delta(nx, micro_pool_.x[midx], world_w, topo);
+                        const float mdy = shortest_delta(ny, micro_pool_.y[midx], world_h, topo);
+                        const float mdz = micro_pool_.z[midx] - nz;
+                        const float catch_r = pool_.radius[i] + 5.0f;
+                        if (mdx * mdx + mdy * mdy + mdz * mdz <= catch_r * catch_r) {
+                            const float mbio = micro_pool_.claim_eaten(midx);
+                            if (mbio > 0.0f) {
+                                const float diet_match = 0.45f + 0.55f * tr.diet;
+                                pool_.energy[i] = std::min(
+                                    pool_.max_energy[i],
+                                    pool_.energy[i] + mbio * config_.micro_eat_energy_scale * diet_match
+                                );
+                                const float assimilated = mbio * 0.45f;
+                                const float respired = mbio - assimilated;
+                                pool_.biomass[i] += assimilated;
+                                if (respired > 0.0f) {
+                                    (void)fields_.deposit_nutrient(nx, ny, respired);
+                                }
+                            }
                         }
                     }
                 }
@@ -4287,6 +4524,10 @@ void Simulation::phase2_ordered_commit() {
             // Defensive fallback: return offspring biomass to detritus if pool unexpectedly full.
             (void)fields_.deposit_detritus(pb.desc.x, pb.desc.y, pb.desc.biomass);
         }
+    }
+
+    if (config_.enable_micro_fauna) {
+        micro_pool_.phase2_commit(fields_, config_, tick_);
     }
 }
 
@@ -4842,6 +5083,9 @@ SimStats Simulation::compute_stats() const noexcept {
         } else {
             ++stats.habitat_terrestrial;
         }
+        if (pool_.body[i].total_wing_area > 4.0f) {
+            ++stats.habitat_aerial;
+        }
         if (pool_.generation[i] > stats.max_generation) {
             stats.max_generation = pool_.generation[i];
         }
@@ -4889,8 +5133,15 @@ SimStats Simulation::compute_stats() const noexcept {
         }
     }
 
+    const MicroFaunaSummary msum = micro_pool_.compute_summary();
+    stats.micro_fauna_count = msum.total;
+    stats.micro_insects = msum.insects;
+    stats.micro_beetles = msum.beetles;
+    stats.micro_plankton = msum.plankton;
+    stats.micro_fauna_biomass = msum.biomass;
+
     stats.entity_biomass = entity_bio;
-    stats.total_matter = matter.total() + entity_bio;
+    stats.total_matter = matter.total() + entity_bio + msum.biomass;
     if (!seen_groups.empty()) {
         std::sort(seen_groups.begin(), seen_groups.end());
         seen_groups.erase(std::unique(seen_groups.begin(), seen_groups.end()), seen_groups.end());
@@ -5114,8 +5365,11 @@ uint32_t Simulation::apply_terrain_sculpt_brush(float wx, float wy, float radius
     for (uint32_t i = 0; i < n; ++i) {
         bool pose_dirty = false;
         if (raising) {
-            bool overlapping = fields_.is_rock_at(pool_.x[i], pool_.y[i]);
-            if (!overlapping && pool_.body[i].grown_count > 1U) {
+            const float core_rz = std::max(0.5f, pool_.blueprint[i].segments[0].radius_y);
+            const float terr_here = fields_.sample_height(pool_.x[i], pool_.y[i]);
+            const bool overflying_rock = (pool_.z[i] - core_rz) > (terr_here + kRockBarrierHeight);
+            bool overlapping = !overflying_rock && fields_.is_rock_at(pool_.x[i], pool_.y[i]);
+            if (!overflying_rock && !overlapping && pool_.body[i].grown_count > 1U) {
                 const float ca = std::cos(pool_.yaw[i]);
                 const float sa = std::sin(pool_.yaw[i]);
                 const auto& bp = pool_.blueprint[i];
@@ -5429,8 +5683,20 @@ EntityHandle Simulation::spawn_archetype_at(uint32_t archetype_idx, float wx, fl
     EntitySpawnDesc desc{};
     desc.x = px;
     desc.y = py;
-    desc.z = fields_.sample_height(px, py);
+    const float terr_z = fields_.sample_height(px, py);
+    const float sea_z = fields_.sea_level_z();
+    const bool is_winged = blueprint_has_wings(g.blueprint);
     desc.yaw = rng.uniform_f32(-kPi, kPi);
+    if (is_winged) {
+        desc.z = std::max(terr_z, sea_z) + 22.0f;
+        desc.vx = std::cos(desc.yaw) * 18.0f;
+        desc.vy = std::sin(desc.yaw) * 18.0f;
+    } else if (sea_z - terr_z > 6.0f && g.traits.aquatic_terrestrial < 0.35f &&
+               arch != static_cast<uint32_t>(ArchetypeKind::KelpAutotroph)) {
+        desc.z = terr_z + 0.5f * (sea_z - terr_z);
+    } else {
+        desc.z = terr_z;
+    }
     desc.species_id = arch + 1U;
     desc.flags = kEntityFlagAlive;
     desc.use_blueprint = true;
@@ -5476,7 +5742,14 @@ EntityHandle Simulation::spawn_genome_at(
     EntitySpawnDesc desc{};
     desc.x = px;
     desc.y = py;
-    desc.z = fields_.sample_height(px, py);
+    const float terr_z = fields_.sample_height(px, py);
+    const float sea_z = fields_.sea_level_z();
+    if (blueprint_has_wings(g.blueprint)) {
+        desc.z = std::max(terr_z, sea_z) + 22.0f;
+        desc.vx = 18.0f;
+    } else {
+        desc.z = terr_z;
+    }
     desc.yaw = 0.0f;
     desc.species_id = preferred_species_id;
     desc.flags = kEntityFlagAlive;
@@ -5603,6 +5876,7 @@ uint64_t Simulation::compute_state_hash() const noexcept {
 
     phylogeny_.hash_state(hasher);
     fields_.hash_state(hasher);
+    micro_pool_.hash_state(hasher);
     return hasher.finish();
 }
 

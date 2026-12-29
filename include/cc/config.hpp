@@ -132,6 +132,16 @@ struct WorldConfig {
     float parental_biomass_feed_rate = 0.12f;     // Biomass/sec transferred (strictly conserved)
     uint32_t juvenile_bond_max_age_ticks = 900;   // Max age ticks before offspring becomes independent
 
+    // Emergent 3D aerodynamics & lightweight micro-fauna swarm tier
+    float aero_lift_scale = 1.0f;                 // Global gliding airfoil lift multiplier
+    float aero_flap_scale = 1.0f;                 // Global flapping wing thrust/lift multiplier
+    float aero_updraft_scale = 1.0f;              // Global thermal & ridge updraft velocity multiplier
+    float wing_energy_cost = 0.045f;              // Energy/sec per reference Wing at full flapping drive
+    bool enable_micro_fauna = true;               // Lightweight non-GP swarm tier (insects, beetles, zooplankton)
+    uint32_t max_micro_fauna = 2048;              // Pre-allocated MicroFaunaPool capacity
+    uint32_t initial_micro_fauna = 900;           // Initial micro-fauna seeded across air/land/water
+    float micro_eat_energy_scale = 22.0f;         // ATP energy gained per unit micro-fauna biomass eaten
+
     [[nodiscard]] std::optional<std::string> validate() const {
         auto is_pos = [](float v) noexcept { return std::isfinite(v) && v > 0.0f; };
         auto is_nonneg = [](float v) noexcept { return std::isfinite(v) && v >= 0.0f; };
@@ -248,6 +258,15 @@ struct WorldConfig {
             !is_nonneg(parental_feed_rate) ||
             !is_nonneg(parental_biomass_feed_rate)) {
             return "socialization parameters must be finite and valid";
+        }
+        if (!is_nonneg(aero_lift_scale) ||
+            !is_nonneg(aero_flap_scale) ||
+            !is_nonneg(aero_updraft_scale) ||
+            !is_nonneg(wing_energy_cost) ||
+            !is_nonneg(micro_eat_energy_scale) ||
+            max_micro_fauna > 65536U ||
+            initial_micro_fauna > max_micro_fauna) {
+            return "aerodynamics and micro-fauna parameters must be finite and valid";
         }
         return std::nullopt;
     }

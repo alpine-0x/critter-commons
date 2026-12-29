@@ -117,7 +117,17 @@ void remove_segments_masked(BodyBlueprint& bp, uint32_t remove_mask) noexcept {
         ? 0.0f
         : rng.uniform_f32(-0.35f, 0.35f);
 
-    if (g.type == OrganType::Muscle || rng.chance(0.35f)) {
+    if (g.type == OrganType::Wing) {
+        g.length = rng.uniform_f32(3.5f, 7.5f);
+        g.radius_x = rng.uniform_f32(1.4f, 2.6f);
+        g.radius_y = rng.uniform_f32(0.35f, 0.50f);
+        g.cpg_amp_pitch = rng.uniform_f32(0.30f, 0.75f);
+        g.cpg_amp_yaw = rng.uniform_f32(-0.20f, 0.20f);
+        g.cpg_freq_mult = rng.uniform_f32(1.10f, 2.60f);
+        g.cpg_phase = rng.uniform_f32(-kPi, kPi);
+        g.cpg_mirror_phase = 0.0f;
+        g.cpg_water_scale = rng.uniform_f32(0.25f, 0.55f);
+    } else if (g.type == OrganType::Muscle || rng.chance(0.35f)) {
         g.cpg_amp_pitch = rng.uniform_f32(0.0f, 0.55f);
         g.cpg_amp_yaw = rng.uniform_f32(-0.65f, 0.65f);
         g.cpg_freq_mult = rng.uniform_f32(0.75f, 1.85f);

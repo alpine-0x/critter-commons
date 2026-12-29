@@ -93,14 +93,28 @@
             <label>R <input id="brush-radius" type="range" min="16" max="260" value="64" /></label>
             <label>Str <input id="brush-strength" type="range" min="0.2" max="4" step="0.1" value="1" /></label>
             <select id="spawn-archetype" class="select small" title="Spawn 3D Archetype">
-              <option value="0">Aquatic Grazer</option>
-              <option value="1">Aquatic Hunter</option>
-              <option value="2">Kelp Autotroph</option>
-              <option value="3">Amphibious Crawler</option>
-              <option value="4">Coastal Parasite</option>
-              <option value="5">Quadruped Grazer</option>
-              <option value="6">Raptorial Predator</option>
-              <option value="7">Armored Scavenger</option>
+              <optgroup label="Aerial">
+                <option value="8">Sky Glider</option>
+                <option value="9">Aerial Raptor</option>
+                <option value="10">Hover Pollinator</option>
+              </optgroup>
+              <optgroup label="Aquatic">
+                <option value="0" selected>Aquatic Grazer</option>
+                <option value="1">Aquatic Hunter</option>
+                <option value="2">Kelp Autotroph</option>
+                <option value="11">Abyssal Serpent</option>
+              </optgroup>
+              <optgroup label="Amphibious">
+                <option value="3">Amphibious Crawler</option>
+                <option value="4">Coastal Parasite</option>
+                <option value="12">Saltatorial Hopper</option>
+              </optgroup>
+              <optgroup label="Terrestrial">
+                <option value="5">Quadruped Grazer</option>
+                <option value="6">Raptorial Predator</option>
+                <option value="7">Armored Scavenger</option>
+                <option value="13">Canopy Flora</option>
+              </optgroup>
               <option value="imported">Imported .ccgenome</option>
             </select>
           </div>
@@ -205,7 +219,7 @@
 
             <div class="card">
               <div class="card-hdr">
-                <span>Live 3D GP Register Bank (76)</span>
+                <span>Live 3D GP Register Bank (80)</span>
                 <div class="reg-tabs">
                   <button class="reg-tab active" data-bank="sensors">Sensors</button>
                   <button class="reg-tab" data-bank="memory">Memory</button>

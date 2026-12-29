@@ -96,6 +96,7 @@ add_library(critter_core STATIC
     src/entity_pool.cpp
     src/spatial_hash.cpp
     src/field_grid.cpp
+    src/micro_fauna.cpp
     src/simulation.cpp
     src/persistence.cpp
     src/net_utils.cpp
@@ -144,4 +145,5 @@ if(CC_BUILD_TESTS)
     cc_add_test(test_net_and_protocol tests/test_net_and_protocol.cpp)
     cc_add_test(test_server_integration tests/test_server_integration.cpp)
     cc_add_test(test_social tests/test_social.cpp)
+    cc_add_test(test_flight_and_microfauna tests/test_flight_and_microfauna.cpp)
 endif()

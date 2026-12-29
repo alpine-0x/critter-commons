@@ -222,6 +222,11 @@ public:
     std::vector<float> sensed_pack_target_ang;
     std::vector<float> sensed_group_alarm;
     std::vector<Vec2> sensed_herd_align_dir;
+    std::vector<float> sensed_altitude;
+    std::vector<float> sensed_updraft;
+    std::vector<float> sensed_micro_dist;
+    std::vector<float> sensed_micro_ang;
+    std::vector<uint32_t> nearest_micro_idx;
 
 private:
     friend struct WorldPersistenceAccess;

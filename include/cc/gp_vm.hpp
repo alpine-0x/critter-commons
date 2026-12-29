@@ -12,12 +12,12 @@ namespace cc {
 constexpr uint32_t kMaxGpInstructions = 64;
 constexpr uint32_t kMaxVmSteps = 96;
 
-constexpr uint8_t kGpSensorCount = 40;
+constexpr uint8_t kGpSensorCount = 44;
 constexpr uint8_t kGpMemoryCount = 16;
 constexpr uint8_t kGpOutputCount = 20;
-constexpr uint8_t kGpTotalRegs = kGpSensorCount + kGpMemoryCount + kGpOutputCount; // 76
-constexpr uint8_t kGpMemoryBase = kGpSensorCount;                                   // 40
-constexpr uint8_t kGpOutputBase = kGpSensorCount + kGpMemoryCount;                  // 56
+constexpr uint8_t kGpTotalRegs = kGpSensorCount + kGpMemoryCount + kGpOutputCount; // 80
+constexpr uint8_t kGpMemoryBase = kGpSensorCount;                                   // 44
+constexpr uint8_t kGpOutputBase = kGpSensorCount + kGpMemoryCount;                  // 60
 constexpr uint8_t kGpWritableCount = kGpMemoryCount + kGpOutputCount;               // 36
 
 constexpr float kGpImmScale = 1.0f / 256.0f;
@@ -71,9 +71,9 @@ enum class GpOpcode : uint8_t {
 
 constexpr uint8_t kGpOpcodeCount = static_cast<uint8_t>(GpOpcode::Count);
 
-// Named register indices across the 76-register 3D + social bank.
+// Named register indices across the 80-register 3D + social + aerial bank.
 enum GpReg : uint8_t {
-    // Bank 0: Read-Only 3D & Social Sensor Registers [0..39]
+    // Bank 0: Read-Only 3D, Social & Aerial Sensor Registers [0..43]
     S_ENERGY = 0,
     S_HP = 1,
     S_OXYGEN = 2,         // [0, 1] Respiratory oxygen reserve
@@ -114,34 +114,38 @@ enum GpReg : uint8_t {
     S_PACK_TGT_ANG = 37,  // Relative yaw [-1, 1] to active pack hunt target (0 if none)
     S_ALARM = 38,         // Local propagated herd/family alarm intensity [0, 1]
     S_SOCIAL_ROLE = 39,   // Current role scaled [0..4] (Solitary..Alpha)
+    S_ALTITUDE = 40,      // Normalized height above max(terrain_z, sea_level_z) [0, 1]
+    S_UPDRAFT = 41,       // Local thermal/orographic updraft strength [-0.25, 1.5]
+    S_MICRO_DIST = 42,    // Normalized distance [0, 1] to nearest edible micro-fauna (1.0 if none)
+    S_MICRO_ANG = 43,     // Relative yaw [-1, 1] toward nearest edible micro-fauna
 
-    // Bank 1: Persistent Memory Registers [40..55]
-    M0 = 40, M1 = 41, M2 = 42, M3 = 43,
-    M4 = 44, M5 = 45, M6 = 46, M7 = 47,
-    M8 = 48, M9 = 49, M10 = 50, M11 = 51,
-    M12 = 52, M13 = 53, M14 = 54, M15 = 55,
+    // Bank 1: Persistent Memory Registers [44..59]
+    M0 = 44, M1 = 45, M2 = 46, M3 = 47,
+    M4 = 48, M5 = 49, M6 = 50, M7 = 51,
+    M8 = 52, M9 = 53, M10 = 54, M11 = 55,
+    M12 = 56, M13 = 57, M14 = 58, M15 = 59,
 
-    // Bank 2: 3D & Social Actuator Output Registers [56..75]
-    O_GAIT_DRIVE = 56,    // [-1, 1] Primary locomotion / CPG gait drive
-    O_TURN = 57,          // [-1, 1] Differential steering & rudder yaw
-    O_PITCH_JUMP = 58,    // [-1, 1] Dive/climb pitch or terrestrial hop/pounce (gp_channel 1)
-    O_LIMB_ACTION = 59,   // [-1, 1] Active strike / jaw / pincer actuation (gp_channel 2)
-    O_INGEST = 60,
-    O_LATCH = 61,
-    O_VENOM = 62,
-    O_PHERO0 = 63,
-    O_PHERO1 = 64,
-    O_PHERO2 = 65,
-    O_COLOR_RGB = 66,     // [-1, 1] Active chromatic shift (warm aposematic <-> cool cryptic)
-    O_GLOW = 67,
-    O_DORMANT = 68,
-    O_SPORE = 69,
-    O_REPRO_ASEX = 70,
-    O_REPRO_SEX = 71,
-    O_SOCIAL_COHESION = 72, // [-1, 1] Flocking/following drive
-    O_SOCIAL_SIGNAL = 73,   // [-1, 1] Rally/alarm/display (> 0.5) or appease/yield (< -0.5)
-    O_SHARE_CARE = 74,      // [0, 1] Active parental provisioning & juvenile protection
-    O_DOMINANCE = 75,       // [0, 1] Rival dominance challenge / Alpha stand-ground drive
+    // Bank 2: 3D & Social Actuator Output Registers [60..79]
+    O_GAIT_DRIVE = 60,    // [-1, 1] Primary locomotion / CPG gait drive
+    O_TURN = 61,          // [-1, 1] Differential steering & rudder yaw
+    O_PITCH_JUMP = 62,    // [-1, 1] Dive/climb pitch or terrestrial hop/pounce (gp_channel 1)
+    O_LIMB_ACTION = 63,   // [-1, 1] Active strike / jaw / pincer actuation (gp_channel 2)
+    O_INGEST = 64,
+    O_LATCH = 65,
+    O_VENOM = 66,
+    O_PHERO0 = 67,
+    O_PHERO1 = 68,
+    O_PHERO2 = 69,
+    O_COLOR_RGB = 70,     // [-1, 1] Active chromatic shift (warm aposematic <-> cool cryptic)
+    O_GLOW = 71,
+    O_DORMANT = 72,
+    O_SPORE = 73,
+    O_REPRO_ASEX = 74,
+    O_REPRO_SEX = 75,
+    O_SOCIAL_COHESION = 76, // [-1, 1] Flocking/following drive
+    O_SOCIAL_SIGNAL = 77,   // [-1, 1] Rally/alarm/display (> 0.5) or appease/yield (< -0.5)
+    O_SHARE_CARE = 78,      // [0, 1] Active parental provisioning & juvenile protection
+    O_DOMINANCE = 79,       // [0, 1] Rival dominance challenge / Alpha stand-ground drive
 };
 
 // Fixed-width 8-byte packed bytecode instruction (zero heap allocation, cache-friendly).
@@ -202,7 +206,7 @@ struct GpVmDebugState {
     return static_cast<float>(imm) * kGpImmScale;
 }
 
-// Writable register index normalization (always maps into [40, 75] so sensors are strictly read-only).
+// Writable register index normalization (always maps into [44, 79] so sensors are strictly read-only).
 [[nodiscard]] constexpr uint8_t gp_normalize_dst(uint8_t dst) noexcept {
     if (dst >= kGpMemoryBase && dst < kGpTotalRegs) {
         return dst;
@@ -320,7 +324,7 @@ uint32_t execute_gp_program(
 // Deterministic hash of a GP program.
 void hash_program(const GpProgram& prog, StateHasher& hasher) noexcept;
 
-// Primordial GP bytecode programs for all 8 multi-habitat 3D archetypes + aquatic-origin seed.
+// Primordial GP bytecode programs for all 14 multi-habitat 3D archetypes + aquatic-origin seed.
 [[nodiscard]] GpProgram make_aquatic_grazer_program() noexcept;
 [[nodiscard]] GpProgram make_aquatic_hunter_program() noexcept;
 [[nodiscard]] GpProgram make_kelp_autotroph_program() noexcept;
@@ -329,6 +333,12 @@ void hash_program(const GpProgram& prog, StateHasher& hasher) noexcept;
 [[nodiscard]] GpProgram make_quadruped_grazer_program() noexcept;
 [[nodiscard]] GpProgram make_raptorial_predator_program() noexcept;
 [[nodiscard]] GpProgram make_armored_scavenger_program() noexcept;
+[[nodiscard]] GpProgram make_sky_glider_program() noexcept;
+[[nodiscard]] GpProgram make_aerial_raptor_program() noexcept;
+[[nodiscard]] GpProgram make_hover_insect_program() noexcept;
+[[nodiscard]] GpProgram make_abyssal_serpent_program() noexcept;
+[[nodiscard]] GpProgram make_saltatorial_hopper_program() noexcept;
+[[nodiscard]] GpProgram make_canopy_flora_program() noexcept;
 [[nodiscard]] GpProgram make_aquatic_origin_seed_program() noexcept;
 [[nodiscard]] GpProgram make_archetype_program(uint32_t archetype_idx) noexcept;
 

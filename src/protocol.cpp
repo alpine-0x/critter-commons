@@ -390,6 +390,29 @@ FrameSnapshot capture_frame_snapshot(
         }
     }
 
+    // Section F: Lightweight Micro-Fauna Swarm records (8 bytes each on wire).
+    const MicroFaunaPool& mp = sim.micro_fauna();
+    const uint32_t m_count = std::min<uint32_t>(mp.count(), 4096U);
+    if (m_count > 0U) {
+        const WorldConfig& cfg = sim.config();
+        const float sea_z = sim.fields().sea_level_z();
+        const float max_z_wire = std::max(sea_z, cfg.terrain_height_scale) +
+                                 std::max(64.0f, 0.75f * cfg.terrain_height_scale);
+        snap.micro_fauna.reserve(m_count);
+        for (uint32_t i = 0; i < m_count; ++i) {
+            const float ph_norm = (wrap_angle(mp.phase[i]) + kPi) / kTwoPi;
+            const uint8_t ph6 = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(ph_norm * 63.0f)), 0, 63));
+            const uint8_t gbits = static_cast<uint8_t>(mp.guild[i] & 0x03U);
+            snap.micro_fauna.push_back(SnapshotMicroFauna{
+                quant_u16(mp.x[i], 0.0f, cfg.world_width),
+                quant_u16(mp.y[i], 0.0f, cfg.world_height),
+                quant_u16(mp.z[i], 0.0f, max_z_wire),
+                quant_i8(wrap_angle(mp.yaw[i]), kPi),
+                static_cast<uint8_t>(gbits | (ph6 << 2))
+            });
+        }
+    }
+
     return snap;
 }
 
@@ -498,7 +521,8 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         4U + struct_bytes +
         4U + kin_indices.size() * 48U +
         4U + snap.latches.size() * 33U +
-        4U + snap.social_links.size() * 33U;
+        4U + snap.social_links.size() * 33U +
+        4U + snap.micro_fauna.size() * 8U;
 
     ByteWriter w(total_size);
 
@@ -618,6 +642,16 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(const FrameSnapshot& snap, 
         w.f32(sl.by);
         w.f32(sl.bz);
         w.u8(sl.link_type);
+    }
+
+    // Section F: Lightweight Micro-Fauna Swarms (8 bytes each)
+    w.u32(static_cast<uint32_t>(snap.micro_fauna.size()));
+    for (const SnapshotMicroFauna& mf : snap.micro_fauna) {
+        w.u16(mf.x_q);
+        w.u16(mf.y_q);
+        w.u16(mf.z_q);
+        w.i8(mf.yaw_i8);
+        w.u8(mf.guild_phase);
     }
 
     return std::move(w.buf);
@@ -766,6 +800,10 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     (void)sim.evaluate_entity_gp_debug(idx, dbg);
 
     const float water_depth = sim.fields().sample_water_depth(pool.x[idx], pool.y[idx]);
+    const float terr_z_ins = sim.fields().sample_height(pool.x[idx], pool.y[idx]);
+    const float altitude = std::max(0.0f, pool.z[idx] - std::max(terr_z_ins, sim.fields().sea_level_z()));
+    const float wing_area = body.total_wing_area;
+    const float wing_loading = (wing_area > 0.1f) ? (pool.mass[idx] / wing_area) : 0.0f;
     const BiomeType biome = sim.fields().sample_biome(pool.x[idx], pool.y[idx]);
 
     uint64_t alpha_id = 0ULL;
@@ -812,6 +850,9 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"gait_phase\":" << safe_num(pool.gait_phase[idx])
        << ",\"limb_contact\":" << safe_num(pool.limb_contact_frac[idx])
        << ",\"water_depth\":" << safe_num(water_depth)
+       << ",\"altitude\":" << safe_num(altitude)
+       << ",\"wing_area\":" << safe_num(wing_area)
+       << ",\"wing_loading\":" << safe_num(wing_loading)
        << ",\"biome\":" << static_cast<uint32_t>(biome)
        << ",\"mass\":" << safe_num(pool.mass[idx])
        << ",\"radius\":" << safe_num(pool.radius[idx])
@@ -1030,6 +1071,13 @@ std::string encode_analytics_json(
        << st.habitat_aquatic << ","
        << st.habitat_amphibious << ","
        << st.habitat_terrestrial << "]"
+       << ",\"habitat_aerial\":" << st.habitat_aerial
+       << ",\"micro_fauna\":" << st.micro_fauna_count
+       << ",\"micro_guilds\":["
+       << st.micro_insects << ","
+       << st.micro_beetles << ","
+       << st.micro_plankton << "]"
+       << ",\"micro_bio\":" << safe_num(st.micro_fauna_biomass)
        << ",\"trophic\":["
        << st.trophic_autotrophs << ","
        << st.trophic_herbivores << ","

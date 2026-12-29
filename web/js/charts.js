@@ -136,10 +136,13 @@ export class EcologyCharts {
       drawLineSeries(ctx, w, h, hist, (s) => s.dormant, '#94a3b8', maxV);
       drawLineSeries(ctx, w, h, hist, (s) => s.latched, '#e879f9', maxV);
       if (latest) {
+        const mfCnt = latest.micro_fauna || 0;
+        const airCnt = latest.habitat_aerial || 0;
         this.legPop.innerHTML =
           `<span style="color:#38bdf8">Alive:${latest.alive}</span> ` +
-          `<span style="color:#a3e635">Sp:${latest.spores}</span> ` +
-          `<span style="color:#94a3b8">Dorm:${latest.dormant}</span>`;
+          `<span style="color:#7dd3fc">Air:${airCnt}</span> ` +
+          `<span style="color:#a78bfa">Micro:${mfCnt}</span> ` +
+          `<span style="color:#a3e635">Sp:${latest.spores}</span>`;
       }
     }
 
@@ -155,12 +158,14 @@ export class EcologyCharts {
       drawLineSeries(ctx, w, h, hist, (s) => s.plant, '#22c55e', maxV);
       drawLineSeries(ctx, w, h, hist, (s) => s.detritus, '#fb923c', maxV);
       drawLineSeries(ctx, w, h, hist, (s) => s.entity_bio, '#f43f5e', maxV);
+      drawLineSeries(ctx, w, h, hist, (s) => s.micro_bio || 0, '#a78bfa', maxV);
       if (latest) {
         this.legMatter.innerHTML =
           `<span style="color:#38bdf8">N</span> ` +
           `<span style="color:#22c55e">P</span> ` +
           `<span style="color:#fb923c">D</span> ` +
           `<span style="color:#f43f5e">Bio</span> ` +
+          `<span style="color:#a78bfa">Mic</span> ` +
           `<span style="color:#e2e8f0">Σ=${latest.total_matter.toFixed(0)}</span>`;
       }
     }

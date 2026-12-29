@@ -47,7 +47,7 @@ export const START_ORIGINS = [
 
 export const CELL_NAMES = [
   'Core', 'Mouth', 'Spike', 'Armor', 'Muscle', 'Eye',
-  'Photosynthesizer', 'Fat', 'Venom', 'Pheromone', 'Grip', 'SporeSac',
+  'Photosynthesizer', 'Fat', 'Venom', 'Pheromone', 'Grip', 'SporeSac', 'Wing',
 ];
 
 export const CELL_COLORS = [
@@ -63,6 +63,7 @@ export const CELL_COLORS = [
   '#2dd4bf', // 9 Pheromone
   '#e879f9', // 10 Grip
   '#a3e635', // 11 SporeSac
+  '#7dd3fc', // 12 Wing
 ];
 
 function decodeUint16LE(dv, offset, count) {
@@ -79,6 +80,16 @@ export class WorldClientState {
     this.entities = new Map();
     this.latches = [];
     this.socialLinks = [];
+    this.microFauna = {
+      count: 0,
+      capacity: 0,
+      x: new Float32Array(0),
+      y: new Float32Array(0),
+      z: new Float32Array(0),
+      yaw: new Float32Array(0),
+      guild: new Uint8Array(0),
+      phase: new Float32Array(0),
+    };
     this.fields = {
       width: 0,
       height: 0,
@@ -204,6 +215,7 @@ export class WorldClientState {
     this.entities.clear();
     this.latches = [];
     this.socialLinks = [];
+    this.microFauna.count = 0;
 
     const f = this.fields;
     f.width = gridWidth;
@@ -230,7 +242,7 @@ export class WorldClientState {
   }
 
   _decodeFrameDelta(dv) {
-    if (dv.byteLength < 64 || !this.world) return null;
+    if (dv.byteLength < 68 || !this.world) return null;
 
     // Fast structural bounds pre-validation so a truncated frame never mutates client state
     {
@@ -253,7 +265,10 @@ export class WorldClientState {
       if (probe + lCnt * 33 + 4 > dv.byteLength) return null;
       probe += lCnt * 33;
       const slCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + slCnt * 33 > dv.byteLength) return null;
+      if (probe + slCnt * 33 + 4 > dv.byteLength) return null;
+      probe += slCnt * 33;
+      const mfCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + mfCnt * 8 > dv.byteLength) return null;
     }
 
     const now = performance.now();
@@ -494,6 +509,39 @@ export class WorldClientState {
       const bz = dv.getFloat32(off, true); off += 4;
       const type = dv.getUint8(off); off += 1;
       this.socialLinks[i] = { srcId, ax, ay, az, bx, by, bz, type };
+    }
+
+    // Section F: Lightweight Micro-Fauna Swarms (8 bytes each, zero per-frame object alloc)
+    if (off + 4 > dv.byteLength) return null;
+    const microCount = dv.getUint32(off, true); off += 4;
+    if (off + microCount * 8 > dv.byteLength) return null;
+    const mf = this.microFauna;
+    if (microCount > mf.capacity) {
+      const cap = Math.max(microCount, 256);
+      mf.capacity = cap;
+      mf.x = new Float32Array(cap);
+      mf.y = new Float32Array(cap);
+      mf.z = new Float32Array(cap);
+      mf.yaw = new Float32Array(cap);
+      mf.guild = new Uint8Array(cap);
+      mf.phase = new Float32Array(cap);
+    }
+    mf.count = microCount;
+    const wW = this.world.worldWidth;
+    const wH = this.world.worldHeight;
+    const maxZWire = Math.max(this.world.seaZ, this.world.terrainHeightScale) +
+      Math.max(64.0, 0.75 * this.world.terrainHeightScale);
+    const invU16 = 1.0 / 65535.0;
+    const invYaw8 = Math.PI / 127.0;
+    const invPh6 = (2.0 * Math.PI) / 63.0;
+    for (let i = 0; i < microCount; ++i) {
+      mf.x[i] = dv.getUint16(off, true) * invU16 * wW; off += 2;
+      mf.y[i] = dv.getUint16(off, true) * invU16 * wH; off += 2;
+      mf.z[i] = dv.getUint16(off, true) * invU16 * maxZWire; off += 2;
+      mf.yaw[i] = dv.getInt8(off) * invYaw8; off += 1;
+      const gp = dv.getUint8(off); off += 1;
+      mf.guild[i] = gp & 3;
+      mf.phase[i] = ((gp >> 2) & 63) * invPh6 - Math.PI;
     }
 
     return { type: 'frame_delta', meta: this.frameMeta };

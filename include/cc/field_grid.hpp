@@ -93,6 +93,7 @@ public:
     [[nodiscard]] float sample_plant(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_detritus(float wx, float wy) const noexcept;
     [[nodiscard]] Vec2 sample_flow(float wx, float wy) const noexcept;
+    [[nodiscard]] float sample_updraft(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_pheromone(uint32_t channel, float wx, float wy) const noexcept;
     [[nodiscard]] Vec2 sample_pheromone_gradient(uint32_t channel, float wx, float wy) const noexcept;
     // Evaluates local biome background RGB [0, 1] for Eye vision contrast & camouflage.

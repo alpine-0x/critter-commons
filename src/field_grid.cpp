@@ -1867,6 +1867,45 @@ Vec2 FieldGrid::sample_flow(float wx, float wy) const noexcept {
     };
 }
 
+float FieldGrid::sample_updraft(float wx, float wy) const noexcept {
+    if (width_ == 0U || height_ == 0U || elevation_.empty()) {
+        return 0.0f;
+    }
+    const float wd = sample_water_depth(wx, wy);
+    // Solar thermal lift over warm, dry sunlit land (strongest over Desert/Meadow in daytime).
+    float thermal = 0.0f;
+    if (wd <= 0.0f) {
+        const float sun = std::clamp(cycle_.global_sunlight, 0.0f, 1.0f);
+        const float temp = sample_temperature(wx, wy);
+        const float moist = std::clamp(sample_moisture(wx, wy), 0.0f, 1.0f);
+        const float temp_warmth = std::clamp((temp - 14.0f) / 18.0f, 0.0f, 1.35f);
+        const float dryness = 1.0f - 0.65f * moist;
+        thermal = sun * temp_warmth * dryness * 0.95f;
+    } else {
+        // Gentle cool downdraft over open deep ocean water
+        thermal = -0.06f * std::clamp(wd / std::max(sea_level_z(), 1.0f), 0.0f, 1.0f);
+    }
+
+    // Orographic ridge lift on windward slopes driven by deterministic prevailing breeze.
+    float ridge = 0.0f;
+    const float sl = sample_slope(wx, wy);
+    if (sl > 0.12f && config_.current_strength > 0.0f) {
+        const Vec3 nrm = sample_normal(wx, wy);
+        // Prevailing synoptic breeze gently rotates with season phase (unit vector in XY)
+        const float wind_ang = 0.55f + kTwoPi * cycle_.season_phase;
+        const float wind_x = std::cos(wind_ang);
+        const float wind_y = std::sin(wind_ang);
+        // Windward slope faces into the wind: dot(normal_xy, -wind) > 0
+        const float windward = -(nrm.x * wind_x + nrm.y * wind_y);
+        const float wind_scale = std::clamp(config_.current_strength / 18.0f, 0.0f, 1.5f);
+        if (windward > 0.0f) {
+            ridge = windward * (sl - 0.10f) * 2.2f * wind_scale;
+        }
+    }
+
+    return std::clamp(thermal + ridge, -0.25f, 1.5f);
+}
+
 float FieldGrid::sample_pheromone(uint32_t channel, float wx, float wy) const noexcept {
     if (channel >= kPheromoneChannels) {
         return 0.0f;

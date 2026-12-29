@@ -108,6 +108,15 @@ struct SnapshotSocialLink {
     uint8_t link_type = 0;           // SocialLinkType (1=FamilyBond, 2=PackHunt, 3=DominanceSpar, 4=ParentalFeed)
 };
 
+// Compact 8-byte wire record for a lightweight micro-fauna swarm individual (Section F).
+struct SnapshotMicroFauna {
+    uint16_t x_q = 0;                // [0..65535] -> [0, world_width]
+    uint16_t y_q = 0;                // [0..65535] -> [0, world_height]
+    uint16_t z_q = 0;                // [0..65535] -> [0, max_world_z]
+    int8_t yaw_i8 = 0;               // [-127..127] -> [-pi, pi]
+    uint8_t guild_phase = 0;         // bits 0..1: MicroGuild (0..2), bits 2..7: phase [0..63]
+};
+
 struct FrameSnapshot {
     uint64_t tick = 0;
     uint32_t world_epoch = 0;
@@ -125,6 +134,7 @@ struct FrameSnapshot {
     std::vector<SnapshotSegment> segments;
     std::vector<SnapshotLatch> latches;
     std::vector<SnapshotSocialLink> social_links;
+    std::vector<SnapshotMicroFauna> micro_fauna;
 };
 
 // Captures an immutable 3D snapshot of all living entities & segment trees for network streaming.

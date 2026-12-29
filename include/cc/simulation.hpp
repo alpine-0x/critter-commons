@@ -5,6 +5,7 @@
 #include "cc/field_grid.hpp"
 #include "cc/genetics.hpp"
 #include "cc/gp_vm.hpp"
+#include "cc/micro_fauna.hpp"
 #include "cc/morphology.hpp"
 #include "cc/spatial_hash.hpp"
 #include "cc/thread_pool.hpp"
@@ -60,6 +61,12 @@ struct SimStats {
     uint32_t habitat_aquatic = 0;
     uint32_t habitat_amphibious = 0;
     uint32_t habitat_terrestrial = 0;
+    uint32_t habitat_aerial = 0;
+    uint32_t micro_fauna_count = 0;
+    uint32_t micro_insects = 0;
+    uint32_t micro_beetles = 0;
+    uint32_t micro_plankton = 0;
+    double micro_fauna_biomass = 0.0;
     double mean_oxygen = 0.0;
     double mean_hydration = 0.0;
     double mean_aquatic_terrestrial = 0.0;
@@ -202,6 +209,8 @@ public:
     [[nodiscard]] EntityPool& entities_mut() noexcept { return pool_; }
     [[nodiscard]] const FieldGrid& fields() const noexcept { return fields_; }
     [[nodiscard]] FieldGrid& fields_mut() noexcept { return fields_; }
+    [[nodiscard]] const MicroFaunaPool& micro_fauna() const noexcept { return micro_pool_; }
+    [[nodiscard]] MicroFaunaPool& micro_fauna_mut() noexcept { return micro_pool_; }
     [[nodiscard]] const SpatialHashGrid& spatial_hash() const noexcept { return spatial_hash_; }
     [[nodiscard]] const PhylogenyTracker& phylogeny() const noexcept { return phylogeny_; }
 
@@ -220,6 +229,8 @@ private:
     [[nodiscard]] float compute_forward_slope(
         float px,
         float py,
+        float pz,
+        float core_rz,
         float cos_a,
         float sin_a,
         float look_ahead,
@@ -280,6 +291,7 @@ private:
     EntityPool pool_;
     SpatialHashGrid spatial_hash_;
     FieldGrid fields_;
+    MicroFaunaPool micro_pool_;
     PhylogenyTracker phylogeny_;
 
     // Pre-allocated Phase 1 -> Phase 2 scratch buffers (zero per-tick heap allocations).
