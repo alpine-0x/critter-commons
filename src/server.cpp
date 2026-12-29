@@ -970,19 +970,49 @@ void SimServer::sim_loop() {
                 {
                     std::lock_guard<std::mutex> ol(outbox_mutex_);
                     if (outbox_.size() >= 4U) {
-                        // Coalesce stale intermediate frames while preserving world_init and direct messages.
+                        // Coalesce stale intermediate frames while preserving world_init, direct messages,
+                        // latest analytics/phylogeny, and sculpted terrain updates (kFieldLayerTerrain).
                         BroadcastPayload merged{};
                         for (auto& old : outbox_) {
                             if (!old.world_init_bytes.empty()) {
                                 merged.world_init_bytes = std::move(old.world_init_bytes);
                                 merged.world_epoch = old.world_epoch;
+                                // A new world_init supersedes any earlier epoch's field snapshot and stats.
+                                merged.field_bytes.clear();
+                                merged.field_mask = 0U;
+                                merged.analytics_json.clear();
+                                merged.phylogeny_json.clear();
+                            }
+                            if (!old.field_bytes.empty() &&
+                                ((old.field_mask & kFieldLayerTerrain) != 0U ||
+                                 (merged.field_mask & kFieldLayerTerrain) == 0U)) {
+                                merged.field_bytes = std::move(old.field_bytes);
+                                merged.field_mask = old.field_mask;
+                            }
+                            if (!old.analytics_json.empty()) {
+                                merged.analytics_json = std::move(old.analytics_json);
+                            }
+                            if (!old.phylogeny_json.empty()) {
+                                merged.phylogeny_json = std::move(old.phylogeny_json);
                             }
                             for (auto& dm : old.direct_msgs) {
                                 merged.direct_msgs.push_back(std::move(dm));
                             }
                         }
                         outbox_.clear();
-                        if (!merged.world_init_bytes.empty() || !merged.direct_msgs.empty()) {
+                        // Avoid emitting superseded terrain/stats when the incoming bundle replaces them.
+                        if (!bundle.world_init_bytes.empty()) {
+                            merged.field_bytes.clear();
+                            merged.field_mask = 0U;
+                            merged.analytics_json.clear();
+                            merged.phylogeny_json.clear();
+                        } else if ((bundle.field_mask & kFieldLayerTerrain) != 0U) {
+                            merged.field_bytes.clear();
+                            merged.field_mask = 0U;
+                        }
+                        if (!merged.world_init_bytes.empty() || !merged.direct_msgs.empty() ||
+                            (merged.field_mask & kFieldLayerTerrain) != 0U ||
+                            !merged.analytics_json.empty() || !merged.phylogeny_json.empty()) {
                             outbox_.push_back(std::move(merged));
                         }
                     }
@@ -1054,7 +1084,6 @@ void SimServer::net_loop() {
         if (!c.is_ws || c.dead) return;
         const size_t pending = c.write_buf.size() - c.write_off;
         if (droppable && pending > kSoftDropWriteBuf) {
-            c.delta.mark_needs_keyframe();
             return;
         }
         const auto frame = ws_encode_frame(op, data, len, false);
@@ -1372,9 +1401,10 @@ void SimServer::net_loop() {
                 }
             }
             if (!b.field_bytes.empty()) {
+                const bool droppable = (b.field_mask & kFieldLayerTerrain) == 0U;
                 for (auto& c : conns) {
                     if (c.is_ws && c.welcomed && !c.dead) {
-                        queue_ws_frame(c, WsOpcode::Binary, b.field_bytes.data(), b.field_bytes.size(), true);
+                        queue_ws_frame(c, WsOpcode::Binary, b.field_bytes.data(), b.field_bytes.size(), droppable);
                     }
                 }
             }

@@ -964,11 +964,174 @@ void test_paused_analytics_no_duplicate_spam() {
     CC_CHECK_EQ(server.client_count(), 0U);
 }
 
+void test_sculpt_terrain_and_world_upload_coalescing() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 40;
+    cfg.max_entities = 256;
+    cfg.num_threads = 2;
+    cfg.seed = 4242;
+    cfg.map_preset = cc::MapPreset::Archipelago;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    // Capture a pre-sculpt snapshot with a distinct seed/terrain to upload later.
+    cc::WorldConfig upload_cfg = cfg;
+    upload_cfg.seed = 9090;
+    upload_cfg.map_preset = cc::MapPreset::VolcanicAtoll;
+    cc::Simulation upload_sim(upload_cfg);
+    const auto upload_bytes = cc::serialize_world(upload_sim);
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.start_paused = false;
+
+    cc::SimServer server(std::move(sim), scfg);
+    std::string err;
+    CC_CHECK(server.start(&err));
+    const uint16_t port = server.bound_port();
+    CC_CHECK(port > 0);
+
+    // Connect a WS client and complete initial handshake + WORLD_INIT.
+    const int fd = connect_local(port);
+    CC_CHECK(fd >= 0);
+    const std::string ws_req =
+        "GET /ws HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    CC_CHECK(send_str(fd, ws_req));
+
+    std::vector<uint8_t> buf;
+    cc::WsFrameDecoder dec(16U * 1024U * 1024U, false);
+    std::vector<cc::WsFrame> frames;
+
+    // Wait for HTTP 101 header
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        uint8_t tmp[4096];
+        bool upgraded = false;
+        while (std::chrono::steady_clock::now() < deadline && !upgraded) {
+            pollfd pfd{fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
+                const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                buf.insert(buf.end(), tmp, tmp + n);
+                const std::string_view sv(reinterpret_cast<const char*>(buf.data()), buf.size());
+                const size_t sep = sv.find("\r\n\r\n");
+                if (sep != std::string_view::npos) {
+                    CC_CHECK(sv.find("101 Switching Protocols") != std::string_view::npos);
+                    buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(sep + 4));
+                    upgraded = true;
+                }
+            }
+        }
+        CC_CHECK(upgraded);
+        if (!buf.empty()) {
+            CC_CHECK(dec.feed(buf, frames) == cc::WsDecodeStatus::Ok);
+        }
+    }
+
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 104 &&
+                f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit)) {
+                return true;
+            }
+        }
+        return false;
+    }));
+
+    // Rapidly fire multiple sculpt_terrain commands while live stepping to stress outbox coalescing.
+    const size_t idx_before_sculpt = frames.size();
+    for (int k = 0; k < 6; ++k) {
+        const auto sc = cc::ws_encode_text(
+            "{\"cmd\":\"sculpt_terrain\",\"mode\":\"raise\",\"x\":256,\"y\":256,\"radius\":80,\"strength\":2.5}",
+            true
+        );
+        CC_CHECK(send_all(fd, sc.data(), sc.size()));
+    }
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_sculpt; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 20 &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
+                (fs[i].payload[2] & cc::kFieldLayerTerrain) != 0U) {
+                return true;
+            }
+        }
+        return false;
+    }));
+
+    // Now send sculpt_terrain + reset_world(CanyonOasis) in the same WS batch (strict FIFO order),
+    // then upload a saved VolcanicAtoll world via HTTP /api/world/upload.
+    // Verify WORLD_INIT arrives for each new epoch and NO stale terrain snapshot overwrites the upload.
+    const size_t idx_before_reset = frames.size();
+    std::vector<uint8_t> reset_batch = cc::ws_encode_text(
+        "{\"cmd\":\"sculpt_terrain\",\"mode\":\"raise\",\"x\":256,\"y\":256,\"radius\":96,\"strength\":3.0}",
+        true
+    );
+    const auto rst = cc::ws_encode_text(
+        "{\"cmd\":\"reset_world\",\"seed\":9091,\"initial_entities\":30,\"world_size\":512,\"grid_size\":32,\"preset\":\"canyon_oasis\",\"origin\":\"aquatic\"}",
+        true
+    );
+    reset_batch.insert(reset_batch.end(), rst.begin(), rst.end());
+    CC_CHECK(send_all(fd, reset_batch.data(), reset_batch.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_reset; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 104 &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
+                fs[i].payload[40] == static_cast<uint8_t>(cc::MapPreset::CanyonOasis)) {
+                return true;
+            }
+        }
+        return false;
+    }));
+
+    const size_t idx_before_upload = frames.size();
+    const auto r_up = http_request(port, "POST", "/api/world/upload", upload_bytes);
+    CC_CHECK_EQ(r_up.status, 200);
+
+    size_t world_init_idx = frames.size();
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_upload; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 104 &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
+                fs[i].payload[40] == static_cast<uint8_t>(cc::MapPreset::VolcanicAtoll)) {
+                world_init_idx = i;
+                return true;
+            }
+        }
+        return false;
+    }));
+    // Drain trailing frames (200ms) and ensure no stale kFieldLayerTerrain arrived after upload WORLD_INIT.
+    (void)read_until_frames(fd, buf, dec, frames, 200, [&](const std::vector<cc::WsFrame>&) {
+        return false;
+    });
+    for (size_t i = world_init_idx + 1; i < frames.size(); ++i) {
+        if (frames[i].opcode == cc::WsOpcode::Binary && frames[i].payload.size() >= 20 &&
+            frames[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot)) {
+            CC_CHECK_EQ(static_cast<uint32_t>(frames[i].payload[2] & cc::kFieldLayerTerrain), 0U);
+        }
+    }
+
+    const auto close_fr = cc::ws_encode_frame(cc::WsOpcode::Close, nullptr, 0, true);
+    (void)send_all(fd, close_fr.data(), close_fr.size());
+    ::close(fd);
+    server.stop();
+    CC_CHECK_EQ(server.client_count(), 0U);
+}
+
 } // namespace
 
 int main() {
     CC_RUN_TEST(test_http_static_and_persistence_endpoints);
     CC_RUN_TEST(test_websocket_binary_stream_and_commands);
     CC_RUN_TEST(test_paused_analytics_no_duplicate_spam);
+    CC_RUN_TEST(test_sculpt_terrain_and_world_upload_coalescing);
     return cc_test::summary("server_integration");
 }

@@ -469,6 +469,7 @@ void main() {
 
 const CREATURE_FS = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
@@ -666,6 +667,7 @@ void main() {
 
 const FLORA_FS = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
@@ -928,6 +930,7 @@ export class WorldRenderer {
     this.terrainIndexCount = 0;
     this.terrainGridW = 0;
     this.terrainGridH = 0;
+    this._terrainVerts = null;
 
     this.waterVao = null;
     this.waterVbo = null;
@@ -943,6 +946,7 @@ export class WorldRenderer {
     this._scratchQVis = [1, 0, 0, 0];
     this._scratchVisDir = [1, 0, 0];
     this._scratchSelPose = [0, 0, 0, 0, 0, 0];
+    this._scratchPosBuf = [0, 0, 0, 0, 0, 0];
 
     this.floraSites = []; // Precomputed deterministic biome flora sites
 
@@ -1018,6 +1022,12 @@ export class WorldRenderer {
     this.heightTex = this._createDataTex(gl.NEAREST);
     this._texW = 0;
     this._texH = 0;
+    this._heightTexW = 0;
+    this._heightTexH = 0;
+    this._ecoTexW = 0;
+    this._ecoTexH = 0;
+    this._pheroTexW = 0;
+    this._pheroTexH = 0;
     this._rgbaBuf = null;
   }
 
@@ -1162,7 +1172,12 @@ export class WorldRenderer {
     const rflux = fields.riverFlux;
 
     // 12 floats per vertex: pos(3), normal(3), uv(2), meta(4)
-    const verts = new Float32Array(gw * gh * 12);
+    const vertCount = gw * gh * 12;
+    const sameGrid = (this.terrainGridW === gw && this.terrainGridH === gh && this.terrainVao !== null);
+    if (!this._terrainVerts || this._terrainVerts.length !== vertCount) {
+      this._terrainVerts = new Float32Array(vertCount);
+    }
+    const verts = this._terrainVerts;
     const cw = ww / gw;
     const ch = wh / gh;
 
@@ -1217,9 +1232,13 @@ export class WorldRenderer {
     }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    if (sameGrid) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, verts);
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+    }
 
-    if (this.terrainGridW !== gw || this.terrainGridH !== gh) {
+    if (!sameGrid) {
       const cellsX = gw - 1;
       const cellsY = gh - 1;
       const indices = new Uint32Array(cellsX * cellsY * 6);
@@ -1423,7 +1442,13 @@ export class WorldRenderer {
       buf[o + 3] = 255;
     }
     gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    if (this._heightTexW === gw && this._heightTexH === gh) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      this._heightTexW = gw;
+      this._heightTexH = gh;
+    }
   }
 
   _uploadDynamicFieldTextures(fields) {
@@ -1448,7 +1473,13 @@ export class WorldRenderer {
         buf[o + 3] = te ? te[i] : 128;
       }
       gl.bindTexture(gl.TEXTURE_2D, this.ecoTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      if (this._ecoTexW === gw && this._ecoTexH === gh) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        this._ecoTexW = gw;
+        this._ecoTexH = gh;
+      }
     }
 
     if ((fields.dirtyMask & (FIELD_LAYER.PHERO0 | FIELD_LAYER.PHERO1 | FIELD_LAYER.PHERO2)) !== 0) {
@@ -1461,7 +1492,13 @@ export class WorldRenderer {
         buf[o + 3] = 255;
       }
       gl.bindTexture(gl.TEXTURE_2D, this.pheroTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      if (this._pheroTexW === gw && this._pheroTexH === gh) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        this._pheroTexW = gw;
+        this._pheroTexH = gh;
+      }
     }
 
     fields.dirtyMask = 0;
@@ -1763,7 +1800,7 @@ export class WorldRenderer {
         const pNorm = plantArr[s.idx] / 255.0;
         // Grazing-reactive flora: shrinks smoothly when grazed down!
         if (pNorm < 0.035) continue;
-        scale *= (0.35 + 0.95 * Math.pow(pNorm, 0.55));
+        scale *= (0.35 + 0.95 * Math.sqrt(pNorm));
       }
       pushFloraInstance(gl, this.buckets[s.kind], s.x, s.y, s.z, scale, s.r, s.g, s.b, s.yaw);
     }
@@ -1848,7 +1885,7 @@ export class WorldRenderer {
     const seaZ = world.seaZ;
     const showJoints = this.qualityCfg.showJoints;
     const showShadows = this.qualityCfg.showShadows;
-    const posBuf = [0, 0, 0, 0, 0, 0];
+    const posBuf = this._scratchPosBuf;
 
     for (const ent of state.entities.values()) {
       const segs = ent.segments;

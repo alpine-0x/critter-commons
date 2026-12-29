@@ -1,8 +1,27 @@
-# Critter Commons
+# Critter Commons 3D
 
-High-performance, zero-dependency C++20 2D evolutionary artificial life simulation.
+High-performance, zero-dependency C++20 3D amphibious heightfield evolutionary artificial life simulation with articulated limbed creatures, eroded multi-biome terrain, deterministic multi-threading, v2 binary persistence/protocol, and an instanced WebGL2 3D browser UI.
 
-## Milestone 4 — Embedded Server & WebGL2 Frontend
+## Milestones 5–9 — 3D Amphibious Heightfield, Articulated Limbs & Instanced WebGL2
+
+Implemented components (upgraded cleanly in-place on top of Milestones 1–4):
+- **3D Eroded Multi-Biome Heightfield & Ecology (`include/cc/field_grid.hpp`, `src/field_grid.cpp`)**:
+  - 5 bounded geography presets (`archipelago`, `river_delta`, `volcanic_atoll`, `alpine_lakes`, `canyon_oasis`) with domain-warped terrain, deterministic hydraulic erosion, thermal talus relaxation, rivers, and natural outer basin framing (zero tile repetition).
+  - 7 Whittaker biomes (`DeepSea`, `ShallowsReef`, `BeachMarsh`, `Meadow`, `Forest`, `Desert`, `Alpine`) wired into sunlight/moisture/temperature plant growth, downhill river + ocean current nutrient/detritus advection, and exact closed-system matter conservation.
+  - Live `apply_terrain_sculpt_brush` (`Raise` / `Lower`) with local normal, slope, moisture, biome, and flow recomputation.
+- **3D Articulated Segment-Tree Morphology, Per-Joint CPGs & 3D Linear GP (`include/cc/morphology.hpp`, `include/cc/gp_vm.hpp`, `include/cc/genetics.hpp`)**:
+  - Up to 24 articulated 3D segments per creature with all 12 organ roles, shape-driven hydrodynamics/terrestrial limbs, per-joint quadrature CPG oscillators, bilateral mirroring, developmental growth, severing/pruning, and `aquatic_terrestrial` (gills ↔ amphibious ↔ lungs) + `buoyancy_bias` physiology traits.
+  - 8 multi-habitat primordial 3D archetypes (`Aquatic Grazer`, `Aquatic Hunter`, `Kelp Autotroph`, `Amphibious Crawler`, `Coastal Parasite`, `Quadruped Grazer`, `Raptorial Predator`, `Armored Scavenger`) plus `AquaticOrigin` single-origin evolution mode.
+  - 64-register Linear GP bytecode VM with 3D sensors (`S_WATER_DEPTH`, `S_SLOPE_FWD`, `S_OXYGEN`, `S_HYDRATION`, `S_PITCH`, `S_LIMB_CONTACT`, `S_VIS_PITCH`) and 3D actuators (`O_GAIT_DRIVE`, `O_TURN`, `O_PITCH_JUMP`, `O_LIMB_ACTION`).
+- **Articulated Limb-Impulse Physics, 3D Ecology & Persistence v2 (`src/simulation.cpp`, `src/persistence.cpp`)**:
+  - Emergent walking, crawling, hopping, swimming, cliff resistance, and asymmetric limping from per-segment sweep velocities against terrain and water; 3D Eye directional vision cones with ridge LOS occlusion; gill/lung respiration and hydration; 3D segment-vs-segment combat and latching.
+  - Bitwise-deterministic two-phase parallel loop (verified identical across 1..N threads and across GCC 14 / Clang 19) and `.ccworld` / `.ccgenome` v2 binary snapshots with FNV-1a integrity verification.
+- **Binary Protocol v2 & Zero-Dependency Instanced 3D WebGL2 Frontend (`src/protocol.cpp`, `src/server.cpp`, `web/js/*.js`)**:
+  - `MSG_WORLD_INIT (v2)`, delta-compressed `MSG_FRAME_DELTA (v2)` (structural segment trees + compact 3D torso poses for smooth 60 FPS client-side deterministic FK), and `MSG_FIELD_SNAPSHOT (v2)` with live sculpted terrain updates.
+  - Instanced WebGL2 3D engine (~10–14 draw calls/frame): multi-biome terrain splatting + day/night lighting + horizon fog, translucent Fresnel animated water with shoreline foam, smooth tapered segments/joints/organs + contact shadows, grazing-reactive biome flora, and `High` / `Balanced` / `Fast` quality presets.
+  - Full 3D Orbit/RTS/Top-Down/Follow-Cam, 3D ray picking, live `Raise`/`Lower` terrain sculpting, rotatable 3D limb-tree & CPG anatomy preview, oxygen/hydration vitals, and live 64-register GP debugger.
+
+## Milestone 4 — Embedded Server & WebGL2 Foundation
 
 Implemented components (building on Milestones 1–3):
 - **Zero-Dependency HTTP/1.1 + RFC 6455 Binary WebSocket Server (`include/cc/net_utils.hpp`, `include/cc/server.hpp`, `src/net_utils.cpp`, `src/server.cpp`)**:
@@ -87,15 +106,18 @@ Always build outside the `virtiofs` workspace into `$HOME/.cache/projects/...` u
 ./scripts/build.sh --tsan
 ```
 
-## Running Interactive Server Mode (WebGL2 Browser UI)
+## Running Interactive Server Mode (3D WebGL2 Browser UI)
 
 ```bash
 BUILD_DIR="$(./scripts/build.sh --release --print-build-dir)"
 
-# Start embedded HTTP + binary WebSocket server on port 8080 (open http://localhost:8080/ in browser)
-"$BUILD_DIR/critter_commons" --serve --port 8080 --entities 1500
+# Start embedded HTTP + binary WebSocket v2 server on port 8080 (open http://localhost:8080/ in browser)
+"$BUILD_DIR/critter_commons" --serve --port 8080 --entities 800 --preset archipelago --origin multi
 
-# Resume a saved .ccworld interactively (starting paused)
+# Start an Aquatic-Origin evolutionary run on Volcanic Atoll
+"$BUILD_DIR/critter_commons" --serve --port 8080 --entities 800 --preset volcanic_atoll --origin aquatic
+
+# Resume a saved .ccworld v2 snapshot interactively (starting paused)
 "$BUILD_DIR/critter_commons" --serve --port 8080 --load-world /tmp/run.ccworld --paused
 ```
 
@@ -104,14 +126,14 @@ BUILD_DIR="$(./scripts/build.sh --release --print-build-dir)"
 ```bash
 BUILD_DIR="$(./scripts/build.sh --release --print-build-dir)"
 
-# Run thread scaling & cross-thread determinism benchmark
-"$BUILD_DIR/critter_commons" --benchmark --entities 4000 --ticks 500
+# Run thread scaling & cross-thread determinism benchmark (1000 articulated 3D entities, 500 ticks)
+"$BUILD_DIR/critter_commons" --benchmark --entities 1000 --ticks 500 --preset archipelago --origin multi --verify-determinism
 
-# Run with periodic telemetry, abiogenesis floor, disassembly, persistence & determinism check
-"$BUILD_DIR/critter_commons" --entities 4000 --ticks 1000 --report-every 200 \
-  --abiogenesis-floor 50 --disassemble-top \
+# Run with periodic telemetry, abiogenesis floor, disassembly, v2 persistence & determinism check
+"$BUILD_DIR/critter_commons" --entities 1000 --ticks 500 --preset river_delta --origin multi \
+  --report-every 100 --abiogenesis-floor 50 --disassemble-top \
   --save-world /tmp/run.ccworld --export-genome /tmp/top.ccgenome --verify-determinism
 
-# Resume from a saved .ccworld snapshot
+# Resume from a saved .ccworld v2 snapshot (bitwise-identical continuation)
 "$BUILD_DIR/critter_commons" --load-world /tmp/run.ccworld --ticks 500
 ```

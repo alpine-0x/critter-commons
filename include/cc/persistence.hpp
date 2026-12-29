@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,7 +50,8 @@ struct GenomeFileData {
 [[nodiscard]] std::unique_ptr<Simulation> deserialize_world(
     const uint8_t* bytes,
     size_t size,
-    std::string* err = nullptr
+    std::string* err = nullptr,
+    std::optional<uint32_t> thread_override = std::nullopt
 );
 
 // File I/O helpers for .ccworld snapshots.
@@ -60,7 +62,8 @@ struct GenomeFileData {
 );
 [[nodiscard]] std::unique_ptr<Simulation> load_world_file(
     const std::string& path,
-    std::string* err = nullptr
+    std::string* err = nullptr,
+    std::optional<uint32_t> thread_override = std::nullopt
 );
 
 } // namespace cc

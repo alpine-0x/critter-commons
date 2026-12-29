@@ -1560,8 +1560,9 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
         }
     };
 
+    const size_t eco_grain = std::max<size_t>(16U, 4096U / std::max<size_t>(width_, 1U));
     if (pool != nullptr) {
-        pool->parallel_for(0, height_, 2, transport_rows);
+        pool->parallel_for(0, height_, eco_grain, transport_rows);
     } else {
         transport_rows(0, height_);
     }
@@ -1628,7 +1629,7 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
     };
 
     if (pool != nullptr) {
-        pool->parallel_for(0, height_, 2, biology_rows);
+        pool->parallel_for(0, height_, eco_grain, biology_rows);
     } else {
         biology_rows(0, height_);
     }
@@ -1694,8 +1695,9 @@ void FieldGrid::step_pheromones(float dt, ThreadPool* pool) {
         }
     };
 
+    const size_t phero_grain = std::max<size_t>(24U, 8192U / std::max<size_t>(width_, 1U));
     if (pool != nullptr) {
-        pool->parallel_for(0, total_rows, 2, update_rows);
+        pool->parallel_for(0, total_rows, phero_grain, update_rows);
     } else {
         update_rows(0, total_rows);
     }

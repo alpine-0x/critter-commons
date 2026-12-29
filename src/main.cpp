@@ -78,7 +78,7 @@ bool parse_origin(const std::string& s, cc::StartOrigin& out) {
 
 void print_usage(const char* prog) {
     std::cout
-        << "Critter Commons 3D (Milestone 7 — 3D Articulated Limb-Impulse Physics & Ecology)\n"
+        << "Critter Commons 3D — 3D Amphibious Heightfield Evolutionary Artificial Life Simulator\n"
         << "Usage: " << prog << " [options]\n\n"
         << "Interactive Server Options:\n"
         << "  --serve                     Run embedded HTTP + binary WebSocket server with WebGL2 UI\n"
@@ -292,6 +292,7 @@ int run_benchmark(const CliOptions& opts) {
 int main(int argc, char** argv) {
     CliOptions opts{};
     bool entities_explicit = false;
+    bool threads_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -352,6 +353,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --threads value\n";
                 return 2;
             }
+            threads_explicit = true;
         } else if (arg == "--seed") {
             const char* v = need_val("--seed");
             if (!v || !parse_u64(v, opts.config.seed)) {
@@ -463,7 +465,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<cc::Simulation> sim_ptr;
     if (!opts.load_world_path.empty()) {
         std::string err;
-        sim_ptr = cc::load_world_file(opts.load_world_path, &err);
+        const std::optional<uint32_t> thr_override =
+            threads_explicit ? std::optional<uint32_t>(opts.config.num_threads) : std::nullopt;
+        sim_ptr = cc::load_world_file(opts.load_world_path, &err, thr_override);
         if (!sim_ptr) {
             std::cerr << "Failed to load .ccworld: " << err << "\n";
             return 1;
@@ -611,14 +615,28 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (opts.verify_determinism && opts.load_world_path.empty()) {
-        cc::WorldConfig single_cfg = opts.config;
-        single_cfg.num_threads = 1;
-        const RunResult ref = execute_run(single_cfg, opts.ticks, 0);
-        if (ref.final_hash != res.final_hash) {
+    if (opts.verify_determinism) {
+        uint64_t ref_hash = 0;
+        if (!opts.load_world_path.empty()) {
+            std::string err;
+            auto ref_sim = cc::load_world_file(opts.load_world_path, &err, 1U);
+            if (!ref_sim) {
+                std::cerr << "Failed to reload .ccworld for determinism check: " << err << "\n";
+                return 1;
+            }
+            for (uint64_t t = 1; t <= opts.ticks; ++t) {
+                ref_sim->step();
+            }
+            ref_hash = ref_sim->compute_state_hash();
+        } else {
+            cc::WorldConfig single_cfg = opts.config;
+            single_cfg.num_threads = 1;
+            ref_hash = execute_run(single_cfg, opts.ticks, 0).final_hash;
+        }
+        if (ref_hash != res.final_hash) {
             std::cerr << "DETERMINISM FAILURE: " << res.threads_used << "-thread hash "
                       << hex_hash(res.final_hash) << " != 1-thread hash "
-                      << hex_hash(ref.final_hash) << "\n";
+                      << hex_hash(ref_hash) << "\n";
             return 1;
         }
         std::cout << "  Determinism:    PASS (matched 1-thread reference hash)\n";

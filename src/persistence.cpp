@@ -986,7 +986,12 @@ struct WorldPersistenceAccess {
         return wrap_with_header(kWorldMagic, kWorldFormatVersion, w.buffer());
     }
 
-    static std::unique_ptr<Simulation> deserialize(const uint8_t* bytes, size_t size, std::string* err) {
+    static std::unique_ptr<Simulation> deserialize(
+        const uint8_t* bytes,
+        size_t size,
+        std::string* err,
+        std::optional<uint32_t> thread_override
+    ) {
         auto fail = [&](const std::string& msg) -> std::unique_ptr<Simulation> {
             if (err) *err = msg;
             return nullptr;
@@ -1006,6 +1011,9 @@ struct WorldPersistenceAccess {
         WorldConfig cfg{};
         if (!read_config(r, cfg)) {
             return fail("Invalid or truncated WorldConfig in .ccworld");
+        }
+        if (thread_override.has_value()) {
+            cfg.num_threads = *thread_override;
         }
 
         // Pre-allocation payload size guard: reject crafted small payloads claiming huge capacity/grid
@@ -1475,20 +1483,29 @@ std::vector<uint8_t> serialize_world(const Simulation& sim) {
     return WorldPersistenceAccess::serialize(sim);
 }
 
-std::unique_ptr<Simulation> deserialize_world(const uint8_t* bytes, size_t size, std::string* err) {
-    return WorldPersistenceAccess::deserialize(bytes, size, err);
+std::unique_ptr<Simulation> deserialize_world(
+    const uint8_t* bytes,
+    size_t size,
+    std::string* err,
+    std::optional<uint32_t> thread_override
+) {
+    return WorldPersistenceAccess::deserialize(bytes, size, err, thread_override);
 }
 
 bool save_world_file(const std::string& path, const Simulation& sim, std::string* err) {
     return write_all_file(path, serialize_world(sim), err);
 }
 
-std::unique_ptr<Simulation> load_world_file(const std::string& path, std::string* err) {
+std::unique_ptr<Simulation> load_world_file(
+    const std::string& path,
+    std::string* err,
+    std::optional<uint32_t> thread_override
+) {
     std::vector<uint8_t> bytes;
     if (!read_all_file(path, bytes, err)) {
         return nullptr;
     }
-    return deserialize_world(bytes.data(), bytes.size(), err);
+    return deserialize_world(bytes.data(), bytes.size(), err, thread_override);
 }
 
 } // namespace cc

@@ -1003,6 +1003,45 @@ void test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persist
     }
 }
 
+void test_deserialize_world_thread_override_determinism() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.spatial_cell_size = 32.0f;
+    cfg.topology = cc::Topology::Bounded;
+    cfg.map_preset = cc::MapPreset::RiverDelta;
+    cfg.start_origin = cc::StartOrigin::MultiHabitat;
+    cfg.seed = 9191ULL;
+    cfg.num_threads = 4;
+    cfg.initial_entities = 60;
+    cfg.max_entities = 256;
+
+    cc::Simulation sim(cfg);
+    sim.step_n(25);
+    const auto bytes = cc::serialize_world(sim);
+
+    std::string err;
+    auto loaded_default = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+    auto loaded_1t = cc::deserialize_world(bytes.data(), bytes.size(), &err, 1U);
+    auto loaded_2t = cc::deserialize_world(bytes.data(), bytes.size(), &err, 2U);
+    CC_CHECK(loaded_default != nullptr);
+    CC_CHECK(loaded_1t != nullptr);
+    CC_CHECK(loaded_2t != nullptr);
+    if (loaded_default && loaded_1t && loaded_2t) {
+        CC_CHECK_EQ(loaded_default->thread_count(), 4U);
+        CC_CHECK_EQ(loaded_1t->thread_count(), 1U);
+        CC_CHECK_EQ(loaded_2t->thread_count(), 2U);
+
+        sim.step_n(30);
+        loaded_1t->step_n(30);
+        loaded_2t->step_n(30);
+        CC_CHECK_EQ(loaded_1t->compute_state_hash(), sim.compute_state_hash());
+        CC_CHECK_EQ(loaded_2t->compute_state_hash(), sim.compute_state_hash());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1013,5 +1052,6 @@ int main() {
     CC_RUN_TEST(test_persistence_v2_3d_fields_config_and_sculpt_continuation);
     CC_RUN_TEST(test_mutate_active_entity_near_neighbor_save_load_determinism);
     CC_RUN_TEST(test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persistence);
+    CC_RUN_TEST(test_deserialize_world_thread_override_determinism);
     return cc_test::summary("test_persistence");
 }
