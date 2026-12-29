@@ -18,6 +18,14 @@ constexpr uint8_t kEntityFlagPendingDeath = 1U << 2;
 constexpr uint8_t kEntityFlagSpore = 1U << 3;
 constexpr uint8_t kEntityFlagManualControl = 1U << 4;
 
+enum class SimLodTier : uint8_t {
+    Active60Hz = 0,
+    Cruise30Hz = 1,
+    DormantOrSpore = 2,
+};
+
+static_assert(kOrganTypeCount <= 13, "EntityPool::organ_mask packs OrganType bits 0..12 and Eye count in bits 13..15");
+
 struct EntitySpawnDesc {
     // 3D position, orientation & kinematics
     float x = 0.0f;
@@ -93,10 +101,39 @@ public:
     [[nodiscard]] bool is_alive(EntityHandle handle) const noexcept;
     [[nodiscard]] uint32_t resolve_dense(EntityHandle handle) const noexcept;
     [[nodiscard]] EntityHandle handle_at(uint32_t dense_idx) const noexcept;
+    [[nodiscard]] uint32_t slot_at(uint32_t dense_idx) const noexcept {
+        return (dense_idx < count_) ? dense_to_slot_[dense_idx] : EntityHandle::kInvalidSlot;
+    }
+    [[nodiscard]] uint32_t find_dense_by_id(uint64_t entity_id) const noexcept;
 
     // Synchronizes rigid-body & vital SoA scalars (mass, inv_mass, inertia, inv_inertia, inv_inertia_3d,
-    // drag, radius, max_energy, max_hp, hp) from body[dense_idx] after segment growth or severing.
+    // drag, radius, max_energy, max_hp, hp, organ_mask, core_rz_cached) from body[dense_idx].
     void sync_body_scalars(uint32_t dense_idx) noexcept;
+    void sync_trait_scalars(uint32_t dense_idx) noexcept;
+    void rebuild_derived_caches() noexcept;
+
+    [[nodiscard]] static constexpr uint16_t pack_organ_mask(
+        const std::array<uint8_t, kOrganTypeCount>& counts
+    ) noexcept {
+        uint16_t mask = 0U;
+        for (uint32_t t = 0; t < kOrganTypeCount; ++t) {
+            if (counts[t] > 0U) {
+                mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1U << t));
+            }
+        }
+        const uint16_t eyes = counts[static_cast<uint8_t>(OrganType::Eye)] < 7U
+            ? counts[static_cast<uint8_t>(OrganType::Eye)]
+            : 7U;
+        return static_cast<uint16_t>(mask | static_cast<uint16_t>(eyes << 13U));
+    }
+
+    [[nodiscard]] static constexpr bool mask_has_organ(uint16_t mask, OrganType type) noexcept {
+        return (mask & static_cast<uint16_t>(1U << static_cast<uint8_t>(type))) != 0U;
+    }
+
+    [[nodiscard]] static constexpr uint8_t mask_eye_count(uint16_t mask) noexcept {
+        return static_cast<uint8_t>((mask >> 13U) & 0x7U);
+    }
 
     [[nodiscard]] uint32_t count() const noexcept { return count_; }
     [[nodiscard]] uint32_t capacity() const noexcept { return capacity_; }
@@ -150,6 +187,18 @@ public:
     std::vector<float> color_r;
     std::vector<float> color_g;
     std::vector<float> color_b;
+
+    // Hot cached phenotype & adaptive Sim-LOD SoA scalars (avoid touching 1 KB structs in broadphase/vision/Cruise)
+    std::vector<uint16_t> organ_mask;
+    std::vector<uint8_t> sim_lod_tier;
+    std::vector<float> core_rz_cached;
+    std::vector<float> diet_cached;
+    std::vector<float> sociability_cached;
+    std::vector<float> dom_drive_cached;
+    std::vector<float> pack_coord_cached;
+    std::vector<Vec3> cached_prop_force_local;
+    std::vector<Vec3> cached_prop_torque_local;
+    std::vector<float> cached_prop_burn;
 
     // 3D articulated morphology, physiology traits, Plastic CTRNN brain, actuators & latch state
     std::vector<BodyBlueprint> blueprint;
@@ -235,6 +284,9 @@ public:
 private:
     friend struct WorldPersistenceAccess;
     void copy_dense_entry(uint32_t dst, uint32_t src) noexcept;
+    [[nodiscard]] uint32_t hash_entity_id(uint64_t entity_id) const noexcept;
+    void id_hash_insert(uint64_t entity_id, uint32_t slot) noexcept;
+    void id_hash_erase(uint64_t entity_id) noexcept;
 
     uint32_t capacity_ = 0;
     uint32_t count_ = 0;
@@ -245,6 +297,11 @@ private:
     std::vector<uint32_t> slot_generation_;
     std::vector<uint32_t> free_slots_;
     uint32_t free_top_ = 0;
+
+    // Zero-tombstone open-addressed hash table mapping entity_id -> EntityHandle::slot in O(1).
+    uint32_t id_hash_mask_ = 0;
+    std::vector<uint64_t> id_hash_keys_;
+    std::vector<uint32_t> id_hash_slots_;
 };
 
 } // namespace cc

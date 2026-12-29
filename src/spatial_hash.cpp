@@ -1,6 +1,8 @@
 #include "cc/spatial_hash.hpp"
+#include "cc/thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace cc {
@@ -29,11 +31,14 @@ void SpatialHashGrid::init(
     const uint32_t num_cells = static_cast<uint32_t>(cols_) * static_cast<uint32_t>(rows_);
     cell_counts_.assign(num_cells, 0U);
     cell_offsets_.assign(num_cells + 1U, 0U);
-    cell_cursor_.assign(num_cells, 0U);
     entity_cell_.assign(max_entities_, 0U);
+    entity_slot_in_cell_.assign(max_entities_, 0U);
     sorted_indices_.assign(max_entities_, 0U);
+    active_cells_.assign(std::min(max_entities_, num_cells) + 1U, 0U);
+    worker_max_radii_.assign(128U, 0.0f);
 
     indexed_count_ = 0;
+    active_cell_count_ = 0;
     max_entity_radius_ = 0.0f;
 }
 
@@ -48,38 +53,136 @@ uint32_t SpatialHashGrid::cell_index_for(float px, float py) const noexcept {
     return static_cast<uint32_t>(cy) * static_cast<uint32_t>(cols_) + static_cast<uint32_t>(cx);
 }
 
-void SpatialHashGrid::rebuild(const float* xs, const float* ys, const float* radii, uint32_t count) noexcept {
+void SpatialHashGrid::rebuild(
+    const float* xs,
+    const float* ys,
+    const float* radii,
+    uint32_t count,
+    ThreadPool* pool,
+    bool deterministic_order
+) noexcept {
     const uint32_t num_cells = static_cast<uint32_t>(cols_) * static_cast<uint32_t>(rows_);
     indexed_count_ = (xs != nullptr && ys != nullptr) ? std::min(count, max_entities_) : 0U;
     max_entity_radius_ = 0.0f;
 
-    std::fill(cell_counts_.begin(), cell_counts_.end(), 0U);
+    // Sparse reset: clear only previously non-empty cells in O(prev_active) instead of O(num_cells).
+    if (pool != nullptr && pool->thread_count() > 1U && active_cell_count_ >= 4096U) {
+        pool->parallel_for(0, active_cell_count_, 1024U, [&](size_t beg, size_t end) {
+            for (size_t k = beg; k < end; ++k) {
+                cell_counts_[active_cells_[k]] = 0U;
+            }
+        });
+    } else {
+        for (uint32_t k = 0; k < active_cell_count_; ++k) {
+            cell_counts_[active_cells_[k]] = 0U;
+        }
+    }
+    active_cell_count_ = 0U;
 
     if (indexed_count_ == 0U || num_cells == 0U) {
-        std::fill(cell_offsets_.begin(), cell_offsets_.end(), 0U);
         return;
     }
 
+    if (pool != nullptr && pool->thread_count() > 1U && indexed_count_ >= 1024U) {
+        const uint32_t n_threads = std::min<uint32_t>(
+            pool->thread_count(),
+            static_cast<uint32_t>(worker_max_radii_.size())
+        );
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            worker_max_radii_[t] = 0.0f;
+        }
+
+        std::atomic<uint32_t> active_cnt{0U};
+
+        // Pass 1: Parallel cell assignment, atomic intra-cell slot claim, and sparse active-cell discovery.
+        pool->parallel_for_indexed(0, indexed_count_, 512U, [&](uint32_t slot_idx, size_t beg, size_t end) {
+            float local_max_r = 0.0f;
+            for (size_t iu = beg; iu < end; ++iu) {
+                const uint32_t i = static_cast<uint32_t>(iu);
+                const uint32_t c = cell_index_for(xs[i], ys[i]);
+                entity_cell_[i] = c;
+                const uint32_t pos_in_cell =
+                    std::atomic_ref<uint32_t>(cell_counts_[c]).fetch_add(1U, std::memory_order_relaxed);
+                entity_slot_in_cell_[i] = pos_in_cell;
+                if (pos_in_cell == 0U) {
+                    const uint32_t ac = active_cnt.fetch_add(1U, std::memory_order_relaxed);
+                    active_cells_[ac] = c;
+                }
+                if (radii != nullptr && std::isfinite(radii[i]) && radii[i] > local_max_r) {
+                    local_max_r = radii[i];
+                }
+            }
+            if (slot_idx < n_threads && local_max_r > worker_max_radii_[slot_idx]) {
+                worker_max_radii_[slot_idx] = local_max_r;
+            }
+        });
+
+        active_cell_count_ = active_cnt.load(std::memory_order_relaxed);
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            if (worker_max_radii_[t] > max_entity_radius_) {
+                max_entity_radius_ = worker_max_radii_[t];
+            }
+        }
+
+        // Prefix sum exclusively over non-empty cells (<= indexed_count_ entries even on large grids).
+        uint32_t running = 0U;
+        for (uint32_t k = 0; k < active_cell_count_; ++k) {
+            const uint32_t c = active_cells_[k];
+            cell_offsets_[c] = running;
+            running += cell_counts_[c];
+        }
+
+        // Pass 2: Parallel scatter into flat CSR sorted_indices_.
+        pool->parallel_for(0, indexed_count_, 512U, [&](size_t beg, size_t end) {
+            for (size_t iu = beg; iu < end; ++iu) {
+                const uint32_t i = static_cast<uint32_t>(iu);
+                const uint32_t c = entity_cell_[i];
+                sorted_indices_[cell_offsets_[c] + entity_slot_in_cell_[i]] = i;
+            }
+        });
+
+        // Optional canonical intra-cell ascending sort for StrictBitwise parity.
+        if (deterministic_order) {
+            pool->parallel_for(0, active_cell_count_, 256U, [&](size_t beg, size_t end) {
+                for (size_t k = beg; k < end; ++k) {
+                    const uint32_t c = active_cells_[k];
+                    const uint32_t cnt = cell_counts_[c];
+                    if (cnt > 1U) {
+                        uint32_t* ptr = sorted_indices_.data() + cell_offsets_[c];
+                        std::sort(ptr, ptr + cnt);
+                    }
+                }
+            });
+        }
+        return;
+    }
+
+    // Fast sparse serial path for small entity counts or single-threaded mode.
+    uint32_t ac = 0U;
     for (uint32_t i = 0; i < indexed_count_; ++i) {
         const uint32_t c = cell_index_for(xs[i], ys[i]);
         entity_cell_[i] = c;
-        ++cell_counts_[c];
+        const uint32_t prev = cell_counts_[c]++;
+        entity_slot_in_cell_[i] = prev;
+        if (prev == 0U) {
+            active_cells_[ac++] = c;
+        }
         if (radii != nullptr && std::isfinite(radii[i]) && radii[i] > max_entity_radius_) {
             max_entity_radius_ = radii[i];
         }
     }
+    active_cell_count_ = ac;
 
     uint32_t running = 0U;
-    for (uint32_t c = 0; c < num_cells; ++c) {
+    for (uint32_t k = 0; k < active_cell_count_; ++k) {
+        const uint32_t c = active_cells_[k];
         cell_offsets_[c] = running;
-        cell_cursor_[c] = running;
         running += cell_counts_[c];
     }
-    cell_offsets_[num_cells] = running;
 
     for (uint32_t i = 0; i < indexed_count_; ++i) {
         const uint32_t c = entity_cell_[i];
-        sorted_indices_[cell_cursor_[c]++] = i;
+        sorted_indices_[cell_offsets_[c] + entity_slot_in_cell_[i]] = i;
     }
 }
 

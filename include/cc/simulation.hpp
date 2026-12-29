@@ -13,6 +13,7 @@
 #include "cc/types.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -158,8 +159,10 @@ struct PendingBirth {
 //            commit & soft abiogenesis floor.
 class Simulation {
 public:
-    static constexpr uint32_t kMaxContactsPerEntity = 24;
-    static constexpr uint32_t kMaxContactsPerPair = 4;
+    static constexpr uint32_t kMaxContactsPerEntity = 8;
+    static constexpr uint32_t kMaxContactsPerPair = 2;
+    static constexpr uint32_t kMaxContactTileDim = 256;
+    static constexpr uint32_t kMaxContactTiles = kMaxContactTileDim * kMaxContactTileDim;
 
     explicit Simulation(const WorldConfig& config);
 
@@ -178,6 +181,10 @@ public:
 
     // Non-mutating debug evaluation of entity `dense_idx`'s Plastic CTRNN brain for live inspection.
     bool evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState& out) const noexcept;
+
+    // Optional UI hint promoting the currently inspected entity to full 60 Hz Tier-0 Sim-LOD.
+    void set_inspected_entity_id(uint64_t entity_id) noexcept { inspected_entity_id_ = entity_id; }
+    [[nodiscard]] uint64_t inspected_entity_id() const noexcept { return inspected_entity_id_; }
 
     // Interactive inspection & God-mode sandbox helpers (caller invokes between steps).
     [[nodiscard]] uint32_t find_dense_by_id(uint64_t entity_id) const noexcept;
@@ -205,6 +212,7 @@ public:
     [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
     [[nodiscard]] uint64_t tick() const noexcept { return tick_; }
     [[nodiscard]] uint32_t thread_count() const noexcept { return thread_pool_.thread_count(); }
+    [[nodiscard]] ThreadPool& thread_pool() const noexcept { return thread_pool_; }
 
     [[nodiscard]] const EntityPool& entities() const noexcept { return pool_; }
     [[nodiscard]] EntityPool& entities_mut() noexcept { return pool_; }
@@ -267,6 +275,28 @@ private:
     ) const noexcept;
     void phase1_parallel_compute();
     void phase2_ordered_commit();
+    void phase2_fast_parallel_commit();
+    void resolve_contact_pair_fast(
+        uint32_t i,
+        const CellContact* slots,
+        uint32_t k,
+        uint32_t group_end,
+        uint32_t count,
+        uint32_t worker_slot,
+        std::atomic<uint32_t>& reserved_pop,
+        uint64_t& local_contests
+    ) noexcept;
+    void apply_cell_combat_fast(
+        uint32_t attacker,
+        uint8_t att_cell,
+        uint32_t defender,
+        uint8_t def_cell,
+        float nx_att_to_def,
+        float ny_att_to_def,
+        float nz_att_to_def,
+        float closing_speed,
+        float dt
+    ) noexcept;
     void run_abiogenesis_floor();
 
     [[nodiscard]] float compute_entity_dominance(uint32_t dense_idx) const noexcept;
@@ -294,7 +324,7 @@ private:
     ) noexcept;
 
     WorldConfig config_;
-    ThreadPool thread_pool_;
+    mutable ThreadPool thread_pool_;
     EntityPool pool_;
     SpatialHashGrid spatial_hash_;
     FieldGrid fields_;
@@ -322,6 +352,19 @@ private:
     std::vector<uint8_t> social_group_has_male_;
     std::vector<uint8_t> sparred_this_tick_;
     std::vector<uint8_t> pack_hit_this_tick_;
+
+    // Unlocked FastParallel Phase-2 pre-allocated tile, TLS birth, and mailbox buffers.
+    std::vector<std::vector<PendingBirth>> tls_pending_births_;
+    std::vector<uint32_t> contact_tile_heads_;
+    std::vector<uint32_t> contact_entity_next_;
+    std::array<std::vector<uint32_t>, 4> active_tiles_by_color_{};
+    std::vector<uint32_t> alert_attacker_dense_;
+    std::vector<uint32_t> active_host_latches_;
+    std::vector<uint32_t> active_juveniles_;
+    std::vector<uint8_t> social_near_my_group_;
+    std::vector<uint32_t> social_best_join_gid_;
+    std::vector<uint32_t> social_best_solo_;
+    uint64_t inspected_entity_id_ = 0;
 
     uint64_t tick_ = 0;
     uint64_t total_spawns_ = 0;

@@ -193,7 +193,7 @@ void test_hebbian_taste_aversion_learning() {
         }
     }
     CC_CHECK(red_to_hunt_idx < hunter.synapse_count);
-    const float w_initial = st.live_weights[red_to_hunt_idx];
+    const float w_initial = st.live_weight(red_to_hunt_idx);
 
     // Simulate venomous encounter: toxin climbs & HP drops over 25 ticks while seeing bright red!
     for (int t = 0; t < 25; ++t) {
@@ -204,12 +204,12 @@ void test_hebbian_taste_aversion_learning() {
         cc::step_brain(hunter, red_sensors, dctx, 1.0f / 30.0f, st, out_before, nullptr, true);
     }
 
-    const float w_after_venom = st.live_weights[red_to_hunt_idx];
+    const float w_after_venom = st.live_weight(red_to_hunt_idx);
     CC_CHECK(w_after_venom < w_initial - 1.5f); // Strongly learned negative weight!
     CC_CHECK(cc::compute_brain_plasticity_delta(hunter, st) > 0.25f);
     for (uint32_t s = 0; s < hunter.synapse_count; ++s) {
-        CC_CHECK(std::isfinite(st.live_weights[s]));
-        CC_CHECK(std::abs(st.live_weights[s]) <= cc::kBrainLiveWeightMax + 1e-4f);
+        CC_CHECK(std::isfinite(st.live_weight(s)));
+        CC_CHECK(std::abs(st.live_weight(s)) <= cc::kBrainLiveWeightMax + 1e-4f);
     }
 
     // Recover health/toxin cleanly (reset hidden moods to 0, keep learned live_weights!)
@@ -719,8 +719,8 @@ void test_inactive_hidden_plasticity_and_toxin_recovery() {
 
         cc::BrainRuntimeState st{};
         cc::init_brain_runtime(st, bg, 0.5f, 1.0f, 0.0f);
-        const float w0_before = st.live_weights[0];
-        const float w1_before = st.live_weights[1];
+        const float w0_before = st.live_weight(0);
+        const float w1_before = st.live_weight(1);
 
         std::array<float, cc::kBrainSensorCount> s{};
         s[cc::S_THREAT_R] = 1.0f;
@@ -731,8 +731,8 @@ void test_inactive_hidden_plasticity_and_toxin_recovery() {
         std::array<float, cc::kBrainOutputCount> out{};
         cc::step_brain(bg, s, dctx, 1.0f / 30.0f, st, out, nullptr, true);
 
-        CC_CHECK_EQ(st.live_weights[0], w0_before);
-        CC_CHECK_EQ(st.live_weights[1], w1_before);
+        CC_CHECK_EQ(st.live_weight(0), w0_before);
+        CC_CHECK_EQ(st.live_weight(1), w1_before);
         CC_CHECK_NEAR(cc::compute_brain_plasticity_delta(bg, st), 0.0f, 1e-6f);
     }
 
@@ -750,7 +750,7 @@ void test_inactive_hidden_plasticity_and_toxin_recovery() {
             }
         }
         CC_CHECK(green_idx < hunter.synapse_count);
-        const float w_green_0 = st.live_weights[green_idx];
+        const float w_green_0 = st.live_weight(green_idx);
 
         std::array<float, cc::kBrainSensorCount> green_s{};
         green_s[cc::S_ENERGY] = 0.70f;
@@ -770,7 +770,7 @@ void test_inactive_hidden_plasticity_and_toxin_recovery() {
             cc::step_brain(hunter, green_s, dctx, 1.0f / 30.0f, st, out, nullptr, true);
         }
         // Weight on green must stay close to baseline (neither punished by static tox_now nor rewarded by decay!)
-        CC_CHECK_NEAR(st.live_weights[green_idx], w_green_0, 0.05f);
+        CC_CHECK_NEAR(st.live_weight(green_idx), w_green_0, 0.05f);
     }
 }
 
@@ -868,16 +868,16 @@ void test_end_to_end_physics_combat_taste_aversion_and_max_capacity() {
             if (sy.src == cc::S_THREAT_R && sy.dst == cc::H1) red_h1_idx = s;
         }
         CC_CHECK(red_h0_idx < cc::kMaxBrainSynapses && red_h1_idx < cc::kMaxBrainSynapses);
-        const float w_h0_init = sim.entities().brain_state[ip0].live_weights[red_h0_idx];
-        const float w_h1_init = sim.entities().brain_state[ip0].live_weights[red_h1_idx];
+        const float w_h0_init = sim.entities().brain_state[ip0].live_weight(red_h0_idx);
+        const float w_h1_init = sim.entities().brain_state[ip0].live_weight(red_h1_idx);
 
         sim.step_n(20);
 
         const uint32_t ip1 = sim.entities().resolve_dense(h_pred);
         CC_CHECK(ip1 != cc::EntityHandle::kInvalidSlot);
         CC_CHECK(sim.entities().toxin_load[ip1] > 0.1f);
-        const float w_h0_after = sim.entities().brain_state[ip1].live_weights[red_h0_idx];
-        const float w_h1_after = sim.entities().brain_state[ip1].live_weights[red_h1_idx];
+        const float w_h0_after = sim.entities().brain_state[ip1].live_weight(red_h0_idx);
+        const float w_h1_after = sim.entities().brain_state[ip1].live_weight(red_h1_idx);
         CC_CHECK(w_h0_after < w_h0_init - 0.05f); // Learned to suppress hunting bright red!
         CC_CHECK(w_h1_after > w_h1_init + 0.05f); // Learned to excite aversion on bright red!
 
@@ -887,8 +887,8 @@ void test_end_to_end_physics_combat_taste_aversion_and_max_capacity() {
         auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
         CC_CHECK(loaded != nullptr);
         const uint32_t ip_load = loaded->entities().resolve_dense(h_pred);
-        CC_CHECK_EQ(loaded->entities().brain_state[ip_load].live_weights[red_h0_idx], w_h0_after);
-        CC_CHECK_EQ(loaded->entities().brain_state[ip_load].live_weights[red_h1_idx], w_h1_after);
+        CC_CHECK_EQ(loaded->entities().brain_state[ip_load].live_weight(red_h0_idx), w_h0_after);
+        CC_CHECK_EQ(loaded->entities().brain_state[ip_load].live_weight(red_h1_idx), w_h1_after);
     }
 
     // Part B: Exact max-capacity BrainGenome (synapse_count == 192, active_hidden == 20)

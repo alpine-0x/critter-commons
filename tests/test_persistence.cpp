@@ -106,6 +106,7 @@ void test_world_roundtrip_and_bitwise_continuation() {
         cfg.spatial_cell_size = 32.0f;
         cfg.topology = topo;
         cfg.seed = topo == cc::Topology::Toroidal ? 98765ULL : 56789ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 4;
         cfg.max_entities = 1024;
         cfg.initial_entities = 180;
@@ -170,6 +171,7 @@ void test_world_roundtrip_and_bitwise_continuation() {
         cfg.spatial_cell_size = 33.0f;
         cfg.topology = cc::Topology::Toroidal;
         cfg.seed = 77777ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 2;
         cfg.max_entities = 256;
         cfg.initial_entities = 80;
@@ -212,6 +214,7 @@ void test_world_persistence_preserves_handles_latches_and_empty_world() {
         cfg.grid_height = 16;
         cfg.max_entities = 64;
         cfg.initial_entities = 0;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 2;
         cc::Simulation empty_sim(cfg);
         empty_sim.step_n(10);
@@ -238,6 +241,7 @@ void test_world_persistence_preserves_handles_latches_and_empty_world() {
         cfg.rock_threshold = 2.0f;
         cfg.current_strength = 0.0f;
         cfg.flow_drag = 0.0f;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 1;
         cc::Simulation sim(cfg);
 
@@ -300,6 +304,7 @@ void test_world_persistence_preserves_handles_latches_and_empty_world() {
         cfg.grid_width = 32;
         cfg.grid_height = 32;
         cfg.initial_entities = 12;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 1;
         cc::Simulation sim(cfg);
         sim.step_n(5);
@@ -545,20 +550,56 @@ void test_corrupt_and_adversarial_inputs_rejected() {
 }
 
 void test_persistence_v2_3d_fields_config_and_sculpt_continuation() {
-    CC_CHECK_EQ(cc::kGenomeFormatVersion, 1U);
-    CC_CHECK_EQ(cc::kWorldFormatVersion, 1U);
+    CC_CHECK_EQ(cc::kGenomeFormatVersion, 3U);
+    CC_CHECK_EQ(cc::kWorldFormatVersion, 3U);
 
     // Reject unsupported format version headers for .ccgenome.
     {
         cc::GenomeFileData gd{};
-        gd.name = "v1_check";
+        gd.name = "v3_check";
         gd.genome = cc::make_archetype_genome(5);
         auto gbytes = cc::serialize_genome(gd);
-        CC_CHECK_EQ(gbytes[4], 1U);
+        CC_CHECK_EQ(gbytes[4], 3U);
         gbytes[4] = 99U; // Forge invalid version header
         cc::GenomeFileData out{};
         std::string err;
         CC_CHECK(!cc::deserialize_genome(gbytes.data(), gbytes.size(), out, &err));
+    }
+
+    // Roundtrip FastParallel v3 scaling config fields + Q3.12 int16_t live_weights_q.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.initial_entities = 24;
+        cfg.max_entities = 64;
+        cfg.determinism_mode = cc::DeterminismMode::FastParallel;
+        cfg.perception_stride_ticks = 3;
+        cfg.field_step_interval_ticks = 5;
+        cfg.enable_sim_lod = false;
+        cfg.brain_cruise_stride_ticks = 3;
+        cfg.fk_cruise_stride_ticks = 3;
+        cfg.num_threads = 2;
+
+        cc::Simulation fast_sim(cfg);
+        fast_sim.step_n(12);
+        const uint64_t h_saved = fast_sim.compute_state_hash();
+        const auto bytes = cc::serialize_world(fast_sim);
+        CC_CHECK_EQ(bytes[4], 3U);
+        std::string err;
+        auto fast_loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(fast_loaded != nullptr);
+        if (fast_loaded) {
+            CC_CHECK(fast_loaded->config().determinism_mode == cc::DeterminismMode::FastParallel);
+            CC_CHECK_EQ(fast_loaded->config().perception_stride_ticks, 3U);
+            CC_CHECK_EQ(fast_loaded->config().field_step_interval_ticks, 5U);
+            CC_CHECK(!fast_loaded->config().enable_sim_lod);
+            CC_CHECK_EQ(fast_loaded->config().brain_cruise_stride_ticks, 3U);
+            CC_CHECK_EQ(fast_loaded->config().fk_cruise_stride_ticks, 3U);
+            CC_CHECK_EQ(fast_loaded->compute_state_hash(), h_saved);
+        }
     }
 
     // Roundtrip 3D multi-preset worlds with custom 3D physics params + live terrain sculpting.
@@ -589,6 +630,7 @@ void test_persistence_v2_3d_fields_config_and_sculpt_continuation() {
         cfg.oxygen_drain_rate = 0.11f;
         cfg.desiccation_rate = 0.06f;
         cfg.seed = 8080ULL + static_cast<uint64_t>(preset);
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 4;
         cfg.max_entities = 256;
         cfg.initial_entities = 64;
@@ -647,6 +689,7 @@ void test_persistence_v2_3d_fields_config_and_sculpt_continuation() {
         cfg.spatial_cell_size = 32.0f;
         cfg.topology = cc::Topology::Bounded;
         cfg.seed = 4242ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 2;
         cfg.max_entities = 64;
         cfg.initial_entities = 0;
@@ -706,6 +749,7 @@ void test_mutate_active_entity_near_neighbor_save_load_determinism() {
         cfg.spatial_cell_size = 32.0f;
         cfg.topology = cc::Topology::Bounded;
         cfg.seed = 9191ULL + static_cast<uint64_t>(mode) * 13ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 2;
         cfg.max_entities = 64;
         cfg.initial_entities = 0;
@@ -807,12 +851,12 @@ void test_mutate_active_entity_near_neighbor_save_load_determinism() {
             if (!body_live.is_segment_grown(k)) {
                 continue;
             }
-            CC_CHECK_EQ(body_load.poses[k].joint_pos.x, body_live.poses[k].joint_pos.x);
-            CC_CHECK_EQ(body_load.poses[k].joint_pos.y, body_live.poses[k].joint_pos.y);
-            CC_CHECK_EQ(body_load.poses[k].joint_pos.z, body_live.poses[k].joint_pos.z);
-            CC_CHECK_EQ(body_load.poses[k].tip_pos.x, body_live.poses[k].tip_pos.x);
-            CC_CHECK_EQ(body_load.poses[k].tip_pos.y, body_live.poses[k].tip_pos.y);
-            CC_CHECK_EQ(body_load.poses[k].tip_pos.z, body_live.poses[k].tip_pos.z);
+            CC_CHECK_EQ(body_load.poses[k].local_joint.x, body_live.poses[k].local_joint.x);
+            CC_CHECK_EQ(body_load.poses[k].local_joint.y, body_live.poses[k].local_joint.y);
+            CC_CHECK_EQ(body_load.poses[k].local_joint.z, body_live.poses[k].local_joint.z);
+            CC_CHECK_EQ(body_load.poses[k].local_tip.x, body_live.poses[k].local_tip.x);
+            CC_CHECK_EQ(body_load.poses[k].local_tip.y, body_live.poses[k].local_tip.y);
+            CC_CHECK_EQ(body_load.poses[k].local_tip.z, body_live.poses[k].local_tip.z);
             CC_CHECK_EQ(body_load.poses[k].local_orient.w, body_live.poses[k].local_orient.w);
             CC_CHECK_EQ(body_load.poses[k].local_orient.x, body_live.poses[k].local_orient.x);
             CC_CHECK_EQ(body_load.poses[k].local_orient.y, body_live.poses[k].local_orient.y);
@@ -854,6 +898,7 @@ void test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persist
         cfg.spatial_cell_size = 32.0f;
         cfg.topology = cc::Topology::Bounded;
         cfg.seed = 6161ULL + static_cast<uint64_t>(mode);
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 2;
         cfg.max_entities = 32;
         cfg.initial_entities = 0;
@@ -961,6 +1006,7 @@ void test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persist
         cfg.spatial_cell_size = 32.0f;
         cfg.topology = cc::Topology::Bounded;
         cfg.seed = 7272ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 1;
         cfg.max_entities = 16;
         cfg.initial_entities = 0;
@@ -1012,6 +1058,7 @@ void test_deserialize_world_thread_override_determinism() {
     cfg.map_preset = cc::MapPreset::RiverDelta;
     cfg.start_origin = cc::StartOrigin::MultiHabitat;
     cfg.seed = 9191ULL;
+    cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
     cfg.num_threads = 4;
     cfg.initial_entities = 60;
     cfg.max_entities = 256;

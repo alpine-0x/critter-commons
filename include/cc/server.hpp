@@ -62,6 +62,8 @@ private:
         std::shared_ptr<FrameSnapshot> frame;    // Non-null when frame updated
         std::vector<uint8_t> field_bytes;        // Non-empty when field snapshot refreshed
         uint8_t field_mask = 0;
+        std::vector<std::vector<uint8_t>> terrain_patches; // Localized sculpt sub-rect patches
+        std::vector<std::pair<uint64_t, uint64_t>> selected_updates; // (client_id, entity_id)
         std::string analytics_json;
         std::string phylogeny_json;
         std::vector<DirectMsg> direct_msgs;

@@ -74,6 +74,17 @@ void EntityPool::init(uint32_t capacity) {
     color_g.assign(capacity, 0.0f);
     color_b.assign(capacity, 0.0f);
 
+    organ_mask.assign(capacity, 1U);
+    sim_lod_tier.assign(capacity, 0U);
+    core_rz_cached.assign(capacity, 1.0f);
+    diet_cached.assign(capacity, 0.0f);
+    sociability_cached.assign(capacity, 0.35f);
+    dom_drive_cached.assign(capacity, 0.35f);
+    pack_coord_cached.assign(capacity, 0.30f);
+    cached_prop_force_local.assign(capacity, Vec3{});
+    cached_prop_torque_local.assign(capacity, Vec3{});
+    cached_prop_burn.assign(capacity, 0.0f);
+
     blueprint.assign(capacity, BodyBlueprint{});
     body.assign(capacity, BodyState{});
     traits.assign(capacity, PhysiologyTraits{});
@@ -160,6 +171,21 @@ void EntityPool::init(uint32_t capacity) {
         free_slots_[i] = capacity - 1U - i;
     }
     free_top_ = capacity;
+
+    if (capacity == 0U) {
+        id_hash_mask_ = 0U;
+        id_hash_keys_.clear();
+        id_hash_slots_.clear();
+    } else {
+        uint32_t table_sz = 16U;
+        const uint64_t min_sz = static_cast<uint64_t>(capacity) * 2ULL;
+        while (static_cast<uint64_t>(table_sz) < min_sz && table_sz < (1U << 30U)) {
+            table_sz <<= 1U;
+        }
+        id_hash_mask_ = table_sz - 1U;
+        id_hash_keys_.assign(table_sz, 0ULL);
+        id_hash_slots_.assign(table_sz, EntityHandle::kInvalidSlot);
+    }
 }
 
 void EntityPool::clear() noexcept {
@@ -178,6 +204,128 @@ void EntityPool::clear() noexcept {
         free_slots_[i] = capacity_ - 1U - i;
     }
     free_top_ = capacity_;
+    if (!id_hash_keys_.empty()) {
+        std::fill(id_hash_keys_.begin(), id_hash_keys_.end(), 0ULL);
+        std::fill(id_hash_slots_.begin(), id_hash_slots_.end(), EntityHandle::kInvalidSlot);
+    }
+}
+
+uint32_t EntityPool::hash_entity_id(uint64_t entity_id) const noexcept {
+    uint64_t h = entity_id * 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27U);
+    return static_cast<uint32_t>(h) & id_hash_mask_;
+}
+
+void EntityPool::id_hash_insert(uint64_t entity_id, uint32_t slot) noexcept {
+    if (entity_id == 0ULL || id_hash_keys_.empty()) {
+        return;
+    }
+    uint32_t pos = hash_entity_id(entity_id);
+    for (uint32_t step = 0; step <= id_hash_mask_; ++step) {
+        const uint64_t k = id_hash_keys_[pos];
+        if (k == 0ULL || k == entity_id) {
+            id_hash_keys_[pos] = entity_id;
+            id_hash_slots_[pos] = slot;
+            return;
+        }
+        pos = (pos + 1U) & id_hash_mask_;
+    }
+}
+
+void EntityPool::id_hash_erase(uint64_t entity_id) noexcept {
+    if (entity_id == 0ULL || id_hash_keys_.empty()) {
+        return;
+    }
+    uint32_t i = hash_entity_id(entity_id);
+    for (uint32_t step = 0; step <= id_hash_mask_; ++step) {
+        const uint64_t k = id_hash_keys_[i];
+        if (k == 0ULL) {
+            return;
+        }
+        if (k == entity_id) {
+            break;
+        }
+        i = (i + 1U) & id_hash_mask_;
+    }
+    if (id_hash_keys_[i] != entity_id) {
+        return;
+    }
+
+    uint32_t j = i;
+    for (;;) {
+        j = (j + 1U) & id_hash_mask_;
+        const uint64_t kj = id_hash_keys_[j];
+        if (kj == 0ULL) {
+            id_hash_keys_[i] = 0ULL;
+            id_hash_slots_[i] = EntityHandle::kInvalidSlot;
+            return;
+        }
+        const uint32_t r = hash_entity_id(kj);
+        const bool cyclic_in_i_j = (i <= j) ? (r > i && r <= j) : (r > i || r <= j);
+        if (!cyclic_in_i_j) {
+            id_hash_keys_[i] = kj;
+            id_hash_slots_[i] = id_hash_slots_[j];
+            i = j;
+        }
+    }
+}
+
+uint32_t EntityPool::find_dense_by_id(uint64_t entity_id) const noexcept {
+    if (entity_id == 0ULL || count_ == 0U) {
+        return EntityHandle::kInvalidSlot;
+    }
+    if (!id_hash_keys_.empty()) {
+        uint32_t pos = hash_entity_id(entity_id);
+        for (uint32_t step = 0; step <= id_hash_mask_; ++step) {
+            const uint64_t k = id_hash_keys_[pos];
+            if (k == 0ULL) {
+                return EntityHandle::kInvalidSlot;
+            }
+            if (k == entity_id) {
+                const uint32_t slot = id_hash_slots_[pos];
+                return (slot < capacity_) ? slot_to_dense_[slot] : EntityHandle::kInvalidSlot;
+            }
+            pos = (pos + 1U) & id_hash_mask_;
+        }
+        return EntityHandle::kInvalidSlot;
+    }
+    for (uint32_t i = 0; i < count_; ++i) {
+        if (id[i] == entity_id) {
+            return i;
+        }
+    }
+    return EntityHandle::kInvalidSlot;
+}
+
+void EntityPool::sync_trait_scalars(uint32_t idx) noexcept {
+    if (idx >= count_) {
+        return;
+    }
+    const PhysiologyTraits& tr = traits[idx];
+    diet_cached[idx] = tr.diet;
+    sociability_cached[idx] = tr.sociability;
+    dom_drive_cached[idx] = tr.dominance_drive;
+    pack_coord_cached[idx] = tr.pack_coordination;
+}
+
+void EntityPool::rebuild_derived_caches() noexcept {
+    if (!id_hash_keys_.empty()) {
+        std::fill(id_hash_keys_.begin(), id_hash_keys_.end(), 0ULL);
+        std::fill(id_hash_slots_.begin(), id_hash_slots_.end(), EntityHandle::kInvalidSlot);
+    }
+    for (uint32_t i = 0; i < count_; ++i) {
+        if (dense_to_slot_[i] < capacity_) {
+            id_hash_insert(id[i], dense_to_slot_[i]);
+        }
+        organ_mask[i] = pack_organ_mask(body[i].type_counts);
+        core_rz_cached[i] = std::max(0.5f, blueprint[i].segments[0].radius_y);
+        sync_trait_scalars(i);
+        sim_lod_tier[i] = 0U;
+        cached_prop_force_local[i] = Vec3{};
+        cached_prop_torque_local[i] = Vec3{};
+        cached_prop_burn[i] = 0.0f;
+    }
 }
 
 void EntityPool::sync_body_scalars(uint32_t idx) noexcept {
@@ -205,6 +353,8 @@ void EntityPool::sync_body_scalars(uint32_t idx) noexcept {
     energy[idx] = sanitize_clamp(energy[idx], 0.0f, safe_max_e, 0.0f);
     max_hp[idx] = safe_max_hp;
     hp[idx] = sanitize_clamp(b.total_hp, 0.0f, safe_max_hp, 0.0f);
+    organ_mask[idx] = pack_organ_mask(b.type_counts);
+    core_rz_cached[idx] = std::max(0.5f, blueprint[idx].segments[0].radius_y);
 }
 
 EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
@@ -219,6 +369,7 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     slot_to_dense_[slot] = idx;
 
     id[idx] = next_id_++;
+    id_hash_insert(id[idx], slot);
     parent_id[idx] = desc.parent_id;
     species_id[idx] = desc.species_id;
     generation[idx] = desc.generation;
@@ -314,7 +465,15 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
         max_hp[idx] = safe_max_hp;
         hp[idx] = safe_hp;
         biomass[idx] = sanitize_min(desc.biomass, 0.0f);
+        organ_mask[idx] = pack_organ_mask(b.type_counts);
+        core_rz_cached[idx] = std::max(0.5f, single.segments[0].radius_y);
     }
+
+    sync_trait_scalars(idx);
+    sim_lod_tier[idx] = 0U;
+    cached_prop_force_local[idx] = Vec3{};
+    cached_prop_torque_local[idx] = Vec3{};
+    cached_prop_burn[idx] = 0.0f;
 
     toxin_load[idx] = 0.0f;
     oxygen[idx] = sanitize_clamp(desc.oxygen, 0.0f, 1.0f, 1.0f);
@@ -431,8 +590,11 @@ bool EntityPool::despawn_dense(uint32_t dense_idx) noexcept {
         return false;
     }
 
+    const uint64_t removed_id = id[dense_idx];
     const uint32_t removed_slot = dense_to_slot_[dense_idx];
     const uint32_t last_idx = count_ - 1U;
+
+    id_hash_erase(removed_id);
 
     if (dense_idx != last_idx) {
         copy_dense_entry(dense_idx, last_idx);
@@ -520,6 +682,17 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     color_r[dst] = color_r[src];
     color_g[dst] = color_g[src];
     color_b[dst] = color_b[src];
+
+    organ_mask[dst] = organ_mask[src];
+    sim_lod_tier[dst] = sim_lod_tier[src];
+    core_rz_cached[dst] = core_rz_cached[src];
+    diet_cached[dst] = diet_cached[src];
+    sociability_cached[dst] = sociability_cached[src];
+    dom_drive_cached[dst] = dom_drive_cached[src];
+    pack_coord_cached[dst] = pack_coord_cached[src];
+    cached_prop_force_local[dst] = cached_prop_force_local[src];
+    cached_prop_torque_local[dst] = cached_prop_torque_local[src];
+    cached_prop_burn[dst] = cached_prop_burn[src];
 
     blueprint[dst] = blueprint[src];
     body[dst] = body[src];

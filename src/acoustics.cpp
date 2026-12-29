@@ -1,6 +1,7 @@
 #include "cc/acoustics.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 
@@ -21,8 +22,10 @@ namespace {
 void AcousticField::init(const WorldConfig& config) {
     capacity_ = kMaxAcousticEvents;
     count_ = 0U;
-    grid_w_ = std::max(1U, config.grid_width);
-    grid_h_ = std::max(1U, config.grid_height);
+    const uint32_t target_gw = static_cast<uint32_t>(std::max(1.0f, std::ceil(config.world_width / 128.0f)));
+    const uint32_t target_gh = static_cast<uint32_t>(std::max(1.0f, std::ceil(config.world_height / 128.0f)));
+    grid_w_ = std::clamp(target_gw, 1U, std::max(1U, config.grid_width));
+    grid_h_ = std::clamp(target_gh, 1U, std::max(1U, config.grid_height));
     cell_w_ = std::max(1e-3f, config.world_width / static_cast<float>(grid_w_));
     cell_h_ = std::max(1e-3f, config.world_height / static_cast<float>(grid_h_));
     inv_cell_w_ = 1.0f / cell_w_;
@@ -31,10 +34,13 @@ void AcousticField::init(const WorldConfig& config) {
     grid_dirty_ = false;
 
     const size_t total_cells = static_cast<size_t>(grid_w_) * static_cast<size_t>(grid_h_);
+    active_cell_count_ = 0U;
     events_.assign(capacity_, AcousticEvent{});
     cell_offsets_.assign(total_cells + 1U, 0U);
     cell_counts_.assign(total_cells, 0U);
-    cell_write_cursor_.assign(total_cells, 0U);
+    event_cell_.assign(capacity_, 0U);
+    event_slot_in_cell_.assign(capacity_, 0U);
+    active_cells_.assign(std::min<size_t>(capacity_, total_cells) + 1U, 0U);
     sorted_indices_.assign(capacity_, 0U);
 }
 
@@ -45,7 +51,8 @@ void AcousticField::clear() noexcept {
 }
 
 bool AcousticField::emit(const AcousticEvent& ev) noexcept {
-    if (count_ >= capacity_) {
+    std::atomic_ref<uint32_t> cnt_ref(count_);
+    if (cnt_ref.load(std::memory_order_relaxed) >= capacity_) {
         return false;
     }
     if (!std::isfinite(ev.x) || !std::isfinite(ev.y) || !std::isfinite(ev.z) ||
@@ -58,6 +65,12 @@ bool AcousticField::emit(const AcousticEvent& ev) noexcept {
         return false;
     }
 
+    const uint32_t idx = cnt_ref.fetch_add(1U, std::memory_order_relaxed);
+    if (idx >= capacity_) {
+        cnt_ref.store(capacity_, std::memory_order_relaxed);
+        return false;
+    }
+
     AcousticEvent clean = ev;
     clean.intensity = inten;
     clean.radius = rad;
@@ -67,11 +80,11 @@ bool AcousticField::emit(const AcousticEvent& ev) noexcept {
         clean.kind = SoundKind::Movement;
     }
 
-    events_[count_++] = clean;
-    if (rad > max_event_radius_) {
-        max_event_radius_ = rad;
-    }
-    grid_dirty_ = true;
+    events_[idx] = clean;
+    std::atomic_ref<float> max_r_ref(max_event_radius_);
+    float cur_r = max_r_ref.load(std::memory_order_relaxed);
+    while (rad > cur_r && !max_r_ref.compare_exchange_weak(cur_r, rad, std::memory_order_relaxed)) {}
+    std::atomic_ref<bool>(grid_dirty_).store(true, std::memory_order_relaxed);
     return true;
 }
 
@@ -105,34 +118,43 @@ void AcousticField::rebuild_spatial_grid(const WorldConfig& config) noexcept {
     if (total_cells == 0U) {
         return;
     }
-    std::fill(cell_counts_.begin(), cell_counts_.end(), 0U);
+    if (count_ > capacity_) {
+        count_ = capacity_;
+    }
+    for (uint32_t k = 0; k < active_cell_count_; ++k) {
+        cell_counts_[active_cells_[k]] = 0U;
+    }
+    active_cell_count_ = 0U;
     max_event_radius_ = 0.0f;
 
+    uint32_t ac = 0U;
     for (uint32_t i = 0; i < count_; ++i) {
         int gx = 0;
         int gy = 0;
         world_to_cell(events_[i].x, events_[i].y, config, gx, gy);
         const uint32_t cid = static_cast<uint32_t>(gy) * grid_w_ + static_cast<uint32_t>(gx);
-        ++cell_counts_[cid];
+        event_cell_[i] = cid;
+        const uint32_t prev = cell_counts_[cid]++;
+        event_slot_in_cell_[i] = prev;
+        if (prev == 0U) {
+            active_cells_[ac++] = cid;
+        }
         if (events_[i].radius > max_event_radius_) {
             max_event_radius_ = events_[i].radius;
         }
     }
+    active_cell_count_ = ac;
 
     uint32_t offset = 0U;
-    for (size_t c = 0; c < total_cells; ++c) {
+    for (uint32_t k = 0; k < active_cell_count_; ++k) {
+        const uint32_t c = active_cells_[k];
         cell_offsets_[c] = offset;
-        cell_write_cursor_[c] = offset;
         offset += cell_counts_[c];
     }
-    cell_offsets_[total_cells] = offset;
 
     for (uint32_t i = 0; i < count_; ++i) {
-        int gx = 0;
-        int gy = 0;
-        world_to_cell(events_[i].x, events_[i].y, config, gx, gy);
-        const uint32_t cid = static_cast<uint32_t>(gy) * grid_w_ + static_cast<uint32_t>(gx);
-        sorted_indices_[cell_write_cursor_[cid]++] = i;
+        const uint32_t cid = event_cell_[i];
+        sorted_indices_[cell_offsets_[cid] + event_slot_in_cell_[i]] = i;
     }
     grid_dirty_ = false;
 }
@@ -185,8 +207,12 @@ AcousticSenseResult AcousticField::sense(
     for (int gy = y0; gy <= y1; ++gy) {
         for (int gx = x0; gx <= x1; ++gx) {
             const uint32_t cid = cell_index(gx, gy, topo);
+            const uint32_t cnt = cell_counts_[cid];
+            if (cnt == 0U) {
+                continue;
+            }
             const uint32_t begin = cell_offsets_[cid];
-            const uint32_t end = cell_offsets_[cid + 1U];
+            const uint32_t end = begin + cnt;
             for (uint32_t pos = begin; pos < end; ++pos) {
                 const uint32_t e_idx = sorted_indices_[pos];
                 if (e_idx >= count_) {

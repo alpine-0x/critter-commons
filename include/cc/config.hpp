@@ -9,6 +9,11 @@
 
 namespace cc {
 
+enum class DeterminismMode : uint8_t {
+    FastParallel = 0,  // Unlocked parallel 4-color Phase 2A + atomic Phase 2D (default)
+    StrictBitwise = 1, // Canonical dense-order Phase 2 commit (1..N thread bitwise identical)
+};
+
 struct WorldConfig {
     // Spatial dimensions
     float world_width = 2048.0f;
@@ -18,12 +23,18 @@ struct WorldConfig {
     float spatial_cell_size = 32.0f;
     Topology topology = Topology::Bounded;
 
-    // Simulation execution
+    // Simulation execution & Tier-2 scaling controls
     uint64_t seed = 42;
     float dt = 1.0f / 60.0f;
     uint32_t num_threads = 0; // 0 = auto (hardware_concurrency)
     uint32_t max_entities = 16384;
     uint32_t initial_entities = 800;
+    DeterminismMode determinism_mode = DeterminismMode::FastParallel;
+    uint32_t perception_stride_ticks = 4;    // Staggered 15 Hz unified vision/social/audio/micro scan
+    uint32_t field_step_interval_ticks = 4;  // 15 Hz conservative FieldGrid transport & biology
+    bool enable_sim_lod = true;              // Tier-2 activity-adaptive CTRNN & CPG limb sub-stepping
+    uint32_t brain_cruise_stride_ticks = 2;  // 30 Hz exact-exponential CTRNN step when free-cruising
+    uint32_t fk_cruise_stride_ticks = 2;     // 30 Hz cached body-frame CPG force evaluation when cruising
 
     // Terrain, 3D world & biome generation
     MapPreset map_preset = MapPreset::Archipelago;
@@ -146,11 +157,11 @@ struct WorldConfig {
         auto is_pos = [](float v) noexcept { return std::isfinite(v) && v > 0.0f; };
         auto is_nonneg = [](float v) noexcept { return std::isfinite(v) && v >= 0.0f; };
 
-        if (!is_pos(world_width)) {
-            return "world_width must be finite and > 0";
+        if (!is_pos(world_width) || world_width > 65536.0f) {
+            return "world_width must be finite and in (0, 65536]";
         }
-        if (!is_pos(world_height)) {
-            return "world_height must be finite and > 0";
+        if (!is_pos(world_height) || world_height > 65536.0f) {
+            return "world_height must be finite and in (0, 65536]";
         }
         if (grid_width < 4 || grid_height < 4) {
             return "grid_width and grid_height must be >= 4";
@@ -175,6 +186,15 @@ struct WorldConfig {
         }
         if (initial_entities > max_entities) {
             return "initial_entities cannot exceed max_entities";
+        }
+        if (static_cast<uint8_t>(determinism_mode) > static_cast<uint8_t>(DeterminismMode::StrictBitwise)) {
+            return "determinism_mode must be a valid DeterminismMode";
+        }
+        if (perception_stride_ticks == 0 || perception_stride_ticks > 16U ||
+            field_step_interval_ticks == 0 || field_step_interval_ticks > 16U ||
+            brain_cruise_stride_ticks == 0 || brain_cruise_stride_ticks > 8U ||
+            fk_cruise_stride_ticks == 0 || fk_cruise_stride_ticks > 8U) {
+            return "multi-rate stride parameters must be in valid positive ranges";
         }
         if (static_cast<uint8_t>(map_preset) > static_cast<uint8_t>(MapPreset::CanyonOasis)) {
             return "map_preset must be a valid MapPreset";
@@ -264,7 +284,7 @@ struct WorldConfig {
             !is_nonneg(aero_updraft_scale) ||
             !is_nonneg(wing_energy_cost) ||
             !is_nonneg(micro_eat_energy_scale) ||
-            max_micro_fauna > 65536U ||
+            max_micro_fauna > 524288U ||
             initial_micro_fauna > max_micro_fauna) {
             return "aerodynamics and micro-fauna parameters must be finite and valid";
         }

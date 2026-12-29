@@ -68,8 +68,12 @@ public:
         float p_phase
     ) noexcept;
 
-    // Rebuilds flat CSR spatial grid aligned to FieldGrid cells (O(N), zero alloc).
-    void rebuild_spatial_grid(const WorldConfig& config) noexcept;
+    // Rebuilds flat CSR spatial grid aligned to FieldGrid cells (O(active), zero alloc).
+    void rebuild_spatial_grid(
+        const WorldConfig& config,
+        ThreadPool* thread_pool = nullptr,
+        bool deterministic_order = true
+    ) noexcept;
 
     // Phase 1: parallel read-only steering computation into next_* scratch arrays.
     void phase1_parallel_compute(
@@ -79,11 +83,12 @@ public:
         ThreadPool* thread_pool
     ) noexcept;
 
-    // Phase 2: ordered deterministic integration, feeding, fission, and death/predation sweep.
+    // Phase 2: integration, feeding, fission, and death/predation sweep (parallel in FastParallel mode).
     void phase2_commit(
         FieldGrid& fields,
         const WorldConfig& config,
-        uint64_t tick
+        uint64_t tick,
+        ThreadPool* thread_pool = nullptr
     ) noexcept;
 
     // Read-only nearest edible micro-fauna query (safe to call from Phase 1A workers).
@@ -143,10 +148,13 @@ private:
     float inv_cell_w_ = 1.0f;
     float inv_cell_h_ = 1.0f;
 
-    // Flat CSR spatial index (pre-allocated in init()).
+    // Flat CSR spatial index with sparse active-cell tracking (pre-allocated in init()).
+    uint32_t active_cell_count_ = 0;
     std::vector<uint32_t> cell_offsets_;
     std::vector<uint32_t> cell_counts_;
-    std::vector<uint32_t> cell_write_cursor_;
+    std::vector<uint32_t> entity_cell_;
+    std::vector<uint32_t> entity_slot_in_cell_;
+    std::vector<uint32_t> active_cells_;
     std::vector<uint32_t> sorted_indices_;
 };
 

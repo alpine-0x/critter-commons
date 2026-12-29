@@ -1,6 +1,7 @@
 #include "cc/micro_fauna.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace cc {
@@ -19,8 +20,11 @@ constexpr uint64_t kMicroRngSalt = 0x4D4943524F53574DULL;
 void MicroFaunaPool::init(const WorldConfig& config) {
     capacity_ = config.enable_micro_fauna ? config.max_micro_fauna : 0U;
     count_ = 0U;
-    grid_w_ = std::max(1U, config.grid_width);
-    grid_h_ = std::max(1U, config.grid_height);
+    const float min_micro_cell = std::max(32.0f, config.spatial_cell_size);
+    const uint32_t cap_gw = std::max(256U, static_cast<uint32_t>(std::ceil(config.world_width / min_micro_cell)));
+    const uint32_t cap_gh = std::max(256U, static_cast<uint32_t>(std::ceil(config.world_height / min_micro_cell)));
+    grid_w_ = std::min(std::max(1U, config.grid_width), cap_gw);
+    grid_h_ = std::min(std::max(1U, config.grid_height), cap_gh);
     inv_cell_w_ = static_cast<float>(grid_w_) / std::max(config.world_width, 1e-4f);
     inv_cell_h_ = static_cast<float>(grid_h_) / std::max(config.world_height, 1e-4f);
 
@@ -44,16 +48,21 @@ void MicroFaunaPool::init(const WorldConfig& config) {
     eaten_flag.assign(capacity_, 0U);
 
     const size_t total_cells = static_cast<size_t>(grid_w_) * static_cast<size_t>(grid_h_);
+    active_cell_count_ = 0U;
     cell_offsets_.assign(total_cells + 1U, 0U);
     cell_counts_.assign(total_cells, 0U);
-    cell_write_cursor_.assign(total_cells, 0U);
+    entity_cell_.assign(capacity_, 0U);
+    entity_slot_in_cell_.assign(capacity_, 0U);
+    active_cells_.assign(std::min<size_t>(capacity_, total_cells) + 1U, 0U);
     sorted_indices_.assign(capacity_, 0U);
 }
 
 void MicroFaunaPool::clear() noexcept {
     count_ = 0U;
-    std::fill(cell_offsets_.begin(), cell_offsets_.end(), 0U);
-    std::fill(cell_counts_.begin(), cell_counts_.end(), 0U);
+    for (uint32_t k = 0; k < active_cell_count_; ++k) {
+        cell_counts_[active_cells_[k]] = 0U;
+    }
+    active_cell_count_ = 0U;
 }
 
 bool MicroFaunaPool::spawn(
@@ -178,37 +187,105 @@ void MicroFaunaPool::world_to_cell(float wx, float wy, const WorldConfig& config
     gy = std::clamp(static_cast<int>(std::floor(ny * inv_cell_h_)), 0, static_cast<int>(grid_h_) - 1);
 }
 
-void MicroFaunaPool::rebuild_spatial_grid(const WorldConfig& config) noexcept {
+void MicroFaunaPool::rebuild_spatial_grid(
+    const WorldConfig& config,
+    ThreadPool* thread_pool,
+    bool deterministic_order
+) noexcept {
     const size_t total_cells = static_cast<size_t>(grid_w_) * static_cast<size_t>(grid_h_);
-    std::fill(cell_counts_.begin(), cell_counts_.end(), 0U);
+    if (thread_pool != nullptr && thread_pool->thread_count() > 1U && active_cell_count_ >= 4096U) {
+        thread_pool->parallel_for(0, active_cell_count_, 1024U, [&](size_t beg, size_t end) {
+            for (size_t k = beg; k < end; ++k) {
+                cell_counts_[active_cells_[k]] = 0U;
+            }
+        });
+    } else {
+        for (uint32_t k = 0; k < active_cell_count_; ++k) {
+            cell_counts_[active_cells_[k]] = 0U;
+        }
+    }
+    active_cell_count_ = 0U;
+
     if (count_ == 0U || total_cells == 0U) {
-        std::fill(cell_offsets_.begin(), cell_offsets_.end(), 0U);
         return;
     }
 
+    if (thread_pool != nullptr && thread_pool->thread_count() > 1U && count_ >= 1024U) {
+        std::atomic<uint32_t> active_cnt{0U};
+        thread_pool->parallel_for(0, count_, 512U, [&](size_t beg, size_t end) {
+            for (size_t iu = beg; iu < end; ++iu) {
+                const uint32_t i = static_cast<uint32_t>(iu);
+                int gx = 0;
+                int gy = 0;
+                world_to_cell(x[i], y[i], config, gx, gy);
+                const uint32_t cidx = static_cast<uint32_t>(gy) * grid_w_ + static_cast<uint32_t>(gx);
+                entity_cell_[i] = cidx;
+                const uint32_t pos_in_cell =
+                    std::atomic_ref<uint32_t>(cell_counts_[cidx]).fetch_add(1U, std::memory_order_relaxed);
+                entity_slot_in_cell_[i] = pos_in_cell;
+                if (pos_in_cell == 0U) {
+                    const uint32_t ac = active_cnt.fetch_add(1U, std::memory_order_relaxed);
+                    active_cells_[ac] = cidx;
+                }
+            }
+        });
+        active_cell_count_ = active_cnt.load(std::memory_order_relaxed);
+
+        uint32_t running = 0U;
+        for (uint32_t k = 0; k < active_cell_count_; ++k) {
+            const uint32_t c = active_cells_[k];
+            cell_offsets_[c] = running;
+            running += cell_counts_[c];
+        }
+
+        thread_pool->parallel_for(0, count_, 512U, [&](size_t beg, size_t end) {
+            for (size_t iu = beg; iu < end; ++iu) {
+                const uint32_t i = static_cast<uint32_t>(iu);
+                const uint32_t c = entity_cell_[i];
+                sorted_indices_[cell_offsets_[c] + entity_slot_in_cell_[i]] = i;
+            }
+        });
+
+        if (deterministic_order) {
+            thread_pool->parallel_for(0, active_cell_count_, 256U, [&](size_t beg, size_t end) {
+                for (size_t k = beg; k < end; ++k) {
+                    const uint32_t c = active_cells_[k];
+                    const uint32_t cnt = cell_counts_[c];
+                    if (cnt > 1U) {
+                        uint32_t* ptr = sorted_indices_.data() + cell_offsets_[c];
+                        std::sort(ptr, ptr + cnt);
+                    }
+                }
+            });
+        }
+        return;
+    }
+
+    uint32_t ac = 0U;
     for (uint32_t i = 0; i < count_; ++i) {
         int gx = 0;
         int gy = 0;
         world_to_cell(x[i], y[i], config, gx, gy);
         const uint32_t cidx = static_cast<uint32_t>(gy) * grid_w_ + static_cast<uint32_t>(gx);
-        ++cell_counts_[cidx];
+        entity_cell_[i] = cidx;
+        const uint32_t prev = cell_counts_[cidx]++;
+        entity_slot_in_cell_[i] = prev;
+        if (prev == 0U) {
+            active_cells_[ac++] = cidx;
+        }
     }
+    active_cell_count_ = ac;
 
     uint32_t running = 0U;
-    for (size_t c = 0; c < total_cells; ++c) {
+    for (uint32_t k = 0; k < active_cell_count_; ++k) {
+        const uint32_t c = active_cells_[k];
         cell_offsets_[c] = running;
-        cell_write_cursor_[c] = running;
         running += cell_counts_[c];
     }
-    cell_offsets_[total_cells] = running;
 
     for (uint32_t i = 0; i < count_; ++i) {
-        int gx = 0;
-        int gy = 0;
-        world_to_cell(x[i], y[i], config, gx, gy);
-        const uint32_t cidx = static_cast<uint32_t>(gy) * grid_w_ + static_cast<uint32_t>(gx);
-        const uint32_t pos = cell_write_cursor_[cidx]++;
-        sorted_indices_[pos] = i;
+        const uint32_t c = entity_cell_[i];
+        sorted_indices_[cell_offsets_[c] + entity_slot_in_cell_[i]] = i;
     }
 }
 
@@ -278,8 +355,12 @@ void MicroFaunaPool::phase1_parallel_compute(
                             continue;
                         }
                         const uint32_t cidx = grid_cell_index(nx_c, ny_c, config.topology);
+                        const uint32_t c_cnt = cell_counts_[cidx];
+                        if (c_cnt == 0U) {
+                            continue;
+                        }
                         const uint32_t c_beg = cell_offsets_[cidx];
-                        const uint32_t c_end = cell_offsets_[cidx + 1U];
+                        const uint32_t c_end = c_beg + c_cnt;
                         for (uint32_t slot = c_beg; slot < c_end && nb_cnt < 6U; ++slot) {
                             const uint32_t j = sorted_indices_[slot];
                             if (j == i || guild[j] != static_cast<uint8_t>(MicroGuild::FlyingInsect)) {
@@ -448,7 +529,8 @@ void MicroFaunaPool::phase1_parallel_compute(
 void MicroFaunaPool::phase2_commit(
     FieldGrid& fields,
     const WorldConfig& config,
-    uint64_t tick
+    uint64_t tick,
+    ThreadPool* thread_pool
 ) noexcept {
     if (count_ == 0U || !config.enable_micro_fauna) {
         return;
@@ -460,6 +542,201 @@ void MicroFaunaPool::phase2_commit(
                               std::max(64.0f, 0.75f * fields.terrain_height_scale());
     const float margin = 2.0f;
     const uint32_t orig_count = count_;
+
+    const bool fast_par = (thread_pool != nullptr) &&
+                          (thread_pool->thread_count() > 1U) &&
+                          (config.determinism_mode == DeterminismMode::FastParallel) &&
+                          (orig_count >= 512U);
+
+    if (fast_par) {
+        struct PendingMicro {
+            MicroGuild g;
+            float cx, cy, cz, cyaw, bio, eng, cphase;
+        };
+        std::array<std::vector<PendingMicro>, 64> tls_births{};
+        thread_pool->parallel_for_indexed(0, orig_count, 256U, [&](uint32_t slot_idx, size_t beg, size_t end) {
+            auto& local_births = tls_births[std::min<uint32_t>(slot_idx, 63U)];
+            for (size_t iu = beg; iu < end; ++iu) {
+                const uint32_t i = static_cast<uint32_t>(iu);
+                if (std::atomic_ref<const uint8_t>(eaten_flag[i]).load(std::memory_order_relaxed) != 0U) {
+                    continue;
+                }
+                const MicroGuild g = static_cast<MicroGuild>(guild[i]);
+                vx[i] = next_vx[i];
+                vy[i] = next_vy[i];
+                vz[i] = next_vz[i];
+                yaw[i] = next_yaw[i];
+
+                float nx = x[i] + vx[i] * dt;
+                float ny = y[i] + vy[i] * dt;
+                float nz = z[i] + vz[i] * dt;
+
+                if (config.topology == Topology::Toroidal) {
+                    nx = wrap_coord(nx, config.world_width);
+                    ny = wrap_coord(ny, config.world_height);
+                } else {
+                    if (nx < margin) {
+                        nx = margin;
+                        vx[i] = std::abs(vx[i]);
+                        yaw[i] = wrap_angle(std::atan2(vy[i], vx[i]));
+                    } else if (nx > config.world_width - margin) {
+                        nx = config.world_width - margin;
+                        vx[i] = -std::abs(vx[i]);
+                        yaw[i] = wrap_angle(std::atan2(vy[i], vx[i]));
+                    }
+                    if (ny < margin) {
+                        ny = margin;
+                        vy[i] = std::abs(vy[i]);
+                        yaw[i] = wrap_angle(std::atan2(vy[i], vx[i]));
+                    } else if (ny > config.world_height - margin) {
+                        ny = config.world_height - margin;
+                        vy[i] = -std::abs(vy[i]);
+                        yaw[i] = wrap_angle(std::atan2(vy[i], vx[i]));
+                    }
+                }
+
+                const float terr_z = fields.sample_height(nx, ny);
+                const bool hit_rock = fields.is_rock_at(nx, ny) && (nz <= terr_z + kMicroRockBarrierHeight);
+                if (hit_rock) {
+                    nx = x[i];
+                    ny = y[i];
+                    vx[i] = -vx[i];
+                    vy[i] = -vy[i];
+                    yaw[i] = wrap_angle(yaw[i] + kPi * 0.75f);
+                }
+
+                const float final_terr = fields.sample_height(nx, ny);
+                const float wd = sea_z - final_terr;
+                if (g == MicroGuild::FlyingInsect) {
+                    const float floor_z = std::max(final_terr, sea_z) + 1.5f;
+                    const float ceil_z = std::min(max_world_z, std::max(final_terr, sea_z) + 42.0f);
+                    nz = std::clamp(nz, floor_z, ceil_z);
+                } else if (g == MicroGuild::GroundBeetle) {
+                    if (wd > 1.0f) {
+                        nx = x[i];
+                        ny = y[i];
+                        vx[i] = -vx[i];
+                        vy[i] = -vy[i];
+                        yaw[i] = wrap_angle(yaw[i] + kPi * 0.7f);
+                        nz = fields.sample_height(nx, ny) + 0.6f;
+                    } else {
+                        nz = final_terr + 0.6f;
+                    }
+                } else {
+                    if (wd < 1.5f) {
+                        nx = x[i];
+                        ny = y[i];
+                        vx[i] = -vx[i];
+                        vy[i] = -vy[i];
+                        yaw[i] = wrap_angle(yaw[i] + kPi * 0.7f);
+                        const float cur_terr = fields.sample_height(nx, ny);
+                        nz = std::clamp(z[i], cur_terr + 0.8f, std::max(cur_terr + 1.0f, sea_z - 0.8f));
+                    } else {
+                        nz = std::clamp(nz, final_terr + 0.8f, std::max(final_terr + 1.0f, sea_z - 0.8f));
+                    }
+                }
+
+                x[i] = nx;
+                y[i] = ny;
+                z[i] = nz;
+                age_ticks[i] += 1U;
+                phase[i] = wrap_angle(phase[i] + (g == MicroGuild::FlyingInsect ? 18.0f : 4.5f) * dt);
+
+                if (config.enable_ecology) {
+                    const float upkeep = (g == MicroGuild::FlyingInsect) ? 0.042f : 0.028f;
+                    energy[i] = std::max(0.0f, energy[i] - upkeep * dt);
+
+                    const float req = 0.012f * dt;
+                    if (g == MicroGuild::FlyingInsect) {
+                        if (wd <= 1.0f) {
+                            const float grazed = fields.atomic_graze_plant(nx, ny, req);
+                            if (grazed > 0.0f) {
+                                const float assim = grazed * 0.45f;
+                                const float miner = grazed - assim;
+                                biomass[i] += assim;
+                                (void)fields.atomic_deposit_nutrient(nx, ny, miner);
+                                energy[i] = std::min(kMaxEnergy, energy[i] + grazed * 30.0f);
+                            }
+                        }
+                    } else if (g == MicroGuild::GroundBeetle) {
+                        if (wd <= 1.0f) {
+                            float eaten_mat = fields.atomic_consume_detritus(nx, ny, req);
+                            if (eaten_mat < req * 0.5f) {
+                                eaten_mat += fields.atomic_graze_plant(nx, ny, (req - eaten_mat) * 0.65f);
+                            }
+                            if (eaten_mat > 0.0f) {
+                                const float assim = eaten_mat * 0.45f;
+                                const float miner = eaten_mat - assim;
+                                biomass[i] += assim;
+                                (void)fields.atomic_deposit_nutrient(nx, ny, miner);
+                                energy[i] = std::min(kMaxEnergy, energy[i] + eaten_mat * 26.0f);
+                            }
+                        }
+                    } else {
+                        if (wd >= 1.5f) {
+                            const float uptake = fields.atomic_consume_nutrient(nx, ny, req * 0.50f);
+                            if (uptake > 0.0f) {
+                                const float sun = fields.sample_sunlight(nx, ny);
+                                biomass[i] += uptake;
+                                energy[i] = std::min(kMaxEnergy, energy[i] + uptake * (26.0f + 22.0f * sun));
+                            }
+                        }
+                    }
+
+                    if (biomass[i] >= kSplitBiomass && energy[i] >= 0.72f && orig_count < capacity_) {
+                        const float child_bio = biomass[i] * 0.5f;
+                        biomass[i] -= child_bio;
+                        energy[i] *= 0.5f;
+
+                        Rng srng(derive_seed(config.seed, tick, (static_cast<uint64_t>(i) << 8U) ^ 0x53504C4954ULL));
+                        const float ang = srng.uniform_f32(-kPi, kPi);
+                        float cx = apply_topology_coord(nx + std::cos(ang) * 2.5f, config.world_width, config.topology);
+                        float cy = apply_topology_coord(ny + std::sin(ang) * 2.5f, config.world_height, config.topology);
+                        if (fields.is_rock_at(cx, cy) && nz <= fields.sample_height(cx, cy) + kMicroRockBarrierHeight) {
+                            cx = nx;
+                            cy = ny;
+                        }
+                        const float c_terr = fields.sample_height(cx, cy);
+                        float cz = nz;
+                        if (g == MicroGuild::GroundBeetle) {
+                            cz = c_terr + 0.6f;
+                        } else if (g == MicroGuild::Zooplankton) {
+                            cz = std::clamp(nz, c_terr + 0.8f, std::max(c_terr + 1.0f, sea_z - 0.8f));
+                        } else {
+                            cz = std::max(nz, std::max(c_terr, sea_z) + 1.5f);
+                        }
+                        local_births.push_back(PendingMicro{
+                            g, cx, cy, cz, wrap_angle(yaw[i] + 0.4f), child_bio, energy[i], wrap_angle(phase[i] + kPi)
+                        });
+                    }
+                }
+            }
+        });
+
+        for (const auto& lb : tls_births) {
+            for (const PendingMicro& pm : lb) {
+                if (!spawn(pm.g, pm.cx, pm.cy, pm.cz, pm.cyaw, pm.bio, pm.eng, pm.cphase)) {
+                    (void)fields.deposit_detritus(pm.cx, pm.cy, pm.bio);
+                }
+            }
+        }
+
+        for (uint32_t rev = count_; rev > 0U; --rev) {
+            const uint32_t i = rev - 1U;
+            if (eaten_flag[i] != 0U) {
+                despawn_dense(i);
+                continue;
+            }
+            if (config.enable_ecology &&
+                (energy[i] <= 0.0f || age_ticks[i] >= kMaxAgeTicks || biomass[i] < 1e-6f)) {
+                if (biomass[i] > 0.0f) {
+                    (void)fields.deposit_detritus(x[i], y[i], biomass[i]);
+                }
+                despawn_dense(i);
+            }
+        }
+        return;
+    }
 
     for (uint32_t i = 0; i < orig_count; ++i) {
         if (eaten_flag[i] != 0U) {
@@ -677,8 +954,12 @@ MicroQueryResult MicroFaunaPool::find_nearest_edible(
                 continue;
             }
             const uint32_t cidx = grid_cell_index(nx_c, ny_c, config.topology);
+            const uint32_t c_cnt = cell_counts_[cidx];
+            if (c_cnt == 0U) {
+                continue;
+            }
             const uint32_t c_beg = cell_offsets_[cidx];
-            const uint32_t c_end = cell_offsets_[cidx + 1U];
+            const uint32_t c_end = c_beg + c_cnt;
             for (uint32_t slot = c_beg; slot < c_end; ++slot) {
                 const uint32_t j = sorted_indices_[slot];
                 if (j >= count_) {
@@ -708,10 +989,12 @@ MicroQueryResult MicroFaunaPool::find_nearest_edible(
 }
 
 float MicroFaunaPool::claim_eaten(uint32_t idx) noexcept {
-    if (idx >= count_ || eaten_flag[idx] != 0U) {
+    if (idx >= count_) {
         return 0.0f;
     }
-    eaten_flag[idx] = 1U;
+    if (std::atomic_ref<uint8_t>(eaten_flag[idx]).exchange(1U, std::memory_order_acq_rel) != 0U) {
+        return 0.0f;
+    }
     const float bio = biomass[idx];
     biomass[idx] = 0.0f;
     return bio;

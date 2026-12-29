@@ -39,6 +39,15 @@ struct CycleState {
     float global_temp_offset = 0.0f;
 };
 
+struct TerrainDirtyRect {
+    uint32_t x0 = 0;
+    uint32_t y0 = 0;
+    uint32_t x1 = 0;
+    uint32_t y1 = 0;
+    bool valid = false;
+    bool full_refresh = false;
+};
+
 // 3D amphibious environmental heightfield & ecological grid with deterministic eroded
 // multi-biome maps, rivers, coastal/ocean currents, day/night & seasonal cycles,
 // strictly conservative nutrient/plant/detritus cycle, and 3-channel diffusing pheromones.
@@ -49,7 +58,10 @@ public:
 
     FieldGrid() = default;
 
-    void init(const WorldConfig& config);
+    void init(const WorldConfig& config, ThreadPool* pool = nullptr);
+
+    // Advances day/night and seasonal scalar cycle state without running full grid diffusion.
+    void update_cycle_only(uint64_t tick) noexcept { update_cycle(tick); }
 
     // Advances cycles, conservative nutrient diffusion/advection, biome-driven plant growth,
     // detritus decay, and 3-channel pheromone diffusion/decay. Deterministic across thread counts.
@@ -115,6 +127,18 @@ public:
     // Emits pheromone into the grid cell.
     void emit_pheromone(uint32_t channel, float wx, float wy, float amount) noexcept;
 
+    // Lock-free atomic ecological matter & pheromone mutation helpers for unlocked multi-threaded Phase 2D.
+    // Every atomic take/deposit strictly preserves non-negativity and IEEE-754 closed-system mass conservation.
+    float atomic_graze_plant(float wx, float wy, float requested) noexcept;
+    float atomic_consume_detritus(float wx, float wy, float requested) noexcept;
+    float atomic_consume_nutrient(float wx, float wy, float requested) noexcept;
+    bool atomic_deposit_detritus(float wx, float wy, float amount) noexcept;
+    bool atomic_deposit_nutrient(float wx, float wy, float amount) noexcept;
+    void atomic_emit_pheromone(uint32_t channel, float wx, float wy, float amount) noexcept;
+
+    void mark_all_pheromone_tiles_active() noexcept;
+    bool consume_dirty_rect(TerrainDirtyRect& out) noexcept;
+
     // God-mode sandbox brushes (respect topology, guard non-finite inputs).
     // Returns number of grid cells modified.
     // Smoothly raises/lowers terrain elevation (world Z units) and recomputes normals,
@@ -163,18 +187,21 @@ private:
     friend struct WorldPersistenceAccess;
     [[nodiscard]] float sample_bilinear(const std::vector<float>& field, float wx, float wy) const noexcept;
     void update_cycle(uint64_t tick) noexcept;
-    void generate_preset_heightfield(std::vector<float>& norm_h);
+    void generate_preset_heightfield(std::vector<float>& norm_h, ThreadPool* pool = nullptr);
     void apply_hydraulic_erosion(std::vector<float>& norm_h);
     void apply_thermal_relaxation(std::vector<float>& norm_h);
-    void recompute_normals_and_slopes();
-    void compute_base_temperature();
+    void recompute_normals_and_slopes(ThreadPool* pool = nullptr);
+    void compute_base_temperature(ThreadPool* pool = nullptr);
     void recompute_rivers_moisture_and_biomes();
     void recompute_biomes_and_canopy_light() noexcept;
     void recompute_rock_and_base_light();
-    void generate_hybrid_flow();
+    void generate_hybrid_flow(ThreadPool* pool = nullptr);
     void recompute_derived_layers_for_load();
     void step_nutrients_and_biology(float dt, ThreadPool* pool);
     void step_pheromones(float dt, ThreadPool* pool);
+    void init_pheromone_tiles();
+    void mark_pheromone_cell_active(uint32_t channel, int gx, int gy) noexcept;
+    void record_dirty_cell(uint32_t gx, uint32_t gy) noexcept;
 
     WorldConfig config_{};
     uint32_t width_ = 0;
@@ -210,9 +237,17 @@ private:
     std::vector<float> detritus_;
     std::vector<float> detritus_back_;
 
-    // 3-channel double-buffered pheromone grids
+    // 3-channel double-buffered pheromone grids + sparse 16x16 active-tile masks
+    static constexpr uint32_t kPheroTileSize = 16U;
+    uint32_t phero_tile_cols_ = 0;
+    uint32_t phero_tile_rows_ = 0;
     std::array<std::vector<float>, kPheromoneChannels> pheromone_;
     std::array<std::vector<float>, kPheromoneChannels> pheromone_back_;
+    std::array<std::vector<uint8_t>, kPheromoneChannels> phero_tile_active_;
+    std::array<std::vector<uint8_t>, kPheromoneChannels> phero_tile_eval_;
+    std::array<std::vector<uint8_t>, kPheromoneChannels> phero_tile_next_;
+
+    TerrainDirtyRect dirty_rect_{};
 };
 
 } // namespace cc

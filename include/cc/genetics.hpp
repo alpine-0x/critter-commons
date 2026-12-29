@@ -6,6 +6,7 @@
 #include "cc/types.hpp"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace cc {
@@ -44,7 +45,17 @@ uint32_t mutate_genome(Genome& genome, Rng& rng, float rate_scale = 1.0f) noexce
 [[nodiscard]] float compute_blueprint_distance(const BodyBlueprint& a, const BodyBlueprint& b) noexcept;
 [[nodiscard]] float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits& b) noexcept;
 [[nodiscard]] float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcept;
+[[nodiscard]] float compute_brain_distance_sanitized(const BrainGenome& a, const BrainGenome& b) noexcept;
 [[nodiscard]] float compute_genome_distance(const Genome& a, const Genome& b) noexcept;
+[[nodiscard]] float compute_genome_distance_sanitized(const Genome& a, const Genome& b) noexcept;
+[[nodiscard]] float compute_entity_genome_distance(
+    const BodyBlueprint& bp_a,
+    const PhysiologyTraits& tr_a,
+    const BrainGenome& br_a,
+    const BodyBlueprint& bp_b,
+    const PhysiologyTraits& tr_b,
+    const BrainGenome& br_b
+) noexcept;
 
 // Species clade metadata tracked by PhylogenyTracker.
 struct SpeciesRecord {
@@ -112,9 +123,15 @@ public:
 private:
     [[nodiscard]] SpeciesRecord* find_species_mut(uint32_t species_id) noexcept;
     SpeciesRecord& insert_record(SpeciesRecord rec);
+    void add_extant_daughter(uint32_t parent_sid, uint32_t daughter_sid);
+    void remove_extant_daughter(uint32_t parent_sid, uint32_t daughter_sid) noexcept;
+    void rebuild_extant_daughters();
 
     uint32_t next_species_id_ = 1;
     std::vector<SpeciesRecord> records_; // Always kept sorted ascending by species_id.
+    // parent_species_id -> sorted ascending list of extant (alive_count > 0) daughter species_ids.
+    // Note: individual vectors are always iterated in sorted species_id order (never map bucket order).
+    std::unordered_map<uint32_t, std::vector<uint32_t>> extant_daughters_;
 };
 
 } // namespace cc

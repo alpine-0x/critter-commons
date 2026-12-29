@@ -3,6 +3,8 @@
 #include "cc/config.hpp"
 #include "cc/types.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -10,7 +12,7 @@ namespace cc {
 
 struct WorldPersistenceAccess;
 
-constexpr uint32_t kMaxAcousticEvents = 1024;
+constexpr uint32_t kMaxAcousticEvents = 4096;
 
 enum class SoundKind : uint8_t {
     Movement = 0,     // Passive locomotion / wing flap / combat impact vibration
@@ -74,9 +76,13 @@ public:
         const WorldConfig& config
     ) const noexcept;
 
-    [[nodiscard]] uint32_t count() const noexcept { return count_; }
+    [[nodiscard]] uint32_t count() const noexcept {
+        return std::min(capacity_, std::atomic_ref<const uint32_t>(count_).load(std::memory_order_relaxed));
+    }
     [[nodiscard]] uint32_t capacity() const noexcept { return capacity_; }
-    [[nodiscard]] bool is_grid_dirty() const noexcept { return grid_dirty_; }
+    [[nodiscard]] bool is_grid_dirty() const noexcept {
+        return std::atomic_ref<const bool>(grid_dirty_).load(std::memory_order_relaxed);
+    }
     [[nodiscard]] const AcousticEvent& event_at(uint32_t idx) const noexcept { return events_[idx]; }
 
     void hash_state(StateHasher& hasher) const noexcept;
@@ -97,11 +103,14 @@ private:
     float inv_cell_h_ = 1.0f;
     float max_event_radius_ = 0.0f;
     bool grid_dirty_ = false;
+    uint32_t active_cell_count_ = 0;
 
     std::vector<AcousticEvent> events_;
     std::vector<uint32_t> cell_offsets_;
     std::vector<uint32_t> cell_counts_;
-    std::vector<uint32_t> cell_write_cursor_;
+    std::vector<uint32_t> event_cell_;
+    std::vector<uint32_t> event_slot_in_cell_;
+    std::vector<uint32_t> active_cells_;
     std::vector<uint32_t> sorted_indices_;
 };
 

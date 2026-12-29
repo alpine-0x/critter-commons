@@ -1250,6 +1250,7 @@ void test_high_density_32cell_pileup_latch_chains_and_edge_guards() {
         cfg.world_height = 512.0f;
         cfg.rock_threshold = 0.65f;
         cfg.max_entities = 256;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.num_threads = 1;
 
         cc::BodyBlueprint bp_big{};
@@ -1893,7 +1894,9 @@ void test_3d_gill_lung_oxygen_and_hydration() {
             for (uint32_t gx = 2; gx < fg.width() - 2; ++gx) {
                 const float wx = (static_cast<float>(gx) + 0.5f) * fg.cell_width();
                 const float wy = (static_cast<float>(gy) + 0.5f) * fg.cell_height();
-                if (fg.sample_water_depth(wx, wy) < -2.0f) {
+                if (fg.sample_water_depth(wx, wy) < -12.0f &&
+                    fg.sample_slope(wx, wy) < 0.25f &&
+                    fg.sample_biome(wx, wy) == cc::BiomeType::Desert) {
                     const float m = fg.sample_moisture(wx, wy);
                     if (m < min_m) {
                         min_m = m;

@@ -218,26 +218,38 @@ struct ActuatorState {
     float court = 0.0f;                           // [0, 1]: Active courtship display/approach drive (Milestone D)
 };
 
-// Forward-kinematics evaluated 3D pose for a single body segment.
+// Compact CoM-relative 3D pose for a single body segment (40 bytes, down from 104 bytes).
+// World-space positions and sweep velocities are evaluated into stack-allocated SegmentWorldPose
+// workspaces during Pass 1B, keeping BodyState L1/L2-compact across 100,000+ organisms.
 struct SegmentPose {
+    Vec3 local_joint{};     // Body-local CoM-relative joint base position (12 B)
+    Vec3 local_tip{};       // Body-local CoM-relative distal tip position (12 B)
+    Quat local_orient{};    // Body-local segment orientation (+X along joint -> tip) (16 B)
+
+    [[nodiscard]] constexpr Vec3 local_mid() const noexcept {
+        return (local_joint + local_tip) * 0.5f;
+    }
+
+    [[nodiscard]] Vec3 world_mid(Vec3 root_pos, Quat root_orient) const noexcept {
+        return root_pos + root_orient.rotate_vec(local_mid());
+    }
+};
+static_assert(sizeof(SegmentPose) == 40, "SegmentPose must be compact 40 bytes");
+
+// Transient stack-allocated world-space forward-kinematics output for Pass 1B limb forces & tests.
+struct SegmentWorldPose {
     Vec3 joint_pos{};       // World-space joint base position
     Vec3 tip_pos{};         // World-space distal tip position
     Quat world_orient{};    // World-space segment orientation (+X along joint -> tip)
     Vec3 tip_vel{};         // World-space distal tip velocity (world units/sec)
-    Vec3 local_joint{};     // Body-local CoM-relative joint base position
-    Vec3 local_tip{};       // Body-local CoM-relative distal tip position
-    Quat local_orient{};    // Body-local segment orientation
     float joint_pitch = 0.0f;
     float joint_yaw = 0.0f;
 
     [[nodiscard]] constexpr Vec3 mid_pos() const noexcept {
         return (joint_pos + tip_pos) * 0.5f;
     }
-
-    [[nodiscard]] constexpr Vec3 local_mid() const noexcept {
-        return (local_joint + local_tip) * 0.5f;
-    }
 };
+using SegmentWorldWorkspace = std::array<SegmentWorldPose, kMaxBodySegments>;
 
 struct BodyState {
     std::array<float, kMaxBodySegments> segment_hp{};
@@ -245,7 +257,6 @@ struct BodyState {
     std::array<int8_t, kMaxBodySegments> segment_side{}; // -1 = right, 0 = centerline, +1 = left
     uint32_t grown_mask = 1U;                            // Bit k == 1 iff blueprint segment k is alive & attached
     uint8_t grown_count = 1;
-    bool poses_valid = false;
     Vec3 com{};                                          // Rest-pose CoM in raw segment-tree space
     float bounding_radius = 4.0f;
     float total_mass = 1.0f;
@@ -333,9 +344,9 @@ Vec3 recompute_body_physics(
     float drag_scale = 1.0f
 ) noexcept;
 
-// Forward kinematics evaluator: computes per-segment 3D joint positions, tip positions,
-// local & world orientations, CPG + GP joint angles, and world-space tip velocities.
-// When `dt > 1e-6f` and `body.poses_valid == true`, computes `tip_vel = (new_tip - prev_tip) / dt`.
+// Forward kinematics evaluator: updates CoM-local `body.poses[k]` and optionally writes
+// world-space `joint_pos`, `tip_pos`, `world_orient`, `joint_pitch/yaw`, and `tip_vel`
+// into `out_world`. When `out_world == nullptr`, skips world-space quaternion rotations.
 void evaluate_segment_poses(
     BodyState& body,
     const BodyBlueprint& bp,
@@ -347,7 +358,27 @@ void evaluate_segment_poses(
     float pitch_jump,
     float limb_action,
     float water_blend,
-    float dt = 0.0f
+    float dt = 0.0f,
+    SegmentWorldWorkspace* out_world = nullptr,
+    bool prev_world_valid = false
+) noexcept;
+
+// Fast fused Pass-1B sweep FK evaluator: evaluates `old_phase -> new_phase` in stack memory,
+// updates `body.poses` to `new_phase`, and populates `out_world` with exact `tip_vel`.
+void evaluate_segment_sweep_poses(
+    BodyState& body,
+    const BodyBlueprint& bp,
+    Vec3 root_pos,
+    Quat root_orient,
+    float old_phase,
+    float new_phase,
+    float gait_drive,
+    float turn,
+    float pitch_jump,
+    float limb_action,
+    float water_blend,
+    float dt,
+    SegmentWorldWorkspace& out_world
 ) noexcept;
 
 // Finds the next blueprint segment index eligible to grow (ungrown with a currently grown parent).

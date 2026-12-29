@@ -14,8 +14,8 @@ namespace cc {
 
 constexpr uint32_t kGenomeMagic = 0x4E474343U; // "CCGN" little-endian
 constexpr uint32_t kWorldMagic = 0x44574343U;  // "CCWD" little-endian
-constexpr uint32_t kGenomeFormatVersion = 1U;
-constexpr uint32_t kWorldFormatVersion = 1U;
+constexpr uint32_t kGenomeFormatVersion = 3U;
+constexpr uint32_t kWorldFormatVersion = 3U;
 
 struct GenomeFileData {
     Genome genome{};

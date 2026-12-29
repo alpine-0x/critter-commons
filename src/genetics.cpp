@@ -1144,14 +1144,9 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
     return std::clamp(weighted, 0.0f, 1.5f);
 }
 
-float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcept {
-    BrainGenome sa = a;
-    BrainGenome sb = b;
-    sanitize_brain(sa);
-    sanitize_brain(sb);
-
-    const uint32_t na = sa.synapse_count;
-    const uint32_t nb = sb.synapse_count;
+float compute_brain_distance_sanitized(const BrainGenome& sa, const BrainGenome& sb) noexcept {
+    const uint32_t na = std::min<uint32_t>(sa.synapse_count, kMaxBrainSynapses);
+    const uint32_t nb = std::min<uint32_t>(sb.synapse_count, kMaxBrainSynapses);
     const uint32_t max_n = std::max(na, nb);
 
     float syn_d = 0.0f;
@@ -1194,7 +1189,10 @@ float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcep
         syn_d = (denom > 0.0f) ? ((static_cast<float>(disjoint) + matched_diff) / denom) : 0.0f;
     }
 
-    const uint32_t max_h = std::max<uint32_t>(sa.active_hidden, sb.active_hidden);
+    const uint32_t max_h = std::min<uint32_t>(
+        kBrainHiddenCount,
+        std::max<uint32_t>(sa.active_hidden, sb.active_hidden)
+    );
     float hidden_diff = 0.0f;
     for (uint32_t k = 0; k < max_h; ++k) {
         const float d_tau = std::min(
@@ -1223,6 +1221,40 @@ float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcep
     return std::clamp(0.68f * syn_d + 0.14f * hidden_d + 0.10f * out_d + 0.08f * ah_d, 0.0f, 1.5f);
 }
 
+float compute_brain_distance(const BrainGenome& a, const BrainGenome& b) noexcept {
+    if (a.caches_valid && b.caches_valid) {
+        return compute_brain_distance_sanitized(a, b);
+    }
+    BrainGenome sa = a;
+    BrainGenome sb = b;
+    sanitize_brain(sa);
+    sanitize_brain(sb);
+    return compute_brain_distance_sanitized(sa, sb);
+}
+
+float compute_genome_distance_sanitized(const Genome& a, const Genome& b) noexcept {
+    const float dm = compute_blueprint_distance(a.blueprint, b.blueprint);
+    const float dt = compute_traits_distance(a.traits, b.traits);
+    const float db = compute_brain_distance_sanitized(a.brain, b.brain);
+    return 0.40f * dm + 0.30f * dt + 0.30f * db;
+}
+
+float compute_entity_genome_distance(
+    const BodyBlueprint& bp_a,
+    const PhysiologyTraits& tr_a,
+    const BrainGenome& br_a,
+    const BodyBlueprint& bp_b,
+    const PhysiologyTraits& tr_b,
+    const BrainGenome& br_b
+) noexcept {
+    const float dm = compute_blueprint_distance(bp_a, bp_b);
+    const float dt = compute_traits_distance(tr_a, tr_b);
+    const float db = (br_a.caches_valid && br_b.caches_valid)
+        ? compute_brain_distance_sanitized(br_a, br_b)
+        : compute_brain_distance(br_a, br_b);
+    return 0.40f * dm + 0.30f * dt + 0.30f * db;
+}
+
 float compute_genome_distance(const Genome& a, const Genome& b) noexcept {
     const float dm = compute_blueprint_distance(a.blueprint, b.blueprint);
     const float dt = compute_traits_distance(a.traits, b.traits);
@@ -1237,6 +1269,42 @@ float compute_genome_distance(const Genome& a, const Genome& b) noexcept {
 void PhylogenyTracker::clear() noexcept {
     next_species_id_ = 1U;
     records_.clear();
+    extant_daughters_.clear();
+}
+
+void PhylogenyTracker::add_extant_daughter(uint32_t parent_sid, uint32_t daughter_sid) {
+    if (parent_sid == 0U || daughter_sid == 0U) {
+        return;
+    }
+    auto& vec = extant_daughters_[parent_sid];
+    auto it = std::lower_bound(vec.begin(), vec.end(), daughter_sid);
+    if (it == vec.end() || *it != daughter_sid) {
+        vec.insert(it, daughter_sid);
+    }
+}
+
+void PhylogenyTracker::remove_extant_daughter(uint32_t parent_sid, uint32_t daughter_sid) noexcept {
+    if (parent_sid == 0U || daughter_sid == 0U) {
+        return;
+    }
+    auto map_it = extant_daughters_.find(parent_sid);
+    if (map_it == extant_daughters_.end()) {
+        return;
+    }
+    auto& vec = map_it->second;
+    auto it = std::lower_bound(vec.begin(), vec.end(), daughter_sid);
+    if (it != vec.end() && *it == daughter_sid) {
+        vec.erase(it);
+    }
+}
+
+void PhylogenyTracker::rebuild_extant_daughters() {
+    extant_daughters_.clear();
+    for (const SpeciesRecord& r : records_) {
+        if (r.parent_species_id != 0U && r.alive_count > 0U) {
+            extant_daughters_[r.parent_species_id].push_back(r.species_id);
+        }
+    }
 }
 
 SpeciesRecord* PhylogenyTracker::find_species_mut(uint32_t species_id) noexcept {
@@ -1263,19 +1331,30 @@ const SpeciesRecord* PhylogenyTracker::find_species(uint32_t species_id) const n
 
 SpeciesRecord& PhylogenyTracker::insert_record(SpeciesRecord rec) {
     sanitize_genome(rec.representative);
+    const uint32_t psid = rec.parent_species_id;
+    const uint32_t sid = rec.species_id;
+    const bool extant = (rec.alive_count > 0U);
+    SpeciesRecord* out = nullptr;
     if (records_.empty() || rec.species_id > records_.back().species_id) {
         records_.push_back(std::move(rec));
-        return records_.back();
+        out = &records_.back();
+    } else {
+        auto it = std::lower_bound(
+            records_.begin(), records_.end(), rec.species_id,
+            [](const SpeciesRecord& existing, uint32_t id) { return existing.species_id < id; }
+        );
+        if (it != records_.end() && it->species_id == rec.species_id) {
+            remove_extant_daughter(it->parent_species_id, it->species_id);
+            *it = std::move(rec);
+            out = &(*it);
+        } else {
+            out = &(*records_.insert(it, std::move(rec)));
+        }
     }
-    auto it = std::lower_bound(
-        records_.begin(), records_.end(), rec.species_id,
-        [](const SpeciesRecord& existing, uint32_t id) { return existing.species_id < id; }
-    );
-    if (it != records_.end() && it->species_id == rec.species_id) {
-        *it = std::move(rec);
-        return *it;
+    if (extant && psid != 0U) {
+        add_extant_daughter(psid, sid);
     }
-    return *records_.insert(it, std::move(rec));
+    return *out;
 }
 
 uint32_t PhylogenyTracker::register_founder_species(
@@ -1339,24 +1418,31 @@ uint32_t PhylogenyTracker::classify_offspring(
         return register_founder_species(child_genome, child_entity_id, tick, 0U);
     }
 
+    Genome clean_child = child_genome;
+    sanitize_genome(clean_child);
+
     const float thresh = (std::isfinite(speciation_threshold) && speciation_threshold >= 0.0f)
         ? speciation_threshold
         : 0.28f;
-    const float dist = compute_genome_distance(child_genome, parent_rec->representative);
+    const float dist = compute_genome_distance_sanitized(clean_child, parent_rec->representative);
     if (dist <= thresh) {
         return parent_species_id;
     }
 
     uint32_t best_daughter = 0U;
     float best_daughter_dist = thresh;
-    for (const SpeciesRecord& rec : records_) {
-        if (rec.alive_count == 0U || rec.parent_species_id != parent_species_id) {
-            continue;
-        }
-        const float d = compute_genome_distance(child_genome, rec.representative);
-        if (d <= best_daughter_dist && (best_daughter == 0U || d < best_daughter_dist)) {
-            best_daughter_dist = d;
-            best_daughter = rec.species_id;
+    const auto d_it = extant_daughters_.find(parent_species_id);
+    if (d_it != extant_daughters_.end()) {
+        for (uint32_t d_sid : d_it->second) {
+            const SpeciesRecord* rec = find_species(d_sid);
+            if (rec == nullptr || rec->alive_count == 0U) {
+                continue;
+            }
+            const float d = compute_genome_distance_sanitized(clean_child, rec->representative);
+            if (d <= best_daughter_dist && (best_daughter == 0U || d < best_daughter_dist)) {
+                best_daughter_dist = d;
+                best_daughter = rec->species_id;
+            }
         }
     }
     if (best_daughter != 0U) {
@@ -1395,7 +1481,11 @@ void PhylogenyTracker::on_entity_spawned(uint32_t species_id, uint32_t generatio
     if (rec == nullptr) {
         return;
     }
+    const bool was_dead = (rec->alive_count == 0U);
     ++rec->alive_count;
+    if (was_dead && rec->parent_species_id != 0U) {
+        add_extant_daughter(rec->parent_species_id, rec->species_id);
+    }
     ++rec->total_births;
     if (rec->alive_count > rec->peak_population) {
         rec->peak_population = rec->alive_count;
@@ -1413,6 +1503,9 @@ void PhylogenyTracker::on_entity_died(uint32_t species_id, uint64_t tick) noexce
     }
     if (rec->alive_count > 0U) {
         --rec->alive_count;
+        if (rec->alive_count == 0U && rec->parent_species_id != 0U) {
+            remove_extant_daughter(rec->parent_species_id, rec->species_id);
+        }
     }
     ++rec->total_deaths;
     if (rec->alive_count == 0U && rec->extinct_tick == 0ULL) {
@@ -1465,6 +1558,7 @@ void PhylogenyTracker::restore(uint32_t next_species_id, std::vector<SpeciesReco
     if (next_species_id_ == 0U) {
         next_species_id_ = 1U;
     }
+    rebuild_extant_daughters();
 }
 
 void PhylogenyTracker::hash_state(StateHasher& hasher) const noexcept {

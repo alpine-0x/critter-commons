@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --determinism) MODE="determinism"; shift ;;
         --full) MODE="full"; shift ;;
-        --clang|--debug|--release|--relwithdebinfo|--asan|--tsan|--gcc)
+        --clang|--debug|--release|--relwithdebinfo|--asan|--tsan|--gcc|--strict-fp)
             BUILD_FLAGS+=("$1")
             shift
             ;;
@@ -66,8 +66,10 @@ run_invariants_and_js() {
 run_determinism_check() {
     local bin="$1"
     local label="$2"
-    echo "==> Determinism check ($label)"
-    "$bin" --benchmark --entities 400 --ticks 200 --preset archipelago --origin multi --verify-determinism
+    echo "==> StrictBitwise determinism check ($label)"
+    "$bin" --benchmark --entities 400 --ticks 200 --preset archipelago --origin multi --deterministic --verify-determinism
+    echo "==> FastParallel multi-thread matter conservation check ($label)"
+    "$bin" --benchmark --entities 1200 --ticks 120 --preset archipelago --origin multi --fast-parallel
 }
 
 case "$MODE" in
@@ -126,11 +128,15 @@ case "$MODE" in
         run_determinism_check "$GCC_DIR/critter_commons" "GCC Release"
 
         if [[ -n "$CLANG_DIR" ]]; then
-            echo "==> Cross-compiler determinism parity (GCC vs Clang)"
-            GCC_HASH="$("$GCC_DIR/critter_commons" --entities 300 --ticks 150 --seed 12345 --threads 1 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
-            CLANG_HASH="$("$CLANG_DIR/critter_commons" --entities 300 --ticks 150 --seed 12345 --threads 1 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
+            echo "==> Cross-compiler StrictBitwise determinism parity (GCC vs Clang, --strict-fp)"
+            "$ROOT_DIR/scripts/build.sh" --release --strict-fp --no-test
+            GCC_STRICT_DIR="$("$ROOT_DIR/scripts/build.sh" --release --strict-fp --print-build-dir)"
+            "$ROOT_DIR/scripts/build.sh" --clang --release --strict-fp --no-test
+            CLANG_STRICT_DIR="$("$ROOT_DIR/scripts/build.sh" --clang --release --strict-fp --print-build-dir)"
+            GCC_HASH="$("$GCC_STRICT_DIR/critter_commons" --deterministic --entities 300 --ticks 150 --seed 12345 --threads 4 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
+            CLANG_HASH="$("$CLANG_STRICT_DIR/critter_commons" --deterministic --entities 300 --ticks 150 --seed 12345 --threads 4 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
             if [[ -n "$GCC_HASH" && "$GCC_HASH" == "$CLANG_HASH" ]]; then
-                echo "[PASS] GCC and Clang produced identical State Hash $GCC_HASH"
+                echo "[PASS] GCC and Clang produced identical 4-thread State Hash $GCC_HASH"
             else
                 echo "[FAIL] Cross-compiler hash mismatch: GCC='$GCC_HASH' vs Clang='$CLANG_HASH'" >&2
                 exit 1

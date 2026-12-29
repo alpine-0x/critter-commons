@@ -8,16 +8,17 @@ Read this document when modifying core simulation logic, physics, terrain/ecolog
 types.hpp (Vec2, Vec3, Quat, Mat3, Topology, MapPreset, StartOrigin, EntityHandle, StateHasher)
  ├── rng.hpp (SplitMix64, derive_seed, Xoshiro256++)
  ├── config.hpp (WorldConfig + validate())
- ├── thread_pool.hpp (persistent zero-alloc fork-join ThreadPool)
- ├── spatial_hash.hpp (zero-alloc flat CSR XY broadphase)
- ├── field_grid.hpp (3D eroded heightfield, biomes, rivers, flow, nutrients/plants/detritus, 3-ch pheromones)
- └── morphology.hpp (24-segment 3D tree, 12 OrganTypes, CPG FK, 8 archetypes)
-      ├── gp_vm.hpp (64-register Linear GP bytecode VM, 31 opcodes, disassembler)
-      │    └── genetics.hpp (Genome, mutation, crossover, genetic distance, PhylogenyTracker)
-      └── entity_pool.hpp (pre-allocated SoA pool with generational EntityHandles)
-           └── simulation.hpp (two-phase deterministic engine)
-                ├── persistence.hpp (.ccworld CCWD v2 / .ccgenome CCGN v2)
-                └── protocol.hpp (binary protocol v2 + JSON telemetry)
+ ├── thread_pool.hpp (persistent zero-alloc spin-then-park fork-join ThreadPool)
+ ├── spatial_hash.hpp (sparse active-cell parallel CSR XY broadphase + 2D ray traversal)
+ ├── micro_fauna.hpp + acoustics.hpp (parallel micro-fauna & coarse L1-resident lock-free acoustic field)
+ ├── field_grid.hpp (3D eroded heightfield, biomes, rivers, flow, atomic nutrients/plants/detritus, sparse 16x16 pheromones)
+ └── morphology.hpp (24-segment 3D tree, 40 B SegmentPose CPG FK, 14 archetypes)
+      ├── brain.hpp (plastic CTRNN brain with Q3.12 live_weights_q & Padé fast math)
+      │    └── genetics.hpp (Genome, mutation, crossover, zero-copy genetic distance, PhylogenyTracker)
+      └── entity_pool.hpp (pre-allocated SoA pool + hot scalar caches + O(1) ID hash table)
+           └── simulation.hpp (dual-mode engine: FastParallel default + StrictBitwise opt-in)
+                ├── persistence.hpp (.ccworld CCWD v3 / .ccgenome CCGN v3)
+                └── protocol.hpp (camera-AOI binary protocol v3 + macro impostors + terrain patches)
                      └── server.hpp + net_utils.hpp + embedded_assets.hpp (HTTP/1.1 + WS server)
                           └── main.cpp (CLI, headless benchmark, --serve)
 ```
@@ -39,30 +40,18 @@ types.hpp (Vec2, Vec3, Quat, Mat3, Topology, MapPreset, StartOrigin, EntityHandl
   - `Topology::Bounded` (default in 3D presets): coordinates clamp to `[0, nextafter(extent, 0)]` via `clamp_coord`.
   - `Topology::Toroidal`: coordinates wrap into `[0, extent)` via `wrap_coord`; use `shortest_delta` / `shortest_delta_vec` for all pairwise deltas.
 
-## 3. Two-Phase Deterministic Step (`src/simulation.cpp`)
+## 3. Dual-Mode Step Execution (`src/simulation.cpp`)
 
-`Simulation::step()` runs three stages in fixed order:
-1. `fields_.step(tick_, config_.dt, &thread_pool_)` — advances diurnal/seasonal cycles, conservative nutrient diffusion/advection, biome-driven plant growth, detritus decay, and 3-channel pheromone diffusion/decay.
-2. `phase1_parallel_compute()` — **read-only over shared entity state**; parallelized across `ThreadPool`, writing strictly to per-entity scratch arrays:
-   - Rebuild `spatial_hash_` from dense SoA `(x, y, radius)`.
-   - **Pass 1A** (parallel over dense `i`):
-     1. Sample 3D environmental fields (`sunlight`, `temperature`, `nutrient`, `plant`, `detritus`, `water_depth`, `slope_fwd`, `flow`, 3-ch `pheromones` + gradients).
-     2. Broadphase XY CSR query + 3D Z-interval & capsule-vs-capsule segment narrowphase contact detection (`j > i` deduplication; up to `kMaxContactsPerEntity = 24` contacts per entity stored in `contacts_` / `contact_counts_`).
-     3. 3D `Eye` directional vision cones (`compute_entity_vision`) with heightfield ridge & rock LOS occlusion and biome contrast.
-     4. Execute 64-register Linear GP VM (`execute_gp_program` → `actuators[i]`; skipped if `kEntityFlagManualControl` is set).
-   - **Pass 1B** (parallel over dense `i`):
-     5. Advance CPG `gait_phase` into `next_gait_phase_[i]` and evaluate previous/current 3D FK poses (`evaluate_segment_poses`) to obtain per-segment `tip_vel`.
-     6. Articulated limb-impulse ground contact (emergent walking, hopping, cliff friction, asymmetric limping).
-     7. Hydrodynamics (fin-face drag, oscillating-foil sculling thrust, buoyancy, roll/pitch righting torque).
-3. `phase2_ordered_commit()` — **single-threaded canonical dense-index order** (`0..count-1`) guaranteeing identical floating-point commit order across 1..N threads:
-   - Commit dormancy flags up-front so sub-steps see consistent state.
-   - **Step 2A**: Pairwise 3D rigid-body segment collision impulses, positional separation (`sep_dx_/dy_/dz_`), sexual crossover mating (`mated_this_tick_`), and segment combat (`apply_cell_combat`: `Spike`, `Mouth`, `Venom`, `Grip` host latch).
-   - **Step 2B**: Segment severing, BFS disconnection pruning (`prune_disconnected_segments`), CoM shift + `recompute_body_physics` + `pool_.sync_body_scalars(i)`.
-   - **Step 2C**: Resolve active `Grip` latches (host parasite siphon & rock anchor).
-   - **Step 2D**: 3D velocity/orientation integration, terrain/rock/wall containment (3-stage fallback: block rotation → block translation → revert), active coloration commit, respiration (gills↔lungs oxygen) & desiccation (hydration), toxins, spore drift/germination vs photosynthesis/grazing/scavenging/pheromone emission/regeneration/developmental growth/asexual budding/spore launch.
-   - **Step 2E**: Reverse-order death sweep (`count-1` down to `0`) depositing `pool_.biomass[i]` into detritus, updating `phylogeny_.on_entity_died`, and calling `pool_.despawn_dense(i)` (swap-and-pop).
-   - **Step 2F**: Commit queued `pending_births_` in canonical order with `phylogeny_.classify_offspring()` speciation, then `run_abiogenesis_floor()` (if `abiogenesis_floor > 0`, drawing seed biomass strictly from dissolved nutrients).
-   - Increment `tick_`.
+`Simulation::step()` supports two execution modes configured by `WorldConfig::determinism_mode`:
+- **`DeterminismMode::FastParallel` (default)**: Runs `phase1_parallel_compute()` followed by `phase2_fast_parallel_commit()`:
+  - **Step 2A**: 4-color spatial macro-tile parallel collision impulses, positional separation, sexual crossover mating (into thread-local birth buffers), and segment combat (`apply_cell_combat_fast`).
+  - **Step 2B & 2D**: Parallel segment pruning, 3D integration, rock/wall containment, respiration/hydration, lock-free `std::atomic_ref<float>` ecology (`atomic_graze_plant`, `atomic_consume_detritus`, `atomic_consume_nutrient`, `atomic_deposit_*`), developmental growth, asexual budding, and spore launch.
+  - **Step 2E & 2F**: Reverse-order death sweep depositing biomass to detritus, followed by deterministic commit of thread-local birth queues and `run_abiogenesis_floor()`.
+- **`DeterminismMode::StrictBitwise` (`--deterministic`)**: Runs `phase1_parallel_compute()` followed by single-threaded canonical `phase2_ordered_commit()` (`0..count-1`), guaranteeing bitwise-identical state hashes across `1..N` threads (and across GCC/Clang when built with `--strict-fp` / `-DCC_STRICT_FP_DETERMINISM=ON`).
+- **3-Tier Adaptive Simulation Activity LOD & Staggered Perception**:
+  - `Active60Hz` (contacts, combat, rocks, latches, high alarm, manual control, or UI-inspected entity), `Cruise30Hz` (2-tick staggered brain/FK updates with cached body-frame propulsion forces), and `DormantOrSpore` (passive physics + instant `Active60Hz` wake on contact).
+  - Long-range vision, social neighborhood, and micro-fauna queries refresh on a staggered 15 Hz schedule (`perception_stride_ticks = 4`) while tight capsule collisions and coarse-grid acoustics run every tick at 60 Hz.
+  - `FieldGrid::step()` runs every `field_step_interval_ticks` (default `4`, scaled by `dt * stride`) with sparse `16×16` active-tile pheromone diffusion.
 
 ## 4. Threading & Server Architecture (`src/thread_pool.cpp`, `src/server.cpp`)
 
@@ -88,5 +77,8 @@ All tests use the zero-dependency header `tests/test_framework.hpp` (`CC_CHECK`,
 | `test_persistence` | `.ccworld` & `.ccgenome` v2 round-trip, FNV-1a corruption checks, bitwise continuation |
 | `test_cells_and_physics` | 3D limb-impulse walking/swimming, segment combat, vision LOS, respiration/hydration, latches, spores |
 | `test_simulation` | End-to-end multi-thread determinism, closed-system matter conservation, reproduction, abiogenesis |
-| `test_net_and_protocol` | SHA-1, Base64, RFC 6455 WS codec, HTTP parser, flat JSON parser, binary protocol v2 & delta compression |
-| `test_server_integration` | Live `SimServer` HTTP static/embedded assets, REST world/genome endpoints, WS commands & backpressure |
+| `test_net_and_protocol` | SHA-1, Base64, RFC 6455 WS codec, HTTP parser, flat JSON parser, binary protocol v3, AOI macro impostors & terrain patches |
+| `test_server_integration` | Live `SimServer` HTTP static/embedded assets, REST world/genome v3 endpoints, WS `set_view` AOI & backpressure |
+| `test_social` | Herd/pack social groups, dominance ELO, alarm propagation, parental care & courtship |
+| `test_flight_and_microfauna` | 3D flapping/gliding aerodynamics, thermal/orographic updrafts, micro-fauna food web & acoustics |
+| `test_high_scale_parallel` | 8-thread `FastParallel` 12k+ race/matter verification, `StrictBitwise` 1-vs-8 large-grid parity, 3-tier Sim-LOD promotion, continental `1024×1024` localized sculpt & sparse pheromones |

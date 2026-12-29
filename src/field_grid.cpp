@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
@@ -261,7 +262,63 @@ constexpr float kAltitudeTempLapse = 14.0f; // degC cooling from sea level to ma
 
 } // namespace
 
-void FieldGrid::init(const WorldConfig& config) {
+void FieldGrid::init_pheromone_tiles() {
+    phero_tile_cols_ = (width_ + kPheroTileSize - 1U) / kPheroTileSize;
+    phero_tile_rows_ = (height_ + kPheroTileSize - 1U) / kPheroTileSize;
+    const size_t ntiles = static_cast<size_t>(phero_tile_cols_) * static_cast<size_t>(phero_tile_rows_);
+    for (uint32_t ch = 0; ch < kPheromoneChannels; ++ch) {
+        phero_tile_active_[ch].assign(ntiles, 0U);
+        phero_tile_eval_[ch].assign(ntiles, 0U);
+        phero_tile_next_[ch].assign(ntiles, 0U);
+    }
+}
+
+void FieldGrid::mark_pheromone_cell_active(uint32_t channel, int gx, int gy) noexcept {
+    if (channel >= kPheromoneChannels || phero_tile_cols_ == 0U || phero_tile_rows_ == 0U) {
+        return;
+    }
+    const uint32_t tx = std::min(static_cast<uint32_t>(std::max(0, gx)) / kPheroTileSize, phero_tile_cols_ - 1U);
+    const uint32_t ty = std::min(static_cast<uint32_t>(std::max(0, gy)) / kPheroTileSize, phero_tile_rows_ - 1U);
+    const size_t tidx = static_cast<size_t>(ty) * phero_tile_cols_ + tx;
+    std::atomic_ref<uint8_t>(phero_tile_active_[channel][tidx]).store(1U, std::memory_order_relaxed);
+}
+
+void FieldGrid::mark_all_pheromone_tiles_active() noexcept {
+    phero_tile_cols_ = (width_ + kPheroTileSize - 1U) / kPheroTileSize;
+    phero_tile_rows_ = (height_ + kPheroTileSize - 1U) / kPheroTileSize;
+    const size_t ntiles = static_cast<size_t>(phero_tile_cols_) * static_cast<size_t>(phero_tile_rows_);
+    for (uint32_t ch = 0; ch < kPheromoneChannels; ++ch) {
+        phero_tile_active_[ch].assign(ntiles, 1U);
+        phero_tile_eval_[ch].assign(ntiles, 0U);
+        phero_tile_next_[ch].assign(ntiles, 0U);
+    }
+}
+
+void FieldGrid::record_dirty_cell(uint32_t gx, uint32_t gy) noexcept {
+    if (!dirty_rect_.valid) {
+        dirty_rect_.valid = true;
+        dirty_rect_.x0 = gx;
+        dirty_rect_.y0 = gy;
+        dirty_rect_.x1 = gx;
+        dirty_rect_.y1 = gy;
+    } else {
+        dirty_rect_.x0 = std::min(dirty_rect_.x0, gx);
+        dirty_rect_.y0 = std::min(dirty_rect_.y0, gy);
+        dirty_rect_.x1 = std::max(dirty_rect_.x1, gx);
+        dirty_rect_.y1 = std::max(dirty_rect_.y1, gy);
+    }
+}
+
+bool FieldGrid::consume_dirty_rect(TerrainDirtyRect& out) noexcept {
+    if (!dirty_rect_.valid) {
+        return false;
+    }
+    out = dirty_rect_;
+    dirty_rect_ = TerrainDirtyRect{};
+    return true;
+}
+
+void FieldGrid::init(const WorldConfig& config, ThreadPool* pool) {
     config_ = config;
     width_ = config.grid_width;
     height_ = config.grid_height;
@@ -269,6 +326,7 @@ void FieldGrid::init(const WorldConfig& config) {
     cell_h_ = config.world_height / static_cast<float>(height_);
     inv_cell_w_ = static_cast<float>(width_) / config.world_width;
     inv_cell_h_ = static_cast<float>(height_) / config.world_height;
+    dirty_rect_ = TerrainDirtyRect{};
 
     const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
 
@@ -298,9 +356,10 @@ void FieldGrid::init(const WorldConfig& config) {
         pheromone_[ch].assign(n, 0.0f);
         pheromone_back_[ch].assign(n, 0.0f);
     }
+    init_pheromone_tiles();
 
     std::vector<float> norm_h(n, 0.5f);
-    generate_preset_heightfield(norm_h);
+    generate_preset_heightfield(norm_h, pool);
     apply_hydraulic_erosion(norm_h);
     apply_thermal_relaxation(norm_h);
 
@@ -308,11 +367,11 @@ void FieldGrid::init(const WorldConfig& config) {
         elevation_[i] = std::clamp(norm_h[i], 0.0f, 1.0f) * config_.terrain_height_scale;
     }
 
-    recompute_normals_and_slopes();
-    compute_base_temperature();
+    recompute_normals_and_slopes(pool);
+    compute_base_temperature(pool);
     recompute_rivers_moisture_and_biomes();
     recompute_rock_and_base_light();
-    generate_hybrid_flow();
+    generate_hybrid_flow(pool);
     update_cycle(0);
 
     // Initialize dynamic sunlight, temperature, nutrients, and biome-matched plant biomass.
@@ -341,7 +400,7 @@ void FieldGrid::init(const WorldConfig& config) {
     }
 }
 
-void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h) {
+void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h, ThreadPool* pool) {
     const uint64_t terrain_seed = derive_seed(config_.seed, 101ULL, 0xBEEFULL);
     const uint64_t detail_seed = derive_seed(config_.seed, 103ULL, 0xD37AULL);
     Rng rng(derive_seed(config_.seed, 107ULL, 0x151AULL));
@@ -384,11 +443,13 @@ void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h) {
         {0.68f + rng.uniform_f32(-0.06f, 0.06f), 0.64f + rng.uniform_f32(-0.06f, 0.06f), rng.uniform_f32(0.11f, 0.15f), 0.40f},
     }};
 
-    for (uint32_t y = 0; y < height_; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
-        const float dy = 2.0f * v - 1.0f;
+    auto gen_rows = [&](size_t y_beg, size_t y_end) {
+        for (size_t yu = y_beg; yu < y_end; ++yu) {
+            const uint32_t y = static_cast<uint32_t>(yu);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
+            const float dy = 2.0f * v - 1.0f;
 
-        for (uint32_t x = 0; x < width_; ++x) {
+            for (uint32_t x = 0; x < width_; ++x) {
             const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
             const float dx = 2.0f * u - 1.0f;
             const float r = std::sqrt(dx * dx + dy * dy);
@@ -506,6 +567,12 @@ void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h) {
 
             norm_h[idx] = std::clamp(h, 0.02f, 0.98f);
         }
+        }
+    };
+    if (pool != nullptr && height_ >= 32U) {
+        pool->parallel_for(0, height_, 8U, gen_rows);
+    } else {
+        gen_rows(0, height_);
     }
 }
 
@@ -783,7 +850,7 @@ void FieldGrid::apply_thermal_relaxation(std::vector<float>& norm_h) {
     }
 }
 
-void FieldGrid::recompute_normals_and_slopes() {
+void FieldGrid::recompute_normals_and_slopes(ThreadPool* pool) {
     const int w = static_cast<int>(width_);
     const int h = static_cast<int>(height_);
     const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
@@ -794,63 +861,79 @@ void FieldGrid::recompute_normals_and_slopes() {
     normal_z_.resize(n);
     slope_.resize(n);
 
-    for (int y = 0; y < h; ++y) {
-        const int ym = toroidal ? wrap_grid_index(y - 1, h) : std::max(0, y - 1);
-        const int yp = toroidal ? wrap_grid_index(y + 1, h) : std::min(h - 1, y + 1);
-        const float dy_span = (toroidal || (y > 0 && y + 1 < h)) ? (2.0f * cell_h_) : cell_h_;
+    auto calc_rows = [&](size_t y_beg, size_t y_end) {
+        for (size_t yu = y_beg; yu < y_end; ++yu) {
+            const int y = static_cast<int>(yu);
+            const int ym = toroidal ? wrap_grid_index(y - 1, h) : std::max(0, y - 1);
+            const int yp = toroidal ? wrap_grid_index(y + 1, h) : std::min(h - 1, y + 1);
+            const float dy_span = (toroidal || (y > 0 && y + 1 < h)) ? (2.0f * cell_h_) : cell_h_;
 
-        for (int x = 0; x < w; ++x) {
-            const int xm = toroidal ? wrap_grid_index(x - 1, w) : std::max(0, x - 1);
-            const int xp = toroidal ? wrap_grid_index(x + 1, w) : std::min(w - 1, x + 1);
-            const float dx_span = (toroidal || (x > 0 && x + 1 < w)) ? (2.0f * cell_w_) : cell_w_;
+            for (int x = 0; x < w; ++x) {
+                const int xm = toroidal ? wrap_grid_index(x - 1, w) : std::max(0, x - 1);
+                const int xp = toroidal ? wrap_grid_index(x + 1, w) : std::min(w - 1, x + 1);
+                const float dx_span = (toroidal || (x > 0 && x + 1 < w)) ? (2.0f * cell_w_) : cell_w_;
 
-            const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
-            const float z_xm = elevation_[static_cast<size_t>(y) * width_ + static_cast<size_t>(xm)];
-            const float z_xp = elevation_[static_cast<size_t>(y) * width_ + static_cast<size_t>(xp)];
-            const float z_ym = elevation_[static_cast<size_t>(ym) * width_ + static_cast<size_t>(x)];
-            const float z_yp = elevation_[static_cast<size_t>(yp) * width_ + static_cast<size_t>(x)];
+                const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
+                const float z_xm = elevation_[static_cast<size_t>(y) * width_ + static_cast<size_t>(xm)];
+                const float z_xp = elevation_[static_cast<size_t>(y) * width_ + static_cast<size_t>(xp)];
+                const float z_ym = elevation_[static_cast<size_t>(ym) * width_ + static_cast<size_t>(x)];
+                const float z_yp = elevation_[static_cast<size_t>(yp) * width_ + static_cast<size_t>(x)];
 
-            const float dz_dx = (z_xp - z_xm) / std::max(dx_span, 1e-4f);
-            const float dz_dy = (z_yp - z_ym) / std::max(dy_span, 1e-4f);
+                const float dz_dx = (z_xp - z_xm) / std::max(dx_span, 1e-4f);
+                const float dz_dy = (z_yp - z_ym) / std::max(dy_span, 1e-4f);
 
-            const Vec3 nrm = Vec3{-dz_dx, -dz_dy, 1.0f}.normalized({0.0f, 0.0f, 1.0f});
-            normal_x_[idx] = nrm.x;
-            normal_y_[idx] = nrm.y;
-            normal_z_[idx] = nrm.z;
-            slope_[idx] = std::clamp(std::sqrt(nrm.x * nrm.x + nrm.y * nrm.y), 0.0f, 1.0f);
+                const Vec3 nrm = Vec3{-dz_dx, -dz_dy, 1.0f}.normalized({0.0f, 0.0f, 1.0f});
+                normal_x_[idx] = nrm.x;
+                normal_y_[idx] = nrm.y;
+                normal_z_[idx] = nrm.z;
+                slope_[idx] = std::clamp(std::sqrt(nrm.x * nrm.x + nrm.y * nrm.y), 0.0f, 1.0f);
+            }
         }
+    };
+    if (pool != nullptr && height_ >= 64U) {
+        pool->parallel_for(0, height_, 16U, calc_rows);
+    } else {
+        calc_rows(0, height_);
     }
 }
 
-void FieldGrid::compute_base_temperature() {
+void FieldGrid::compute_base_temperature(ThreadPool* pool) {
     const uint64_t temp_seed = derive_seed(config_.seed, 202ULL, 0xCAFEULL);
     const float sea_z = sea_level_z();
     const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
 
-    for (uint32_t y = 0; y < height_; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
-        const float lat_term = (config_.topology == Topology::Toroidal)
-            ? std::cos(kTwoPi * v)
-            : -std::cos(kPi * v); // Cooler north (v=0), warmer south (v=1), zero-mean across world
+    auto temp_rows = [&](size_t y_beg, size_t y_end) {
+        for (size_t yu = y_beg; yu < y_end; ++yu) {
+            const uint32_t y = static_cast<uint32_t>(yu);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
+            const float lat_term = (config_.topology == Topology::Toroidal)
+                ? std::cos(kTwoPi * v)
+                : -std::cos(kPi * v);
 
-        for (uint32_t x = 0; x < width_; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
-            const size_t idx = static_cast<size_t>(y) * width_ + x;
+            for (uint32_t x = 0; x < width_; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
+                const size_t idx = static_cast<size_t>(y) * width_ + x;
 
-            const float temp_noise = (fbm_2d(u * 3.0f, v * 3.0f, 3, temp_seed) - 0.5f) * 4.0f;
-            const float elev_cool = elevation_temp_cooling(elevation_[idx], sea_z, h_scale);
+                const float temp_noise = (fbm_2d(u * 3.0f, v * 3.0f, 3, temp_seed) - 0.5f) * 4.0f;
+                const float elev_cool = elevation_temp_cooling(elevation_[idx], sea_z, h_scale);
 
-            const float preset_temp_offset = (config_.map_preset == MapPreset::CanyonOasis)
-                ? 5.5f
-                : ((config_.map_preset == MapPreset::AlpineLakes) ? -4.0f : 0.0f);
+                const float preset_temp_offset = (config_.map_preset == MapPreset::CanyonOasis)
+                    ? 5.5f
+                    : ((config_.map_preset == MapPreset::AlpineLakes) ? -4.0f : 0.0f);
 
-            base_temperature_[idx] = std::clamp(
-                config_.base_temperature + preset_temp_offset +
-                config_.temp_lat_gradient * lat_term + temp_noise - elev_cool,
-                -40.0f,
-                80.0f
-            );
+                base_temperature_[idx] = std::clamp(
+                    config_.base_temperature + preset_temp_offset +
+                    config_.temp_lat_gradient * lat_term + temp_noise - elev_cool,
+                    -40.0f,
+                    80.0f
+                );
+            }
         }
+    };
+    if (pool != nullptr && height_ >= 32U) {
+        pool->parallel_for(0, height_, 8U, temp_rows);
+    } else {
+        temp_rows(0, height_);
     }
 }
 
@@ -1141,7 +1224,7 @@ void FieldGrid::recompute_rock_and_base_light() {
     }
 }
 
-void FieldGrid::generate_hybrid_flow() {
+void FieldGrid::generate_hybrid_flow(ThreadPool* pool) {
     const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     if (config_.current_strength <= 0.0f || n == 0U) {
         std::fill(flow_vx_.begin(), flow_vx_.end(), 0.0f);
@@ -1154,29 +1237,38 @@ void FieldGrid::generate_hybrid_flow() {
     const bool toroidal = (config_.topology == Topology::Toroidal);
     const float sea_z = sea_level_z();
 
-    // 1. Ocean/coastal curl currents from scalar streamfunction psi(x, y), tapered smoothly at
-    //    Bounded walls and land shorelines so underwater currents flow tangentially along coasts.
     const uint64_t psi_seed = derive_seed(config_.seed, 303ULL, 0xC001ULL);
     std::vector<float> psi(n, 0.0f);
+
+    auto psi_rows = [&](size_t y_beg, size_t y_end) {
+        for (size_t yu = y_beg; yu < y_end; ++yu) {
+            const uint32_t y = static_cast<uint32_t>(yu);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
+            for (uint32_t x = 0; x < width_; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
+                const size_t idx = static_cast<size_t>(y) * width_ + x;
+                float val = toroidal
+                    ? periodic_fbm(u, v, 3, 3, psi_seed)
+                    : fbm_2d(u * 3.5f, v * 3.5f, 3, psi_seed);
+                if (!toroidal) {
+                    val *= std::sin(kPi * u) * std::sin(kPi * v);
+                }
+                psi[idx] = val;
+            }
+        }
+    };
+    if (pool != nullptr && height_ >= 32U) {
+        pool->parallel_for(0, height_, 8U, psi_rows);
+    } else {
+        psi_rows(0, height_);
+    }
+
     double psi_sum = 0.0;
     size_t water_count = 0U;
-
-    for (uint32_t y = 0; y < height_; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
-        for (uint32_t x = 0; x < width_; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
-            const size_t idx = static_cast<size_t>(y) * width_ + x;
-            float val = toroidal
-                ? periodic_fbm(u, v, 3, 3, psi_seed)
-                : fbm_2d(u * 3.5f, v * 3.5f, 3, psi_seed);
-            if (!toroidal) {
-                val *= std::sin(kPi * u) * std::sin(kPi * v);
-            }
-            psi[idx] = val;
-            if (elevation_[idx] < sea_z) {
-                psi_sum += static_cast<double>(val);
-                ++water_count;
-            }
+    for (size_t idx = 0; idx < n; ++idx) {
+        if (elevation_[idx] < sea_z) {
+            psi_sum += static_cast<double>(psi[idx]);
+            ++water_count;
         }
     }
 
@@ -1255,9 +1347,11 @@ void FieldGrid::generate_hybrid_flow() {
         diag_dist, cell_h_, diag_dist
     };
 
-    for (int y = 0; y < h; ++y) {
-        const float cell_wy = (static_cast<float>(y) + 0.5f) * cell_h_;
-        for (int x = 0; x < w; ++x) {
+    auto combine_flow_rows = [&](size_t y_beg, size_t y_end) {
+        for (size_t yu = y_beg; yu < y_end; ++yu) {
+            const int y = static_cast<int>(yu);
+            const float cell_wy = (static_cast<float>(y) + 0.5f) * cell_h_;
+            for (int x = 0; x < w; ++x) {
             const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
             const float z = elevation_[idx];
             const float flux = river_flux_[idx];
@@ -1381,6 +1475,12 @@ void FieldGrid::generate_hybrid_flow() {
                 flow_vy_[idx] = vy;
             }
         }
+        }
+    };
+    if (pool != nullptr && height_ >= 32U) {
+        pool->parallel_for(0, height_, 8U, combine_flow_rows);
+    } else {
+        combine_flow_rows(0, height_);
     }
 }
 
@@ -1665,6 +1765,9 @@ void FieldGrid::step_pheromones(float dt, ThreadPool* pool) {
     const int w = static_cast<int>(width_);
     const int h = static_cast<int>(height_);
     const bool toroidal = (config_.topology == Topology::Toroidal);
+    if (phero_tile_cols_ == 0U || phero_tile_rows_ == 0U) {
+        init_pheromone_tiles();
+    }
 
     std::array<float, kPheromoneChannels> diff_alphas{};
     std::array<float, kPheromoneChannels> retains{};
@@ -1673,63 +1776,158 @@ void FieldGrid::step_pheromones(float dt, ThreadPool* pool) {
         retains[ch] = std::exp(-std::max(0.0f, config_.pheromone_decay[ch]) * dt);
     }
 
-    const size_t total_rows = static_cast<size_t>(kPheromoneChannels) * static_cast<size_t>(height_);
-    auto update_rows = [&](size_t task_begin, size_t task_end) {
-        for (size_t task = task_begin; task < task_end; ++task) {
-            const uint32_t ch = static_cast<uint32_t>(task / height_);
-            const size_t yu = task % height_;
-            const int y = static_cast<int>(yu);
-            const size_t row = yu * width_;
+    const int tcols = static_cast<int>(phero_tile_cols_);
+    const int trows = static_cast<int>(phero_tile_rows_);
+    const size_t ntiles = static_cast<size_t>(tcols) * static_cast<size_t>(trows);
 
+    struct EvalTask {
+        uint32_t ch;
+        uint32_t tx;
+        uint32_t ty;
+    };
+    std::vector<EvalTask> tasks;
+    tasks.reserve(kPheromoneChannels * ntiles);
+
+    for (uint32_t ch = 0; ch < kPheromoneChannels; ++ch) {
+        const auto& act = phero_tile_active_[ch];
+        auto& eval = phero_tile_eval_[ch];
+        auto& next = phero_tile_next_[ch];
+        if (act.size() != ntiles) {
+            phero_tile_active_[ch].assign(ntiles, 1U);
+            eval.assign(ntiles, 0U);
+            next.assign(ntiles, 0U);
+        }
+        std::fill(eval.begin(), eval.end(), 0U);
+        std::fill(next.begin(), next.end(), 0U);
+
+        for (int ty = 0; ty < trows; ++ty) {
+            for (int tx = 0; tx < tcols; ++tx) {
+                if (act[static_cast<size_t>(ty) * phero_tile_cols_ + static_cast<size_t>(tx)] == 0U) {
+                    continue;
+                }
+                static constexpr int kTdx[5] = {0, -1, 1, 0, 0};
+                static constexpr int kTdy[5] = {0, 0, 0, -1, 1};
+                for (int d = 0; d < 5; ++d) {
+                    int ntx = tx + kTdx[d];
+                    int nty = ty + kTdy[d];
+                    if (toroidal) {
+                        ntx = wrap_grid_index(ntx, tcols);
+                        nty = wrap_grid_index(nty, trows);
+                    } else if (ntx < 0 || ntx >= tcols || nty < 0 || nty >= trows) {
+                        continue;
+                    }
+                    eval[static_cast<size_t>(nty) * phero_tile_cols_ + static_cast<size_t>(ntx)] = 1U;
+                }
+            }
+        }
+        for (int ty = 0; ty < trows; ++ty) {
+            for (int tx = 0; tx < tcols; ++tx) {
+                if (eval[static_cast<size_t>(ty) * phero_tile_cols_ + static_cast<size_t>(tx)] != 0U) {
+                    tasks.push_back(EvalTask{ch, static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)});
+                }
+            }
+        }
+    }
+
+    if (tasks.empty()) {
+        return;
+    }
+
+    auto eval_tiles = [&](size_t t_beg, size_t t_end) {
+        for (size_t ti = t_beg; ti < t_end; ++ti) {
+            const EvalTask et = tasks[ti];
+            const uint32_t ch = et.ch;
             const float diff_alpha = diff_alphas[ch];
             const float retain = retains[ch];
             const auto& src = pheromone_[ch];
             auto& dst = pheromone_back_[ch];
 
-            const bool has_up = toroidal || (y > 0);
-            const bool has_down = toroidal || (y + 1 < h);
-            const size_t row_up = static_cast<size_t>(toroidal ? wrap_grid_index(y - 1, h) : std::max(0, y - 1)) * width_;
-            const size_t row_down = static_cast<size_t>(toroidal ? wrap_grid_index(y + 1, h) : std::min(h - 1, y + 1)) * width_;
+            const int x_start = static_cast<int>(et.tx * kPheroTileSize);
+            const int x_stop = std::min(w, x_start + static_cast<int>(kPheroTileSize));
+            const int y_start = static_cast<int>(et.ty * kPheroTileSize);
+            const int y_stop = std::min(h, y_start + static_cast<int>(kPheroTileSize));
 
-            for (int x = 0; x < w; ++x) {
-                const size_t idx = row + static_cast<size_t>(x);
-                const float self_v = src[idx];
-                float flux = 0.0f;
-                if (diff_alpha > 0.0f) {
-                    if (has_up) {
-                        flux += src[row_up + static_cast<size_t>(x)] - self_v;
-                    }
-                    if (has_down) {
-                        flux += src[row_down + static_cast<size_t>(x)] - self_v;
-                    }
-                    if (toroidal || x > 0) {
-                        const int xl = toroidal ? wrap_grid_index(x - 1, w) : (x - 1);
-                        flux += src[row + static_cast<size_t>(xl)] - self_v;
-                    }
-                    if (toroidal || x + 1 < w) {
-                        const int xr = toroidal ? wrap_grid_index(x + 1, w) : (x + 1);
-                        flux += src[row + static_cast<size_t>(xr)] - self_v;
-                    }
-                }
+            bool any_nonzero = false;
+            for (int y = y_start; y < y_stop; ++y) {
+                const size_t row = static_cast<size_t>(y) * width_;
+                const bool has_up = toroidal || (y > 0);
+                const bool has_down = toroidal || (y + 1 < h);
+                const size_t row_up = static_cast<size_t>(toroidal ? wrap_grid_index(y - 1, h) : std::max(0, y - 1)) * width_;
+                const size_t row_down = static_cast<size_t>(toroidal ? wrap_grid_index(y + 1, h) : std::min(h - 1, y + 1)) * width_;
 
-                float val = (self_v + diff_alpha * flux) * retain;
-                if (val < kFlushZeroThreshold) {
-                    val = 0.0f;
+                for (int x = x_start; x < x_stop; ++x) {
+                    const size_t idx = row + static_cast<size_t>(x);
+                    const float self_v = src[idx];
+                    float flux = 0.0f;
+                    if (diff_alpha > 0.0f) {
+                        if (has_up) {
+                            flux += src[row_up + static_cast<size_t>(x)] - self_v;
+                        }
+                        if (has_down) {
+                            flux += src[row_down + static_cast<size_t>(x)] - self_v;
+                        }
+                        if (toroidal || x > 0) {
+                            const int xl = toroidal ? wrap_grid_index(x - 1, w) : (x - 1);
+                            flux += src[row + static_cast<size_t>(xl)] - self_v;
+                        }
+                        if (toroidal || x + 1 < w) {
+                            const int xr = toroidal ? wrap_grid_index(x + 1, w) : (x + 1);
+                            flux += src[row + static_cast<size_t>(xr)] - self_v;
+                        }
+                    }
+
+                    float val = (self_v + diff_alpha * flux) * retain;
+                    if (val < kFlushZeroThreshold) {
+                        val = 0.0f;
+                    } else {
+                        any_nonzero = true;
+                    }
+                    dst[idx] = val;
                 }
-                dst[idx] = val;
             }
+            phero_tile_next_[ch][static_cast<size_t>(et.ty) * phero_tile_cols_ + et.tx] = any_nonzero ? 1U : 0U;
         }
     };
 
-    const size_t phero_grain = std::max<size_t>(24U, 8192U / std::max<size_t>(width_, 1U));
-    if (pool != nullptr) {
-        pool->parallel_for(0, total_rows, phero_grain, update_rows);
+    if (pool != nullptr && tasks.size() >= 16U) {
+        pool->parallel_for(0, tasks.size(), 8U, eval_tiles);
     } else {
-        update_rows(0, total_rows);
+        eval_tiles(0, tasks.size());
     }
 
     for (uint32_t ch = 0; ch < kPheromoneChannels; ++ch) {
         pheromone_[ch].swap(pheromone_back_[ch]);
+    }
+
+    // Zero newly-deactivated tiles in pheromone_back_ so both double buffers stay 0.0f on inactive tiles.
+    auto clean_retired = [&](size_t t_beg, size_t t_end) {
+        for (size_t ti = t_beg; ti < t_end; ++ti) {
+            const EvalTask et = tasks[ti];
+            const size_t tidx = static_cast<size_t>(et.ty) * phero_tile_cols_ + et.tx;
+            if (phero_tile_next_[et.ch][tidx] != 0U) {
+                continue;
+            }
+            auto& back = pheromone_back_[et.ch];
+            const int x_start = static_cast<int>(et.tx * kPheroTileSize);
+            const int x_stop = std::min(w, x_start + static_cast<int>(kPheroTileSize));
+            const int y_start = static_cast<int>(et.ty * kPheroTileSize);
+            const int y_stop = std::min(h, y_start + static_cast<int>(kPheroTileSize));
+            for (int y = y_start; y < y_stop; ++y) {
+                const size_t row = static_cast<size_t>(y) * width_;
+                std::fill(back.begin() + static_cast<ptrdiff_t>(row + static_cast<size_t>(x_start)),
+                          back.begin() + static_cast<ptrdiff_t>(row + static_cast<size_t>(x_stop)),
+                          0.0f);
+            }
+        }
+    };
+    if (pool != nullptr && tasks.size() >= 32U) {
+        pool->parallel_for(0, tasks.size(), 16U, clean_retired);
+    } else {
+        clean_retired(0, tasks.size());
+    }
+
+    for (uint32_t ch = 0; ch < kPheromoneChannels; ++ch) {
+        phero_tile_active_[ch].swap(phero_tile_next_[ch]);
     }
 }
 
@@ -1785,10 +1983,10 @@ float FieldGrid::sample_bilinear(const std::vector<float>& field, float wx, floa
     const float tx = fx - static_cast<float>(x0);
     const float ty = fy - static_cast<float>(y0);
 
-    const float v00 = field[index_of(x0, y0)];
-    const float v10 = field[index_of(x0 + 1, y0)];
-    const float v01 = field[index_of(x0, y0 + 1)];
-    const float v11 = field[index_of(x0 + 1, y0 + 1)];
+    const float v00 = std::atomic_ref<const float>(field[index_of(x0, y0)]).load(std::memory_order_relaxed);
+    const float v10 = std::atomic_ref<const float>(field[index_of(x0 + 1, y0)]).load(std::memory_order_relaxed);
+    const float v01 = std::atomic_ref<const float>(field[index_of(x0, y0 + 1)]).load(std::memory_order_relaxed);
+    const float v11 = std::atomic_ref<const float>(field[index_of(x0 + 1, y0 + 1)]).load(std::memory_order_relaxed);
 
     const float a = v00 + (v10 - v00) * tx;
     const float b = v01 + (v11 - v01) * tx;
@@ -2092,6 +2290,102 @@ void FieldGrid::emit_pheromone(uint32_t channel, float wx, float wy, float amoun
     world_to_grid(wx, wy, gx, gy);
     const size_t idx = static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx);
     pheromone_[channel][idx] = std::min(100.0f, pheromone_[channel][idx] + amount);
+    mark_pheromone_cell_active(channel, gx, gy);
+}
+
+namespace {
+
+[[nodiscard]] inline float atomic_take_nonneg(float& cell, float requested) noexcept {
+    std::atomic_ref<float> ref(cell);
+    float cur = ref.load(std::memory_order_relaxed);
+    for (;;) {
+        if (!(cur > 0.0f)) {
+            return 0.0f;
+        }
+        const float want = std::min(requested, cur);
+        const float next = std::max(0.0f, cur - want);
+        const float taken = cur - next;
+        if (ref.compare_exchange_weak(cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return taken;
+        }
+    }
+}
+
+inline void atomic_add_f32(float& cell, float amount) noexcept {
+    std::atomic_ref<float> ref(cell);
+    float cur = ref.load(std::memory_order_relaxed);
+    while (!ref.compare_exchange_weak(cur, cur + amount, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+}
+
+inline void atomic_add_clamped_f32(float& cell, float amount, float hi) noexcept {
+    std::atomic_ref<float> ref(cell);
+    float cur = ref.load(std::memory_order_relaxed);
+    for (;;) {
+        const float next = std::min(hi, cur + amount);
+        if (ref.compare_exchange_weak(cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+} // namespace
+
+float FieldGrid::atomic_graze_plant(float wx, float wy, float requested) noexcept {
+    if (!(requested > 0.0f) || !std::isfinite(requested) || width_ == 0 || height_ == 0) {
+        return 0.0f;
+    }
+    int gx = 0, gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    return atomic_take_nonneg(plant_biomass_[static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx)], requested);
+}
+
+float FieldGrid::atomic_consume_detritus(float wx, float wy, float requested) noexcept {
+    if (!(requested > 0.0f) || !std::isfinite(requested) || width_ == 0 || height_ == 0) {
+        return 0.0f;
+    }
+    int gx = 0, gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    return atomic_take_nonneg(detritus_[static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx)], requested);
+}
+
+float FieldGrid::atomic_consume_nutrient(float wx, float wy, float requested) noexcept {
+    if (!(requested > 0.0f) || !std::isfinite(requested) || width_ == 0 || height_ == 0) {
+        return 0.0f;
+    }
+    int gx = 0, gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    return atomic_take_nonneg(dissolved_nutrient_[static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx)], requested);
+}
+
+bool FieldGrid::atomic_deposit_detritus(float wx, float wy, float amount) noexcept {
+    if (!(amount > 0.0f) || !std::isfinite(amount) || width_ == 0 || height_ == 0) {
+        return false;
+    }
+    int gx = 0, gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    atomic_add_f32(detritus_[static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx)], amount);
+    return true;
+}
+
+bool FieldGrid::atomic_deposit_nutrient(float wx, float wy, float amount) noexcept {
+    if (!(amount > 0.0f) || !std::isfinite(amount) || width_ == 0 || height_ == 0) {
+        return false;
+    }
+    int gx = 0, gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    atomic_add_f32(dissolved_nutrient_[static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx)], amount);
+    return true;
+}
+
+void FieldGrid::atomic_emit_pheromone(uint32_t channel, float wx, float wy, float amount) noexcept {
+    if (channel >= kPheromoneChannels || !(amount > 0.0f) || !std::isfinite(amount) ||
+        width_ == 0 || height_ == 0) {
+        return;
+    }
+    int gx = 0, gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    atomic_add_clamped_f32(pheromone_[channel][static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx)], amount, 100.0f);
+    mark_pheromone_cell_active(channel, gx, gy);
 }
 
 namespace {
@@ -2194,25 +2488,105 @@ uint32_t FieldGrid::apply_terrain_sculpt_brush(float wx, float wy, float radius,
                 return false;
             }
             elevation_[idx] = new_h;
-            // Apply exact piecewise underwater/altitude cooling delta while preserving user temperature edits.
             const float cool_delta =
                 elevation_temp_cooling(old_h, sea_z, h_scale) -
                 elevation_temp_cooling(new_h, sea_z, h_scale);
             base_temperature_[idx] = std::clamp(base_temperature_[idx] + cool_delta, -40.0f, 80.0f);
+            record_dirty_cell(static_cast<uint32_t>(idx % width_), static_cast<uint32_t>(idx / width_));
             return true;
         }
     );
 
     if (modified > 0U) {
-        recompute_normals_and_slopes();
-        recompute_rivers_moisture_and_biomes();
-        recompute_rock_and_base_light();
         const size_t n = elevation_.size();
-        for (size_t i = 0; i < n; ++i) {
-            sunlight_[i] = base_light_[i] * cycle_.global_sunlight;
-            temperature_[i] = base_temperature_[i] + cycle_.global_temp_offset;
+        // Expand dirty rect by 2-cell halo for normal/slope/flow neighborhood stencil.
+        if (dirty_rect_.valid) {
+            dirty_rect_.x0 = (dirty_rect_.x0 >= 2U) ? (dirty_rect_.x0 - 2U) : 0U;
+            dirty_rect_.y0 = (dirty_rect_.y0 >= 2U) ? (dirty_rect_.y0 - 2U) : 0U;
+            dirty_rect_.x1 = std::min(width_ - 1U, dirty_rect_.x1 + 2U);
+            dirty_rect_.y1 = std::min(height_ - 1U, dirty_rect_.y1 + 2U);
         }
-        generate_hybrid_flow();
+        const uint64_t dirty_area = dirty_rect_.valid
+            ? (static_cast<uint64_t>(dirty_rect_.x1 - dirty_rect_.x0 + 1U) *
+               static_cast<uint64_t>(dirty_rect_.y1 - dirty_rect_.y0 + 1U))
+            : n;
+
+        // On continental grids (> 256x256), perform O(brush_area) localized recompute in < 0.5 ms
+        // instead of global O(N log N) 1M-cell river sort on every interactive brush drag.
+        if (n > 65536U && dirty_rect_.valid && dirty_area * 3ULL < n) {
+            const int w = static_cast<int>(width_);
+            const int h = static_cast<int>(height_);
+            const bool toroidal = (config_.topology == Topology::Toroidal);
+            const float land_span = std::max(h_scale - sea_z, 1e-4f);
+            const float sea_span = std::max(sea_z, 1e-4f);
+            const int x0 = static_cast<int>(dirty_rect_.x0);
+            const int x1 = static_cast<int>(dirty_rect_.x1);
+            const int y0 = static_cast<int>(dirty_rect_.y0);
+            const int y1 = static_cast<int>(dirty_rect_.y1);
+
+            for (int y = y0; y <= y1; ++y) {
+                const int ym = toroidal ? wrap_grid_index(y - 1, h) : std::max(0, y - 1);
+                const int yp = toroidal ? wrap_grid_index(y + 1, h) : std::min(h - 1, y + 1);
+                const float dy_span = (toroidal || (y > 0 && y + 1 < h)) ? (2.0f * cell_h_) : cell_h_;
+                for (int x = x0; x <= x1; ++x) {
+                    const int xm = toroidal ? wrap_grid_index(x - 1, w) : std::max(0, x - 1);
+                    const int xp = toroidal ? wrap_grid_index(x + 1, w) : std::min(w - 1, x + 1);
+                    const float dx_span = (toroidal || (x > 0 && x + 1 < w)) ? (2.0f * cell_w_) : cell_w_;
+                    const size_t idx = static_cast<size_t>(y) * width_ + static_cast<size_t>(x);
+
+                    const float z_xm = elevation_[static_cast<size_t>(y) * width_ + static_cast<size_t>(xm)];
+                    const float z_xp = elevation_[static_cast<size_t>(y) * width_ + static_cast<size_t>(xp)];
+                    const float z_ym = elevation_[static_cast<size_t>(ym) * width_ + static_cast<size_t>(x)];
+                    const float z_yp = elevation_[static_cast<size_t>(yp) * width_ + static_cast<size_t>(x)];
+                    const float dz_dx = (z_xp - z_xm) / std::max(dx_span, 1e-4f);
+                    const float dz_dy = (z_yp - z_ym) / std::max(dy_span, 1e-4f);
+                    const Vec3 nrm = Vec3{-dz_dx, -dz_dy, 1.0f}.normalized({0.0f, 0.0f, 1.0f});
+                    normal_x_[idx] = nrm.x;
+                    normal_y_[idx] = nrm.y;
+                    normal_z_[idx] = nrm.z;
+                    slope_[idx] = std::clamp(std::sqrt(nrm.x * nrm.x + nrm.y * nrm.y), 0.0f, 1.0f);
+
+                    const float z = elevation_[idx];
+                    if (z < sea_z) {
+                        moisture_[idx] = 1.0f;
+                    }
+                    const BiomeType bm = classify_biome(
+                        z, sea_z, sea_span, land_span, moisture_[idx], river_flux_[idx], base_temperature_[idx]
+                    );
+                    biome_[idx] = static_cast<uint8_t>(bm);
+
+                    const bool was_rock = (rock_[idx] != 0U);
+                    const bool now_rock = (z / h_scale) >= config_.rock_threshold;
+                    rock_[idx] = now_rock ? 1U : 0U;
+                    if (was_rock && !now_rock) {
+                        ++passable_cells_;
+                    } else if (!was_rock && now_rock && passable_cells_ > 1U) {
+                        --passable_cells_;
+                    }
+
+                    if (z < sea_z) {
+                        const float depth_norm = std::clamp((sea_z - z) / sea_span, 0.0f, 1.0f);
+                        base_light_[idx] = std::clamp(0.08f + 0.88f * std::exp(-3.2f * depth_norm), 0.10f, 0.96f);
+                    } else {
+                        const float aspect_light = 0.75f + 0.25f * std::clamp(nrm.z, 0.0f, 1.0f);
+                        const float canopy_scale = (bm == BiomeType::Forest) ? 0.88f : 1.0f;
+                        base_light_[idx] = std::clamp(aspect_light * canopy_scale, 0.50f, 1.0f);
+                    }
+                    sunlight_[idx] = base_light_[idx] * cycle_.global_sunlight;
+                    temperature_[idx] = base_temperature_[idx] + cycle_.global_temp_offset;
+                }
+            }
+        } else {
+            dirty_rect_.full_refresh = true;
+            recompute_normals_and_slopes();
+            recompute_rivers_moisture_and_biomes();
+            recompute_rock_and_base_light();
+            for (size_t i = 0; i < n; ++i) {
+                sunlight_[i] = base_light_[i] * cycle_.global_sunlight;
+                temperature_[i] = base_temperature_[i] + cycle_.global_temp_offset;
+            }
+            generate_hybrid_flow();
+        }
     }
     return modified;
 }
@@ -2275,6 +2649,9 @@ uint32_t FieldGrid::apply_pheromone_brush(
         [&](size_t idx, float falloff) -> bool {
             const float delta = amount * (0.35f + 0.65f * falloff);
             pheromone_[channel][idx] = std::clamp(pheromone_[channel][idx] + delta, 0.0f, 100.0f);
+            if (pheromone_[channel][idx] > 0.0f) {
+                mark_pheromone_cell_active(channel, static_cast<int>(idx % width_), static_cast<int>(idx / width_));
+            }
             return true;
         }
     );

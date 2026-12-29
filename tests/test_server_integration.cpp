@@ -356,16 +356,20 @@ void test_websocket_binary_stream_and_commands() {
         return false;
     }));
 
-    // Send request_keyframe while paused -> must wake sim_thread and return keyframe FRAME_DELTA
+    // Send set_view AOI update + request_keyframe while paused -> must wake sim_thread and return v3 keyframe FRAME_DELTA with macro section
     const size_t frames_before_kf = frames.size();
+    const auto view_cmd = cc::ws_encode_text("{\"cmd\":\"set_view\",\"x\":64,\"y\":64,\"z\":50,\"dist\":180,\"aoi\":120}", true);
     const auto kf_cmd = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
+    CC_CHECK(send_all(fd, view_cmd.data(), view_cmd.size()));
     CC_CHECK(send_all(fd, kf_cmd.data(), kf_cmd.size()));
     CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = frames_before_kf; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary &&
                 fs[i].payload.size() >= 4 &&
                 fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
-                (fs[i].payload[2] & 4U) != 0U) {
+                fs[i].payload[1] == cc::kWireProtocolVersion &&
+                (fs[i].payload[2] & cc::kFrameFlagKeyframe) != 0U &&
+                (fs[i].payload[2] & cc::kFrameFlagHasMacro) != 0U) {
                 return true;
             }
         }

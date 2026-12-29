@@ -34,10 +34,12 @@ constexpr uint32_t kMaxBrainSynapses = 192;
 constexpr uint8_t kMinActiveHidden = 2;
 constexpr uint8_t kMaxActiveHidden = static_cast<uint8_t>(kBrainHiddenCount);
 
-constexpr float kBrainWeightScale = 1.0f / 256.0f; // Q8.8 base weight scale
-constexpr float kBrainBaseWeightMax = 8.0f;        // [-8.0, +8.0] -> [-2048, +2048]
-constexpr float kBrainLiveWeightMax = 6.0f;        // Runtime plastic weight clamp
-constexpr float kBrainPlasticRateMax = 0.6f;       // plastic_q [-127..127] -> [-0.6, +0.6]
+constexpr float kBrainWeightScale = 1.0f / 256.0f;     // Q8.8 base weight scale
+constexpr float kBrainBaseWeightMax = 8.0f;            // [-8.0, +8.0] -> [-2048, +2048]
+constexpr float kBrainLiveWeightMax = 6.0f;            // Runtime plastic weight clamp
+constexpr float kBrainLiveWeightScale = 1.0f / 4096.0f;// Q3.12 live plastic weight scale (16x Q8.8)
+constexpr int16_t kBrainLiveWeightMaxQ = 24576;        // 6.0f * 4096.0f = 24576 <= 32767
+constexpr float kBrainPlasticRateMax = 0.6f;           // plastic_q [-127..127] -> [-0.6, +0.6]
 constexpr float kBrainTauMin = 0.05f;              // Seconds
 constexpr float kBrainTauMax = 8.0f;               // Seconds
 constexpr float kBrainBiasMax = 2.0f;
@@ -193,6 +195,17 @@ struct BrainGenome {
     uint8_t  active_hidden = 6;       // Evolvable active hidden count [2..20]
     uint8_t  plasticity_decay_q = 24; // Homeostatic weight return-to-baseline rate [0..255]
 
+    // Derived execution caches populated by sanitize_brain() (excluded from genetic operator== & hash):
+    std::array<float, kBrainHiddenCount> hidden_inv_tau{
+        2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f,
+        2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f
+    };
+    uint16_t recurrent_syn_begin = 0; // First synapse index with src >= kBrainHiddenBase
+    uint16_t plastic_syn_begin = 0;   // First enabled plastic synapse index
+    uint16_t plastic_syn_end = 0;     // One-past-last enabled plastic synapse index
+    uint16_t plastic_syn_count = 0;   // Number of enabled synapses with plastic_q != 0
+    bool caches_valid = false;
+
     constexpr bool operator==(const BrainGenome& o) const noexcept {
         if (synapse_count != o.synapse_count ||
             active_hidden != o.active_hidden ||
@@ -219,14 +232,38 @@ struct BrainGenome {
     }
 };
 
+[[nodiscard]] constexpr int16_t brain_encode_live_weight(float w) noexcept {
+    if (!(w == w)) {
+        return 0;
+    }
+    const float clamped = w > kBrainLiveWeightMax ? kBrainLiveWeightMax
+                        : (w < -kBrainLiveWeightMax ? -kBrainLiveWeightMax : w);
+    const float scaled = clamped * 4096.0f;
+    const int iv = static_cast<int>(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    return static_cast<int16_t>(iv > kBrainLiveWeightMaxQ ? kBrainLiveWeightMaxQ
+                               : (iv < -kBrainLiveWeightMaxQ ? -kBrainLiveWeightMaxQ : iv));
+}
+
+[[nodiscard]] constexpr float brain_decode_live_weight(int16_t wq) noexcept {
+    return static_cast<float>(wq) * kBrainLiveWeightScale;
+}
+
 struct BrainRuntimeState {
-    std::array<float, kBrainHiddenCount> hidden{};        // Persistent recurrent state [-1, 1]
-    std::array<float, kMaxBrainSynapses> live_weights{};  // Lifetime-adapted weights (init from genome)
-    std::array<float, kBrainDriveCount> drives{};         // Hunger, Fear, Mating, Social, Fatigue
-    float last_reward_mod = 0.0f;                         // Cached 3-factor neuromodulator [-1, 1]
+    std::array<float, kBrainHiddenCount> hidden{};          // Persistent recurrent state [-1, 1]
+    std::array<int16_t, kMaxBrainSynapses> live_weights_q{};// Q3.12 lifetime-adapted weights (init from genome)
+    std::array<float, kBrainDriveCount> drives{};           // Hunger, Fear, Mating, Social, Fatigue
+    float last_reward_mod = 0.0f;                           // Cached 3-factor neuromodulator [-1, 1]
     float prev_energy_frac = 0.5f;
     float prev_hp_frac = 1.0f;
     float prev_toxin = 0.0f;
+
+    [[nodiscard]] constexpr float live_weight(size_t idx) const noexcept {
+        return brain_decode_live_weight(live_weights_q[idx]);
+    }
+
+    constexpr void set_live_weight(size_t idx, float w) noexcept {
+        live_weights_q[idx] = brain_encode_live_weight(w);
+    }
 };
 
 struct BrainDriveContext {
@@ -336,7 +373,8 @@ void step_brain(
     BrainRuntimeState& state,
     std::array<float, kBrainOutputCount>& out_outputs,
     BrainDebugState* debug_out = nullptr,
-    bool apply_plasticity = true
+    bool apply_plasticity = true,
+    bool fast_math = false
 ) noexcept;
 
 // Translates the 28 CTRNN output values into a clamped ActuatorState.

@@ -824,6 +824,96 @@ void main() {
 }
 `;
 
+const MACRO_VS = `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+
+layout(location = 3) in vec4 a_macPosRad;  // cx, cy, cz, radius
+layout(location = 4) in vec4 a_macRotCol;  // yaw, pitch, rgPacked, bFlagsPacked
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out vec3 v_color;
+flat out int v_flags;
+
+void main() {
+  float rad = max(a_macPosRad.w, 1.0);
+  float len = rad * 1.65;
+  float rxy = rad * 0.62;
+  // Center unit [0..1] capsule around CoM (-0.5..+0.5 along forward axis)
+  vec3 lp = vec3((a_pos.x - 0.5) * len, a_pos.y * rxy, a_pos.z * rxy);
+
+  float cy = cos(a_macRotCol.x), sy = sin(a_macRotCol.x);
+  float cp = cos(a_macRotCol.y), sp = sin(a_macRotCol.y);
+
+  // Pitch around local Y (Z-up right-handed), then Yaw around Z
+  vec3 pp = vec3(lp.x * cp + lp.z * sp, lp.y, -lp.x * sp + lp.z * cp);
+  vec3 wp = a_macPosRad.xyz + vec3(pp.x * cy - pp.y * sy, pp.x * sy + pp.y * cy, pp.z);
+
+  vec3 pn = vec3(a_normal.x * cp + a_normal.z * sp, a_normal.y, -a_normal.x * sp + a_normal.z * cp);
+  vec3 wn = normalize(vec3(pn.x * cy - pn.y * sy, pn.x * sy + pn.y * cy, pn.z));
+
+  float rg = a_macRotCol.z;
+  float g8 = floor(rg / 256.0);
+  float r8 = rg - g8 * 256.0;
+  float bf = a_macRotCol.w;
+  float fl = floor(bf / 256.0);
+  float b8 = bf - fl * 256.0;
+
+  v_worldPos = wp;
+  v_normal = wn;
+  v_color = vec3(r8, g8, b8) * (1.0 / 255.0);
+  v_flags = int(fl + 0.5);
+  gl_Position = u_viewProj * vec4(wp, 1.0);
+}
+`;
+
+const MACRO_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec3 v_worldPos;
+in vec3 v_normal;
+in vec3 v_color;
+flat in int v_flags;
+
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform float u_seaZ;
+uniform vec2 u_fogStartEnd;
+
+out vec4 outColor;
+
+void main() {
+  vec3 N = normalize(v_normal);
+  vec3 base = v_color;
+  if ((v_flags & 1) != 0) {
+    float lum = dot(base, vec3(0.299, 0.587, 0.114));
+    base = mix(base, vec3(lum * 0.72), 0.62);
+  }
+  float glow = ((v_flags & 2) != 0) ? 0.45 : 0.0;
+  float ndl = clamp((dot(N, u_sunDir) + 0.30) / 1.30, 0.0, 1.0);
+  vec3 hemi = mix(vec3(0.18, 0.21, 0.24), u_skyColor * 0.88, N.z * 0.5 + 0.5);
+  vec3 lit = base * (hemi + u_sunColor * (ndl * 0.95)) + base * glow;
+
+  if (v_worldPos.z < u_seaZ) {
+    float sub = u_seaZ - v_worldPos.z;
+    float absT = 1.0 - exp(-sub * 0.020);
+    lit = mix(lit, vec3(0.04, 0.19, 0.28), absT * 0.42);
+  }
+
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  lit = mix(lit, u_horizonColor, fogT * fogT);
+  outColor = vec4(lit, 1.0);
+}
+`;
+
 // ============================================================================
 // WebGL2 Helpers
 // ============================================================================
@@ -1051,11 +1141,17 @@ export class WorldRenderer {
     this._scratchQRoll = [Math.SQRT1_2, Math.SQRT1_2, 0, 0];
     this._scratchQFin = [1, 0, 0, 0];
     this._scratchQVis = [1, 0, 0, 0];
+    this._scratchQLod2 = [1, 0, 0, 0];
     this._scratchVisDir = [1, 0, 0];
     this._scratchSelPose = [0, 0, 0, 0, 0, 0];
     this._scratchPosBuf = [0, 0, 0, 0, 0, 0];
+    this._frustumPlanes = new Float32Array(24); // 6 planes * (nx, ny, nz, d)
 
     this.floraSites = []; // Precomputed deterministic biome flora sites
+    this.floraChunks = [];
+    this.floraChunkCols = 0;
+    this.floraChunkRows = 0;
+    this.floraChunkSize = 256.0;
 
     if (this.gl) {
       this._initGL();
@@ -1070,6 +1166,7 @@ export class WorldRenderer {
     this.shadowProg = linkProgram(gl, SHADOW_VS, SHADOW_FS);
     this.floraProg = linkProgram(gl, FLORA_VS, FLORA_FS);
     this.microProg = linkProgram(gl, MICRO_VS, MICRO_FS);
+    this.macroProg = linkProgram(gl, MACRO_VS, MACRO_FS);
 
     this.uTerrain = this._getUniforms(this.terrainProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
@@ -1091,6 +1188,10 @@ export class WorldRenderer {
     this.uMicro = this._getUniforms(this.microProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
       'u_time', 'u_fogStartEnd',
+    ]);
+    this.uMacro = this._getUniforms(this.macroProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_seaZ', 'u_fogStartEnd',
     ]);
 
     const creatureAttribs = [
@@ -1131,6 +1232,10 @@ export class WorldRenderer {
         { loc: 3, size: 4, offset: 0 },
         { loc: 4, size: 4, offset: 4 },
       ]),
+      macro:  createInstancedBucket(gl, createTaperedCapsule(5, 3),  4096, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
     };
 
     // Dynamic RGBA8 textures for ecology, pheromones, and 16-bit packed heightfield
@@ -1139,6 +1244,8 @@ export class WorldRenderer {
     this.heightTex = this._createDataTex(gl.NEAREST);
     this._texW = 0;
     this._texH = 0;
+    this._ovBufW = 0;
+    this._ovBufH = 0;
     this._heightTexW = 0;
     this._heightTexH = 0;
     this._ecoTexW = 0;
@@ -1146,6 +1253,7 @@ export class WorldRenderer {
     this._pheroTexW = 0;
     this._pheroTexH = 0;
     this._rgbaBuf = null;
+    this._ovRgbaBuf = null;
   }
 
   _getUniforms(prog, names) {
@@ -1218,8 +1326,13 @@ export class WorldRenderer {
     this.camera.pitch = clamp(this.camera.pitch + dy * 0.0052, 0.04, 1.54);
   }
 
+  maxCamDist(world) {
+    if (!world) return 28000;
+    return Math.max(3400, Math.max(world.worldWidth, world.worldHeight) * 1.65);
+  }
+
   zoomBy(factor, cursorWorld = null, world = null) {
-    const nextDist = clamp(this.camera.distance * factor, 32, 3400);
+    const nextDist = clamp(this.camera.distance * factor, 32, this.maxCamDist(world));
     if (cursorWorld && factor < 1.0 && world) {
       const pull = (1.0 - nextDist / this.camera.distance) * 0.35;
       this.camera.targetX = lerp(this.camera.targetX, clamp(cursorWorld.x, 0, world.worldWidth), pull);
@@ -1260,6 +1373,35 @@ export class WorldRenderer {
     mat4LookAt(cam.eye, [cam.targetX, cam.targetY, cam.targetZ], [0, 0, 1], this.viewMat);
     mat4Multiply(this.projMat, this.viewMat, this.viewProj);
     mat4Invert(this.viewProj, this.invViewProj);
+    this._extractFrustumPlanes();
+  }
+
+  _extractFrustumPlanes() {
+    const m = this.viewProj;
+    const p = this._frustumPlanes;
+    const setPlane = (off, a, b, c, d) => {
+      const invL = 1.0 / (Math.hypot(a, b, c) || 1.0);
+      p[off]     = a * invL;
+      p[off + 1] = b * invL;
+      p[off + 2] = c * invL;
+      p[off + 3] = d * invL;
+    };
+    setPlane(0,  m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]); // Left
+    setPlane(4,  m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]); // Right
+    setPlane(8,  m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]); // Bottom
+    setPlane(12, m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]); // Top
+    setPlane(16, m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]); // Near
+    setPlane(20, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]); // Far
+  }
+
+  _inFrustum(x, y, z, r) {
+    const p = this._frustumPlanes;
+    for (let o = 0; o < 24; o += 4) {
+      if (p[o] * x + p[o + 1] * y + p[o + 2] * z + p[o + 3] < -r) {
+        return false;
+      }
+    }
+    return true;
   }
 
   screenToRay(sx, sy) {
@@ -1385,6 +1527,95 @@ export class WorldRenderer {
     this._rebuildFloraSites(world, fields);
   }
 
+  _patchTerrainMesh(world, fields, rect) {
+    const gl = this.gl;
+    const gw = fields.width;
+    const gh = fields.height;
+    if (!this.terrainVao || !this._terrainVerts || this.terrainGridW !== gw || this.terrainGridH !== gh) {
+      this._rebuildTerrainMesh(world, fields);
+      return;
+    }
+
+    const ww = world.worldWidth;
+    const wh = world.worldHeight;
+    const hScale = world.terrainHeightScale / 65535.0;
+    const hArr = fields.heightU16;
+    const biomes = fields.biome;
+    const moist = fields.moisture;
+    const rflux = fields.riverFlux;
+    const verts = this._terrainVerts;
+    const cw = ww / gw;
+    const ch = wh / gh;
+
+    const y0 = Math.max(0, rect.y0 - 1);
+    const y1 = Math.min(gh - 1, rect.y1 + 1);
+    const x0 = Math.max(0, rect.x0 - 1);
+    const x1 = Math.min(gw - 1, rect.x1 + 1);
+
+    const hAt = (gx, gy) => {
+      const cx = gx < 0 ? 0 : (gx >= gw ? gw - 1 : gx);
+      const cy = gy < 0 ? 0 : (gy >= gh ? gh - 1 : gy);
+      return hArr[cy * gw + cx] * hScale;
+    };
+
+    for (let gy = y0; gy <= y1; ++gy) {
+      const wy = gy === 0 ? 0.0 : (gy === gh - 1 ? wh : (gy + 0.5) * ch);
+      for (let gx = x0; gx <= x1; ++gx) {
+        const wx = gx === 0 ? 0.0 : (gx === gw - 1 ? ww : (gx + 0.5) * cw);
+        const idx = gy * gw + gx;
+        const wz = hArr[idx] * hScale;
+
+        const dzdx = (hAt(gx + 1, gy) - hAt(gx - 1, gy)) / (2.0 * cw);
+        const dzdy = (hAt(gx, gy + 1) - hAt(gx, gy - 1)) / (2.0 * ch);
+        let nx = -dzdx, ny = -dzdy, nz = 1.0;
+        const nLen = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nLen; ny /= nLen; nz /= nLen;
+
+        const o = idx * 12;
+        verts[o]      = wx;
+        verts[o + 1]  = wy;
+        verts[o + 2]  = wz;
+        verts[o + 3]  = nx;
+        verts[o + 4]  = ny;
+        verts[o + 5]  = nz;
+        verts[o + 6]  = (gx + 0.5) / gw;
+        verts[o + 7]  = (gy + 0.5) / gh;
+        verts[o + 8]  = biomes[idx] / 6.0;
+        verts[o + 9]  = moist[idx] / 255.0;
+        verts[o + 10] = rflux[idx] / 255.0;
+        verts[o + 11] = clamp(1.0 - nz, 0.0, 1.0);
+      }
+    }
+
+    const floatBegin = y0 * gw * 12;
+    const floatEnd = (y1 + 1) * gw * 12;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, floatBegin * 4, verts.subarray(floatBegin, floatEnd));
+
+    // Partial row-band update for heightTex
+    if (this._heightTexW === gw && this._heightTexH === gh && this._rgbaBuf) {
+      const rowCount = y1 - y0 + 1;
+      const cellBegin = y0 * gw;
+      const cellEnd = (y1 + 1) * gw;
+      const buf = this._rgbaBuf;
+      for (let i = cellBegin; i < cellEnd; ++i) {
+        const v = hArr[i];
+        const o = i * 4;
+        buf[o] = (v >> 8) & 255;
+        buf[o + 1] = v & 255;
+        buf[o + 2] = biomes[i];
+        buf[o + 3] = 255;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+      gl.texSubImage2D(
+        gl.TEXTURE_2D, 0, 0, y0, gw, rowCount, gl.RGBA, gl.UNSIGNED_BYTE,
+        buf.subarray(cellBegin * 4, cellEnd * 4)
+      );
+    } else {
+      this._uploadHeightTex(fields);
+    }
+  }
+
   _rebuildWaterMesh(world) {
     const gl = this.gl;
     const grid = this.qualityCfg.waterGrid;
@@ -1473,8 +1704,8 @@ export class WorldRenderer {
     const seaZ = world.seaZ;
     const seed = world.seed | 0;
 
-    // Sample every 2nd grid cell with jitter for rich, non-grid natural biome distribution
-    const step = Math.max(1, Math.floor(gw / 64));
+    // Sample biome cells with adaptive continental cap (~220x220 samples max) and partition into 256u chunks
+    const step = Math.max(1, Math.floor(gw / (gw > 256 ? 220 : 64)));
     for (let gy = 1; gy < gh - 1; gy += step) {
       for (let gx = 1; gx < gw - 1; gx += step) {
         const idx = gy * gw + gx;
@@ -1497,46 +1728,56 @@ export class WorldRenderer {
         const slope = Math.hypot(slx, sly);
 
         if (biome === 4 && depth < -1.0 && slope < 0.75) {
-          // Forest: trees + understory shrubs
           if (r0 < 0.72) {
-            sites.push({ kind: 'tree', idx, x: wx, y: wy, z: wz - 0.3, baseScale: 13 + r3 * 12, r: 0.16 + r1 * 0.10, g: 0.42 + r2 * 0.16, b: 0.15 + r1 * 0.06, yaw, prio: r0 });
+            sites.push({ kind: 'tree', gx, gy, x: wx, y: wy, z: wz - 0.3, baseScale: 13 + r3 * 12, r: 0.16 + r1 * 0.10, g: 0.42 + r2 * 0.16, b: 0.15 + r1 * 0.06, yaw, prio: r0 });
           } else {
-            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.2, baseScale: 6 + r3 * 5, r: 0.20, g: 0.50 + r2 * 0.12, b: 0.18, yaw, prio: r0 });
+            sites.push({ kind: 'shrub', gx, gy, x: wx, y: wy, z: wz - 0.2, baseScale: 6 + r3 * 5, r: 0.20, g: 0.50 + r2 * 0.12, b: 0.18, yaw, prio: r0 });
           }
         } else if (biome === 3 && depth < -0.5 && slope < 0.65) {
-          // Meadow: vibrant grass shrubs + scattered lone trees
           if (r0 < 0.14) {
-            sites.push({ kind: 'tree', idx, x: wx, y: wy, z: wz - 0.3, baseScale: 11 + r3 * 9, r: 0.24 + r1 * 0.08, g: 0.52 + r2 * 0.14, b: 0.18, yaw, prio: r0 });
+            sites.push({ kind: 'tree', gx, gy, x: wx, y: wy, z: wz - 0.3, baseScale: 11 + r3 * 9, r: 0.24 + r1 * 0.08, g: 0.52 + r2 * 0.14, b: 0.18, yaw, prio: r0 });
           } else if (r0 < 0.72) {
-            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.15, baseScale: 5.5 + r3 * 4.5, r: 0.26 + r1 * 0.10, g: 0.58 + r2 * 0.16, b: 0.18, yaw, prio: r0 });
+            sites.push({ kind: 'shrub', gx, gy, x: wx, y: wy, z: wz - 0.15, baseScale: 5.5 + r3 * 4.5, r: 0.26 + r1 * 0.10, g: 0.58 + r2 * 0.16, b: 0.18, yaw, prio: r0 });
           }
         } else if (biome === 2 && depth < 1.5 && slope < 0.6) {
-          // Beach / Marsh: coastal reeds & occasional shore rock
           if (r0 < 0.34 && depth < 0.2) {
-            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.1, baseScale: 5.0 + r3 * 5.0, r: 0.38, g: 0.54 + r2 * 0.1, b: 0.22, yaw, prio: r0 });
+            sites.push({ kind: 'shrub', gx, gy, x: wx, y: wy, z: wz - 0.1, baseScale: 5.0 + r3 * 5.0, r: 0.38, g: 0.54 + r2 * 0.1, b: 0.22, yaw, prio: r0 });
           } else if (r0 > 0.88) {
-            sites.push({ kind: 'rock', idx, x: wx, y: wy, z: wz - 0.4, baseScale: 3.5 + r3 * 5.0, r: 0.44, g: 0.43, b: 0.41, yaw, prio: r0 * 0.5 });
+            sites.push({ kind: 'rock', gx, gy, x: wx, y: wy, z: wz - 0.4, baseScale: 3.5 + r3 * 5.0, r: 0.44, g: 0.43, b: 0.41, yaw, prio: r0 * 0.5 });
           }
         } else if ((biome === 1 || biome === 0) && depth > 3.0 && depth < 42.0) {
-          // Shallows Reef & mid-depth: swaying underwater kelp + reef boulders
           if (r0 < 0.55) {
             const maxKelpH = Math.max(4.0, Math.min(depth * 0.85, 22.0));
-            sites.push({ kind: 'kelp', idx, x: wx, y: wy, z: wz - 0.2, baseScale: Math.min(maxKelpH, 9 + r3 * 12), r: 0.12 + r1 * 0.08, g: 0.52 + r2 * 0.18, b: 0.28 + r1 * 0.12, yaw, prio: r0 });
+            sites.push({ kind: 'kelp', gx, gy, x: wx, y: wy, z: wz - 0.2, baseScale: Math.min(maxKelpH, 9 + r3 * 12), r: 0.12 + r1 * 0.08, g: 0.52 + r2 * 0.18, b: 0.28 + r1 * 0.12, yaw, prio: r0 });
           } else if (r0 > 0.86 && depth < 24.0) {
-            sites.push({ kind: 'rock', idx, x: wx, y: wy, z: wz - 0.5, baseScale: 4.0 + r3 * 6.0, r: 0.36 + r1 * 0.12, g: 0.40 + r2 * 0.10, b: 0.38, yaw, prio: r0 * 0.5 });
+            sites.push({ kind: 'rock', gx, gy, x: wx, y: wy, z: wz - 0.5, baseScale: 4.0 + r3 * 6.0, r: 0.36 + r1 * 0.12, g: 0.40 + r2 * 0.10, b: 0.38, yaw, prio: r0 * 0.5 });
           }
         } else if ((biome === 5 || biome === 6) && depth < -1.0) {
-          // Desert / Alpine: weathered boulders & sparse scrub
           if (r0 < 0.22) {
             const isAlpine = biome === 6;
-            sites.push({ kind: 'rock', idx, x: wx, y: wy, z: wz - 0.4, baseScale: 4.5 + r3 * 6.5, r: isAlpine ? 0.48 : 0.62, g: isAlpine ? 0.50 : 0.48, b: isAlpine ? 0.54 : 0.34, yaw, prio: r0 });
+            sites.push({ kind: 'rock', gx, gy, x: wx, y: wy, z: wz - 0.4, baseScale: 4.5 + r3 * 6.5, r: isAlpine ? 0.48 : 0.62, g: isAlpine ? 0.50 : 0.48, b: isAlpine ? 0.54 : 0.34, yaw, prio: r0 });
           } else if (biome === 5 && r0 > 0.86) {
-            sites.push({ kind: 'shrub', idx, x: wx, y: wy, z: wz - 0.1, baseScale: 4.0 + r3 * 3.5, r: 0.46, g: 0.50, b: 0.24, yaw, prio: r0 });
+            sites.push({ kind: 'shrub', gx, gy, x: wx, y: wy, z: wz - 0.1, baseScale: 4.0 + r3 * 3.5, r: 0.46, g: 0.50, b: 0.24, yaw, prio: r0 });
           }
         }
       }
     }
     this.floraSites = sites;
+
+    const cSize = 256.0;
+    this.floraChunkSize = cSize;
+    const cols = Math.max(1, Math.ceil(ww / cSize));
+    const rows = Math.max(1, Math.ceil(wh / cSize));
+    this.floraChunkCols = cols;
+    this.floraChunkRows = rows;
+    const chunks = Array.from({ length: cols * rows }, () => []);
+    for (let i = 0; i < sites.length; ++i) {
+      const s = sites[i];
+      const cx = clamp(Math.floor(s.x / cSize), 0, cols - 1);
+      const cy = clamp(Math.floor(s.y / cSize), 0, rows - 1);
+      chunks[cy * cols + cx].push(s);
+    }
+    this.floraChunks = chunks;
   }
 
   _uploadHeightTex(fields) {
@@ -1570,15 +1811,16 @@ export class WorldRenderer {
 
   _uploadDynamicFieldTextures(fields) {
     const gl = this.gl;
-    const gw = fields.width, gh = fields.height;
-    const n = gw * gh;
+    const ow = fields.overlayWidth || fields.width;
+    const oh = fields.overlayHeight || fields.height;
+    const n = ow * oh;
     if (n === 0) return;
-    if (this._texW !== gw || this._texH !== gh || !this._rgbaBuf) {
-      this._texW = gw;
-      this._texH = gh;
-      this._rgbaBuf = new Uint8Array(n * 4);
+    if (this._ovBufW !== ow || this._ovBufH !== oh || !this._ovRgbaBuf) {
+      this._ovBufW = ow;
+      this._ovBufH = oh;
+      this._ovRgbaBuf = new Uint8Array(n * 4);
     }
-    const buf = this._rgbaBuf;
+    const buf = this._ovRgbaBuf;
 
     if ((fields.dirtyMask & (FIELD_LAYER.PLANT | FIELD_LAYER.NUTRIENT | FIELD_LAYER.DETRITUS | FIELD_LAYER.TEMPERATURE)) !== 0) {
       const pl = fields.plant, nu = fields.nutrient, de = fields.detritus, te = fields.temperature;
@@ -1590,12 +1832,12 @@ export class WorldRenderer {
         buf[o + 3] = te ? te[i] : 128;
       }
       gl.bindTexture(gl.TEXTURE_2D, this.ecoTex);
-      if (this._ecoTexW === gw && this._ecoTexH === gh) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      if (this._ecoTexW === ow && this._ecoTexH === oh) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, ow, oh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
       } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        this._ecoTexW = gw;
-        this._ecoTexH = gh;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ow, oh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        this._ecoTexW = ow;
+        this._ecoTexH = oh;
       }
     }
 
@@ -1609,12 +1851,12 @@ export class WorldRenderer {
         buf[o + 3] = 255;
       }
       gl.bindTexture(gl.TEXTURE_2D, this.pheroTex);
-      if (this._pheroTexW === gw && this._pheroTexH === gh) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      if (this._pheroTexW === ow && this._pheroTexH === oh) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, ow, oh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
       } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        this._pheroTexW = gw;
-        this._pheroTexH = gh;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ow, oh, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        this._pheroTexW = ow;
+        this._pheroTexH = oh;
       }
     }
 
@@ -1698,8 +1940,13 @@ export class WorldRenderer {
     }
 
     if (fields.terrainDirty) {
-      this._rebuildTerrainMesh(world, fields);
+      if (fields.terrainDirtyRect && this.terrainVao && this.terrainGridW === fields.width && this.terrainGridH === fields.height) {
+        this._patchTerrainMesh(world, fields, fields.terrainDirtyRect);
+      } else {
+        this._rebuildTerrainMesh(world, fields);
+      }
       fields.terrainDirty = false;
+      fields.terrainDirtyRect = null;
     }
     if (fields.dirtyMask !== 0) {
       this._uploadDynamicFieldTextures(fields);
@@ -1835,6 +2082,9 @@ export class WorldRenderer {
     }
     gl.enable(gl.CULL_FACE);
 
+    // 3b-Macro. Continental Macro-Impostor Tier (LOD 3: up to 131k+ distant organisms in 1 Draw Call, zero per-frame JS loop)
+    drawCalls += this._drawMacroBucket(state, world, sunDir, sunColor, skyColor, horizonColor, fogStart, fogEnd);
+
     // 3c. Lightweight Micro-Fauna Swarms (1 Instanced Draw Call)
     this._populateMicroBucket(state);
     if (this.buckets.micro.count > 0) {
@@ -1908,6 +2158,42 @@ export class WorldRenderer {
     return 1;
   }
 
+  _drawMacroBucket(state, world, sunDir, sunColor, skyColor, horizonColor, fogStart, fogEnd) {
+    const mac = state.macroEntities;
+    if (!mac || mac.count === 0) return 0;
+    const gl = this.gl;
+    const bMacro = this.buckets.macro;
+
+    if (mac.dirty || bMacro.count !== mac.count) {
+      if (mac.count > bMacro.capacity) {
+        let cap = bMacro.capacity;
+        while (cap < mac.count) cap *= 2;
+        bMacro.capacity = cap;
+        gl.bindBuffer(gl.ARRAY_BUFFER, bMacro.instBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, cap * bMacro.floatsPerInstance * 4, gl.DYNAMIC_DRAW);
+      } else {
+        gl.bindBuffer(gl.ARRAY_BUFFER, bMacro.instBuf);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, mac.data.subarray(0, mac.count * 8));
+      bMacro.count = mac.count;
+      mac.dirty = false;
+    }
+
+    gl.enable(gl.CULL_FACE);
+    gl.useProgram(this.macroProg);
+    gl.uniformMatrix4fv(this.uMacro.u_viewProj, false, this.viewProj);
+    gl.uniform3fv(this.uMacro.u_camPos, this.camera.eye);
+    gl.uniform3fv(this.uMacro.u_sunDir, sunDir);
+    gl.uniform3fv(this.uMacro.u_sunColor, sunColor);
+    gl.uniform3fv(this.uMacro.u_skyColor, skyColor);
+    gl.uniform3fv(this.uMacro.u_horizonColor, horizonColor);
+    gl.uniform1f(this.uMacro.u_seaZ, world.seaZ);
+    gl.uniform2f(this.uMacro.u_fogStartEnd, fogStart, fogEnd);
+    gl.bindVertexArray(bMacro.vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, bMacro.indexCount, gl.UNSIGNED_SHORT, 0, bMacro.count);
+    return 1;
+  }
+
   _populateFloraBuckets(world, fields) {
     const gl = this.gl;
     this.buckets.tree.count = 0;
@@ -1915,29 +2201,54 @@ export class WorldRenderer {
     this.buckets.kelp.count = 0;
     this.buckets.rock.count = 0;
 
-    if (!this.overlays.biome) return;
+    if (!this.overlays.biome || !this.floraChunks || this.floraChunks.length === 0) return;
 
-    const sites = this.floraSites;
     const plantArr = fields.plant;
+    const gw = fields.width;
+    const gh = fields.height;
+    const ow = fields.overlayWidth || gw;
+    const oh = fields.overlayHeight || gh;
     const density = this.qualityCfg.floraDensity;
-    const maxDistSq = this.qualityCfg.floraDist * this.qualityCfg.floraDist;
+    const fDist = this.qualityCfg.floraDist;
+    const maxDistSq = fDist * fDist;
     const ex = this.camera.eye[0], ey = this.camera.eye[1];
 
-    for (let i = 0; i < sites.length; ++i) {
-      const s = sites[i];
-      if (s.prio > density) continue;
-      const dx = s.x - ex;
-      const dy = s.y - ey;
-      if (dx * dx + dy * dy > maxDistSq) continue;
+    const cSize = this.floraChunkSize;
+    const cols = this.floraChunkCols;
+    const rows = this.floraChunkRows;
+    const cx0 = clamp(Math.floor((ex - fDist) / cSize), 0, cols - 1);
+    const cx1 = clamp(Math.floor((ex + fDist) / cSize), 0, cols - 1);
+    const cy0 = clamp(Math.floor((ey - fDist) / cSize), 0, rows - 1);
+    const cy1 = clamp(Math.floor((ey + fDist) / cSize), 0, rows - 1);
+    const chunkRad = Math.hypot(cSize * 0.5, cSize * 0.5, world.terrainHeightScale * 0.6) + 28.0;
+    const midZ = world.terrainHeightScale * 0.45;
 
-      let scale = s.baseScale;
-      if (s.kind !== 'rock' && plantArr) {
-        const pNorm = plantArr[s.idx] / 255.0;
-        // Grazing-reactive flora: shrinks smoothly when grazed down!
-        if (pNorm < 0.035) continue;
-        scale *= (0.35 + 0.95 * Math.sqrt(pNorm));
+    for (let cy = cy0; cy <= cy1; ++cy) {
+      const chunkCy = (cy + 0.5) * cSize;
+      for (let cx = cx0; cx <= cx1; ++cx) {
+        const chunk = this.floraChunks[cy * cols + cx];
+        if (chunk.length === 0) continue;
+        const chunkCx = (cx + 0.5) * cSize;
+        if (!this._inFrustum(chunkCx, chunkCy, midZ, chunkRad)) continue;
+
+        for (let i = 0; i < chunk.length; ++i) {
+          const s = chunk[i];
+          if (s.prio > density) continue;
+          const dx = s.x - ex;
+          const dy = s.y - ey;
+          if (dx * dx + dy * dy > maxDistSq) continue;
+
+          let scale = s.baseScale;
+          if (s.kind !== 'rock' && plantArr) {
+            const ox = Math.min(ow - 1, ((s.gx * ow) / gw) | 0);
+            const oy = Math.min(oh - 1, ((s.gy * oh) / gh) | 0);
+            const pNorm = plantArr[oy * ow + ox] / 255.0;
+            if (pNorm < 0.035) continue;
+            scale *= (0.35 + 0.95 * Math.sqrt(pNorm));
+          }
+          pushFloraInstance(gl, this.buckets[s.kind], s.x, s.y, s.z, scale, s.r, s.g, s.b, s.yaw);
+        }
       }
-      pushFloraInstance(gl, this.buckets[s.kind], s.x, s.y, s.z, scale, s.r, s.g, s.b, s.yaw);
     }
   }
 
@@ -2023,8 +2334,18 @@ export class WorldRenderer {
     const showJoints = this.qualityCfg.showJoints;
     const showShadows = this.qualityCfg.showShadows;
     const posBuf = this._scratchPosBuf;
+    const camX = this.camera.eye[0];
+    const camY = this.camera.eye[1];
+    const camZ = this.camera.eye[2];
+    const lod0DistSq = 950 * 950;
+    const lod1DistSq = 2200 * 2200;
 
-    for (const ent of state.entities.values()) {
+    const activeSlots = state.activeSlots;
+    const slotTable = state.slotTable;
+
+    for (let si = 0; si < activeSlots.length; ++si) {
+      const ent = slotTable[activeSlots[si]];
+      if (!ent) continue;
       const segs = ent.segments;
       if (!segs || segs.length === 0) continue;
 
@@ -2046,18 +2367,45 @@ export class WorldRenderer {
         pitch = lerpAngle(ent.ppitch || 0, ent.pitch || 0, t);
         roll = lerpAngle(ent.proll || 0, ent.roll || 0, t);
       }
-      const phase = this._computeEntityGaitPhase(ent, t);
 
+      const isSelected = ent.id === this.selectedId;
+      if (!isSelected && !this._inFrustum(x, y, z, Math.max(ent.boundingRadius * 1.6, 8.0))) {
+        continue;
+      }
+
+      const dxCam = x - camX;
+      const dyCam = y - camY;
+      const dzCam = z - camZ;
+      const camDistSq = dxCam * dxCam + dyCam * dyCam + dzCam * dzCam;
+      const flagsPacked = (ent.flags & 63) | (isSelected ? 64 : 0);
+      const isAlpha = ent.socialRole === 4;
+      const alphaScale = isAlpha ? 1.06 : 1.0;
+
+      // LOD 2 (>= 2200u): Single oriented Core capsule with zero JS 24-segment FK
+      if (!isSelected && camDistSq >= lod1DistSq) {
+        const coreSeg = segs[0];
+        const qCore = quatFromEulerYXZ(yaw, pitch, roll, this._scratchQLod2);
+        const fwd = quatForward(qCore, this._scratchFwd);
+        const sLen = Math.max(coreSeg.length, ent.boundingRadius * 1.35) * alphaScale;
+        const sRx = Math.max(coreSeg.rx, ent.boundingRadius * 0.48) * alphaScale;
+        const sRy = Math.max(coreSeg.ry, ent.boundingRadius * 0.48) * alphaScale;
+        pushCreatureInstance(
+          gl, bBody,
+          x - fwd[0] * (sLen * 0.5), y - fwd[1] * (sLen * 0.5), z - fwd[2] * (sLen * 0.5),
+          sLen, qCore, sRx, sRy, ent.hp, ent.glow, ent.r, ent.g, ent.b, flagsPacked
+        );
+        continue;
+      }
+
+      const isLod0 = isSelected || camDistSq < lod0DistSq;
+      const phase = this._computeEntityGaitPhase(ent, t);
       posBuf[0] = x; posBuf[1] = y; posBuf[2] = z;
       posBuf[3] = yaw; posBuf[4] = pitch; posBuf[5] = roll;
 
       evaluateCreatureFK(ent, seaZ, phase, posBuf);
 
-      const isSelected = ent.id === this.selectedId;
-      const flagsPacked = (ent.flags & 63) | (isSelected ? 64 : 0);
-
-      // Cheap soft ground contact & aerial shadow decal directly beneath torso
-      if (showShadows) {
+      // Cheap soft ground contact & aerial shadow decal directly beneath torso (LOD 0 only)
+      if (showShadows && isLod0) {
         const terrZ = sampleHeightBilinear(x, y, world, fields);
         const hAbove = Math.max(0, z - terrZ);
         if (hAbove < 140) {
@@ -2070,8 +2418,7 @@ export class WorldRenderer {
       }
 
       const segCount = fkScratch.count;
-      const isAlpha = ent.socialRole === 4;
-      const alphaScale = isAlpha ? 1.06 : 1.0;
+      const emitJoints = showJoints && isLod0;
       for (let k = 0; k < segCount; ++k) {
         const seg = segs[k];
         const jx = fkScratch.jointX[k];
@@ -2131,8 +2478,8 @@ export class WorldRenderer {
           }
         }
 
-        // Rounded organic joint sphere at articulated limb bases
-        if (showJoints && k > 0 && ot !== 5) {
+        // Rounded organic joint sphere at articulated limb bases (LOD 0 only)
+        if (emitJoints && k > 0 && ot !== 5) {
           const jr = Math.min(seg.rx, seg.ry) * 0.86;
           if (jr > 0.35) {
             pushCreatureInstance(gl, bJoint, jx, jy, jz, jr, q, jr, jr, hp, glow, sr * 0.92, sg * 0.92, sb * 0.92, flagsPacked);
@@ -2344,12 +2691,21 @@ export class WorldRenderer {
       const groupAccum = new Map();
       const showLabels = this.camera.distance < 1150;
       const entPos = this._scratchSelPose;
-      for (const ent of state.entities.values()) {
+      const camX = this.camera.eye[0], camY = this.camera.eye[1], camZ = this.camera.eye[2];
+      const maxHudDistSq = 2800 * 2800;
+      const activeSlots = state.activeSlots;
+      const slotTable = state.slotTable;
+      for (let si = 0; si < activeSlots.length; ++si) {
+        const ent = slotTable[activeSlots[si]];
+        if (!ent) continue;
         const gid = ent.groupId || 0;
         const role = ent.socialRole || 0;
         if (gid === 0 && role !== 4) continue;
         this.getInterpolatedEntityPos(ent, state, nowMs, entPos);
         const ex = entPos[0], ey = entPos[1], ez = entPos[2];
+        const dxC = ex - camX, dyC = ey - camY, dzC = ez - camZ;
+        if (dxC * dxC + dyC * dyC + dzC * dzC > maxHudDistSq) continue;
+        if (!this._inFrustum(ex, ey, ez, 20.0)) continue;
         projectWorldToScreen(ex, ey, ez, this.viewProj, w, h, p0);
         if (!p0.visible || p0.x < -40 || p0.x > w + 40 || p0.y < -40 || p0.y > h + 40) continue;
 

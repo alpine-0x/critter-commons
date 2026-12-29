@@ -1,16 +1,16 @@
-# Persistence v2 & Multi-File Invariant Checklists
+# Persistence v3 & Multi-File Invariant Checklists
 
-Read this document when adding or modifying fields in `EntityPool`, `WorldConfig`, `BodyBlueprint`/`SegmentGene`, `PhysiologyTraits`, `GpProgram`, `FieldGrid`, `PhylogenyTracker`, or `Simulation`.
+Read this document when adding or modifying fields in `EntityPool`, `WorldConfig`, `BodyBlueprint`/`SegmentGene`, `PhysiologyTraits`, `BrainGenome`, `FieldGrid`, `PhylogenyTracker`, or `Simulation`.
 
 ## 1. Binary Persistence Formats (`include/cc/persistence.hpp`, `src/persistence.cpp`)
 
-- **`.ccworld`**: Magic `CCWD` (`0x44574343U`), `kWorldFormatVersion = 2U`.
+- **`.ccworld`**: Magic `CCWD` (`0x44574343U`), `kWorldFormatVersion = 3U`.
   - Fixed 32-byte header + little-endian payload + FNV-1a 64-bit integrity checksum.
-  - Serializes: `WorldConfig`, simulation tick & telemetry counters, `EntityPool` (including slot generations & free-list metadata so `EntityHandle`s survive save/load!), `FieldGrid` (heightfield, rock, base temp, dynamic matter/pheromone layers — derived layers like normals/slopes/biomes/flow recomputed via `recompute_derived_layers_for_load()`), and `PhylogenyTracker`.
+  - Serializes: `WorldConfig` (including `determinism_mode`, `perception_stride_ticks`, `field_step_interval_ticks`, `enable_sim_lod`, `brain_cruise_stride_ticks`, `fk_cruise_stride_ticks`), simulation tick & telemetry counters, `EntityPool` (including slot generations, free-list metadata, `BrainGenome`, and Q3.12 `int16_t live_weights_q[192]` in `BrainRuntimeState`), `MicroFaunaPool`, `FieldGrid` (heightfield, rock, base temp, dynamic matter/pheromone layers — derived layers recomputed via `recompute_derived_layers_for_load()`), and `PhylogenyTracker`.
   - Uses `friend struct WorldPersistenceAccess` in `EntityPool`, `FieldGrid`, and `Simulation` to save/restore internal state without breaking encapsulation.
-  - Round-trip invariant: `save_world` → `load_world` → `step_n(K)` must produce the **exact same `compute_state_hash()`** as continuing directly.
-- **`.ccgenome`**: Magic `CCGN` (`0x4E474343U`), `kGenomeFormatVersion = 2U`.
-  - Serializes `GenomeFileData`: `species_id`, `generation`, `name`, `BodyBlueprint` (`SegmentGene` array), `PhysiologyTraits`, `GpProgram` (8-byte `GpInstruction` array).
+  - Round-trip invariant: in `DeterminismMode::StrictBitwise`, `save_world` → `load_world` → `step_n(K)` must produce the **exact same `compute_state_hash()`** as continuing directly.
+- **`.ccgenome`**: Magic `CCGN` (`0x4E474343U`), `kGenomeFormatVersion = 3U`.
+  - Serializes `GenomeFileData`: `species_id`, `generation`, `name`, `BodyBlueprint` (`SegmentGene` array), `PhysiologyTraits`, `BrainGenome`.
 
 ## 2. Subsystem Change Checklists
 

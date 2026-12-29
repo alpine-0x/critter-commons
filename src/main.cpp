@@ -100,13 +100,20 @@ void print_usage(const char* prog) {
         << "                              alpine_lakes, canyon_oasis\n"
         << "  --origin <mode>             Start origin: 'multi' (default) or 'aquatic'\n"
         << "  --abiogenesis-floor <N>     Soft abiogenesis population floor (default: 0 = disabled)\n"
-        << "  --save-world <path>         Save final world snapshot to .ccworld file (v2)\n"
-        << "  --load-world <path>         Load initial world snapshot from .ccworld file (v2)\n"
-        << "  --export-genome <path>      Export top living creature's genome to .ccgenome file (v2)\n"
+        << "  --save-world <path>         Save final world snapshot to .ccworld file (v3)\n"
+        << "  --load-world <path>         Load initial world snapshot from .ccworld file (v3)\n"
+        << "  --export-genome <path>      Export top living creature's genome to .ccgenome file (v3)\n"
         << "  --disassemble-top           Print Plastic CTRNN brain topology of top creature\n"
         << "  --report-every <N>          Print telemetry every N ticks (default: 0 = summary only)\n"
-        << "  --verify-determinism        Compare 1-thread vs --threads final state hashes\n"
-        << "  --benchmark                 Run multi-core thread scaling & determinism benchmark\n"
+        << "  --deterministic             Enable StrictBitwise canonical determinism mode (1..N thread hash parity)\n"
+        << "  --fast-parallel             Force unlocked FastParallel execution mode (default)\n"
+        << "  --no-sim-lod                Disable Tier-2 adaptive 30Hz cruise / dormant simulation LOD\n"
+        << "  --perception-stride <N>     Staggered perception stride ticks (default: 4 = 15Hz)\n"
+        << "  --field-stride <N>          FieldGrid step interval ticks (default: 4 = 15Hz)\n"
+        << "  --micro-fauna <N>           Initial micro-fauna count (default: 900)\n"
+        << "  --max-micro-fauna <N>       Pre-allocated MicroFaunaPool capacity (default: max(2048, micro-fauna))\n"
+        << "  --verify-determinism        Compare 1-thread vs --threads final state hashes (implies --deterministic)\n"
+        << "  --benchmark                 Run multi-core thread scaling benchmark\n"
         << "  -h, --help                  Show this help message\n";
 }
 
@@ -221,6 +228,9 @@ int run_benchmark(const CliOptions& opts) {
     }
     std::sort(thread_counts.begin(), thread_counts.end());
 
+    const bool strict_det =
+        (opts.config.determinism_mode == cc::DeterminismMode::StrictBitwise) || opts.verify_determinism;
+
     std::cout << "=== Critter Commons 3D Headless Scaling Benchmark ===\n"
               << "World: " << opts.config.world_width << "x" << opts.config.world_height
               << " (" << (opts.config.topology == cc::Topology::Toroidal ? "toroidal" : "bounded")
@@ -228,7 +238,9 @@ int run_benchmark(const CliOptions& opts) {
               << ", origin=" << origin_name(opts.config.start_origin) << ")"
               << ", FieldGrid: " << opts.config.grid_width << "x" << opts.config.grid_height
               << ", Entities: " << opts.config.initial_entities
+              << ", MicroFauna: " << opts.config.initial_micro_fauna
               << ", Ticks: " << opts.ticks
+              << ", Mode: " << (strict_det ? "StrictBitwise" : "FastParallel")
               << ", Seed: " << opts.config.seed
               << ", HW Cores: " << hw << "\n\n";
 
@@ -240,16 +252,20 @@ int run_benchmark(const CliOptions& opts) {
               << std::setw(16) << "MEntity-step/s"
               << std::setw(10) << "Speedup"
               << std::setw(20) << "StateHash"
-              << "DetMatch\n";
-    std::cout << std::string(100, '-') << "\n";
+              << (strict_det ? "DetMatch\n" : "MatterDrift\n");
+    std::cout << std::string(104, '-') << "\n";
 
     double base_sec = 0.0;
     uint64_t ref_hash = 0;
     bool all_match = true;
+    bool matter_ok = true;
 
     for (uint32_t tc : thread_counts) {
         cc::WorldConfig cfg = opts.config;
         cfg.num_threads = tc;
+        if (strict_det) {
+            cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        }
         const RunResult r = execute_run(cfg, opts.ticks, 0);
 
         if (tc == thread_counts.front()) {
@@ -267,6 +283,11 @@ int run_benchmark(const CliOptions& opts) {
         if (!match) {
             all_match = false;
         }
+        const double drift = std::abs(r.final_stats.total_matter - r.initial_stats.total_matter);
+        const double tol = std::max(1e-2, 1e-5 * std::abs(r.initial_stats.total_matter));
+        if (drift > tol) {
+            matter_ok = false;
+        }
 
         std::cout << std::left
                   << std::setw(9) << tc
@@ -275,15 +296,27 @@ int run_benchmark(const CliOptions& opts) {
                   << std::setprecision(3) << std::setw(12) << ms_per_tick
                   << std::setprecision(2) << std::setw(16) << ment_per_sec
                   << std::setprecision(2) << std::setw(10) << speedup
-                  << std::setw(20) << hex_hash(r.final_hash)
-                  << (match ? "PASS" : "FAIL") << "\n";
+                  << std::setw(20) << hex_hash(r.final_hash);
+        if (strict_det) {
+            std::cout << (match ? "PASS" : "FAIL") << "\n";
+        } else {
+            std::cout << std::scientific << std::setprecision(2) << drift << "\n";
+        }
     }
 
-    if (!all_match) {
-        std::cerr << "\nERROR: Non-deterministic state hash mismatch across thread counts!\n";
-        return 1;
+    if (strict_det) {
+        if (!all_match) {
+            std::cerr << "\nERROR: Non-deterministic state hash mismatch across thread counts!\n";
+            return 1;
+        }
+        std::cout << "\nAll thread counts matched reference hash " << hex_hash(ref_hash) << " (bitwise deterministic).\n";
+    } else {
+        if (!matter_ok) {
+            std::cerr << "\nERROR: Closed-system matter conservation drift exceeded tolerance!\n";
+            return 1;
+        }
+        std::cout << "\nFastParallel benchmark passed closed-system matter conservation across all thread counts.\n";
     }
-    std::cout << "\nAll thread counts matched reference hash " << hex_hash(ref_hash) << " (bitwise deterministic).\n";
     return 0;
 }
 
@@ -293,6 +326,8 @@ int main(int argc, char** argv) {
     CliOptions opts{};
     bool entities_explicit = false;
     bool threads_explicit = false;
+    bool determinism_explicit = false;
+    bool max_micro_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -434,6 +469,39 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --report-every value\n";
                 return 2;
             }
+        } else if (arg == "--deterministic") {
+            opts.config.determinism_mode = cc::DeterminismMode::StrictBitwise;
+            determinism_explicit = true;
+        } else if (arg == "--fast-parallel") {
+            opts.config.determinism_mode = cc::DeterminismMode::FastParallel;
+            determinism_explicit = true;
+        } else if (arg == "--no-sim-lod") {
+            opts.config.enable_sim_lod = false;
+        } else if (arg == "--perception-stride") {
+            const char* v = need_val("--perception-stride");
+            if (!v || !parse_u32(v, opts.config.perception_stride_ticks)) {
+                std::cerr << "Invalid --perception-stride value\n";
+                return 2;
+            }
+        } else if (arg == "--field-stride") {
+            const char* v = need_val("--field-stride");
+            if (!v || !parse_u32(v, opts.config.field_step_interval_ticks)) {
+                std::cerr << "Invalid --field-stride value\n";
+                return 2;
+            }
+        } else if (arg == "--micro-fauna") {
+            const char* v = need_val("--micro-fauna");
+            if (!v || !parse_u32(v, opts.config.initial_micro_fauna)) {
+                std::cerr << "Invalid --micro-fauna value\n";
+                return 2;
+            }
+        } else if (arg == "--max-micro-fauna") {
+            const char* v = need_val("--max-micro-fauna");
+            if (!v || !parse_u32(v, opts.config.max_micro_fauna)) {
+                std::cerr << "Invalid --max-micro-fauna value\n";
+                return 2;
+            }
+            max_micro_explicit = true;
         } else if (arg == "--verify-determinism") {
             opts.verify_determinism = true;
         } else if (arg == "--benchmark") {
@@ -445,6 +513,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (opts.verify_determinism && !determinism_explicit) {
+        opts.config.determinism_mode = cc::DeterminismMode::StrictBitwise;
+    }
+
     if (opts.serve && !entities_explicit) {
         opts.config.initial_entities = 800;
     }
@@ -454,9 +526,13 @@ int main(int argc, char** argv) {
                                    static_cast<double>(opts.config.world_height)) /
                                   (2048.0 * 2048.0);
         const uint32_t area_cap = static_cast<uint32_t>(
-            std::clamp(16384.0 * std::max(1.0, area_ratio), 16384.0, 65536.0)
+            std::clamp(16384.0 * std::max(1.0, area_ratio), 16384.0, 262144.0)
         );
         opts.config.max_entities = std::max(area_cap, opts.config.initial_entities);
+    }
+
+    if (!max_micro_explicit && opts.config.initial_micro_fauna > opts.config.max_micro_fauna) {
+        opts.config.max_micro_fauna = opts.config.initial_micro_fauna;
     }
 
     if (auto err = opts.config.validate(); err.has_value()) {

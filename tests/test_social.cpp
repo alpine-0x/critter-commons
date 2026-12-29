@@ -438,6 +438,7 @@ void test_social_determinism_and_v1_persistence_continuation() {
     cfg1.max_entities = 256;
     cfg1.initial_entities = 80;
     cfg1.enable_social = true;
+    cfg1.determinism_mode = cc::DeterminismMode::StrictBitwise;
     cfg1.num_threads = 1;
 
     cc::WorldConfig cfg4 = cfg1;

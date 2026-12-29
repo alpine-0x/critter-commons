@@ -695,7 +695,6 @@ void init_body_state(
         body.grown_mask |= (1U << k);
         body.segment_hp[k] = segment_max_hp(bp.segments[k]);
     }
-    body.poses_valid = false;
 
     (void)recompute_body_physics(body, bp, drag_scale);
 }
@@ -825,8 +824,6 @@ Vec3 recompute_body_physics(
         body.poses[k].local_joint = lj;
         body.poses[k].local_tip = lt;
         body.poses[k].local_orient = local_orient[k];
-        body.poses[k].joint_pitch = seg.rest_pitch;
-        body.poses[k].joint_yaw = seg.rest_yaw;
 
         // Exact rotated solid-ellipsoid principal moments + parallel axis theorem in body frame.
         const float m_k = segment_mass(seg);
@@ -885,7 +882,9 @@ void evaluate_segment_poses(
     float pitch_jump,
     float limb_action,
     float water_blend,
-    float dt
+    float dt,
+    SegmentWorldWorkspace* out_world,
+    bool prev_world_valid
 ) noexcept {
     const uint32_t bp_count = std::clamp<uint32_t>(bp.count, 1U, kMaxBodySegments);
     const Vec3 safe_root_pos{
@@ -900,13 +899,13 @@ void evaluate_segment_poses(
     const float pj_cmd = std::isfinite(pitch_jump) ? std::clamp(pitch_jump, -1.0f, 1.0f) : 0.0f;
     const float la_cmd = std::isfinite(limb_action) ? std::clamp(limb_action, -1.0f, 1.0f) : 0.0f;
     const float wb = std::isfinite(water_blend) ? std::clamp(water_blend, 0.0f, 1.0f) : 0.0f;
-    const bool compute_vel = body.poses_valid && std::isfinite(dt) && dt > 1e-6f;
+    const bool compute_vel = (out_world != nullptr) && prev_world_valid && std::isfinite(dt) && dt > 1e-6f;
     const float inv_dt = compute_vel ? (1.0f / dt) : 0.0f;
 
     std::array<Vec3, kMaxBodySegments> raw_joint{};
     std::array<Vec3, kMaxBodySegments> raw_tip{};
     std::array<Quat, kMaxBodySegments> local_orient{};
-    for (uint32_t k = 0; k < kMaxBodySegments; ++k) {
+    for (uint32_t k = 0; k < bp_count; ++k) {
         local_orient[k] = Quat::identity();
     }
 
@@ -915,13 +914,16 @@ void evaluate_segment_poses(
     for (uint32_t k = 0; k < bp_count; ++k) {
         if (!body.is_segment_grown(k)) {
             body.poses[k] = SegmentPose{};
+            if (out_world != nullptr) {
+                (*out_world)[k] = SegmentWorldPose{};
+            }
             continue;
         }
 
         const SegmentGene& seg = bp.segments[k];
-        const Vec3 prev_tip = body.poses[k].tip_pos;
+        const Vec3 prev_tip = (out_world != nullptr) ? (*out_world)[k].tip_pos : Vec3{};
         const bool seg_had_prev_pose = compute_vel &&
-            (body.poses[k].tip_pos - body.poses[k].joint_pos).length_sq() > 1e-8f;
+            ((*out_world)[k].tip_pos - (*out_world)[k].joint_pos).length_sq() > 1e-8f;
 
         float active_pitch = 0.0f;
         float active_yaw = 0.0f;
@@ -935,8 +937,10 @@ void evaluate_segment_poses(
         } else {
             if (seg.parent_idx < 0 || static_cast<uint32_t>(seg.parent_idx) >= k ||
                 (connected_mask & (1U << static_cast<uint32_t>(seg.parent_idx))) == 0U) {
-                // Orphaned segment whose parent was severed: zero cleanly instead of teleporting to Core.
                 body.poses[k] = SegmentPose{};
+                if (out_world != nullptr) {
+                    (*out_world)[k] = SegmentWorldPose{};
+                }
                 continue;
             }
             const uint32_t p = static_cast<uint32_t>(seg.parent_idx);
@@ -945,9 +949,6 @@ void evaluate_segment_poses(
             const int8_t side = body.segment_side[k];
             const float env_scale = 1.0f + wb * (seg.cpg_water_scale - 1.0f);
 
-            // Differential left/right tank-drive modulation for turning (including in-place pivot
-            // when drive == 0 and turn != 0) + centerline tail rudder bias.
-            // Keep per-side drive within [-1, 1] so the outer limb never over-swings past normal gait bounds.
             float seg_drive = drive;
             float rudder_yaw = 0.0f;
             if (side > 0) {
@@ -958,9 +959,6 @@ void evaluate_segment_poses(
                 rudder_yaw = 0.35f * turn_cmd;
             }
 
-            // Quadrature CPG oscillator: sin(theta) yaw sweep + cos(theta) pitch lift/plant
-            // yields elliptical walking footpaths and wave-like swimming undulation.
-            // Keep lift_amp decoupled from differential turn boost so outer legs never over-curl.
             const float theta = safe_phase * seg.cpg_freq_mult + seg.cpg_phase;
             const float drive_amp = seg_drive * env_scale;
             const float lift_base = (side != 0)
@@ -970,7 +968,6 @@ void evaluate_segment_poses(
             const float yaw_osc = -seg.cpg_amp_yaw * std::sin(theta) * drive_amp;
             const float pitch_osc = seg.cpg_amp_pitch * std::cos(theta) * lift_amp;
 
-            // Optional GP channel override/modulation (preserve sagittal symmetry for centerline side == 0).
             float gp_pitch = 0.0f;
             float gp_yaw = 0.0f;
             if (seg.gp_channel == 1U) {
@@ -998,18 +995,61 @@ void evaluate_segment_poses(
         pose.local_joint = raw_joint[k] - body.com;
         pose.local_tip = raw_tip[k] - body.com;
         pose.local_orient = local_orient[k];
-        pose.joint_pos = safe_root_pos + q_root.rotate_vec(pose.local_joint);
-        pose.tip_pos = safe_root_pos + q_root.rotate_vec(pose.local_tip);
-        pose.world_orient = (q_root * local_orient[k]).normalized();
-        pose.joint_pitch = active_pitch;
-        pose.joint_yaw = active_yaw;
-        pose.tip_vel = seg_had_prev_pose ? ((pose.tip_pos - prev_tip) * inv_dt) : Vec3{};
+
+        if (out_world != nullptr) {
+            SegmentWorldPose& wp = (*out_world)[k];
+            wp.joint_pos = safe_root_pos + q_root.rotate_vec(pose.local_joint);
+            wp.tip_pos = safe_root_pos + q_root.rotate_vec(pose.local_tip);
+            wp.world_orient = (q_root * local_orient[k]).normalized();
+            wp.joint_pitch = active_pitch;
+            wp.joint_yaw = active_yaw;
+            wp.tip_vel = seg_had_prev_pose ? ((wp.tip_pos - prev_tip) * inv_dt) : Vec3{};
+        }
     }
 
     for (uint32_t k = bp_count; k < kMaxBodySegments; ++k) {
         body.poses[k] = SegmentPose{};
+        if (out_world != nullptr) {
+            (*out_world)[k] = SegmentWorldPose{};
+        }
     }
-    body.poses_valid = true;
+}
+
+void evaluate_segment_sweep_poses(
+    BodyState& body,
+    const BodyBlueprint& bp,
+    Vec3 root_pos,
+    Quat root_orient,
+    float old_phase,
+    float new_phase,
+    float gait_drive,
+    float turn,
+    float pitch_jump,
+    float limb_action,
+    float water_blend,
+    float dt,
+    SegmentWorldWorkspace& out_world
+) noexcept {
+    // Fast path: when phase did not advance (dormant, spore, or zero drive/turn), a single FK pass
+    // produces exactposes and zero sweep tip_vel in half the work!
+    if (std::abs(new_phase - old_phase) <= 1e-7f || !(std::isfinite(dt) && dt > 1e-6f)) {
+        evaluate_segment_poses(
+            body, bp, root_pos, root_orient,
+            new_phase, gait_drive, turn, pitch_jump, limb_action, water_blend,
+            0.0f, &out_world, false
+        );
+        return;
+    }
+    evaluate_segment_poses(
+        body, bp, root_pos, root_orient,
+        old_phase, gait_drive, turn, pitch_jump, limb_action, water_blend,
+        0.0f, &out_world, false
+    );
+    evaluate_segment_poses(
+        body, bp, root_pos, root_orient,
+        new_phase, gait_drive, turn, pitch_jump, limb_action, water_blend,
+        dt, &out_world, true
+    );
 }
 
 uint32_t find_next_growth_segment(

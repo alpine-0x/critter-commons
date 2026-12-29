@@ -602,6 +602,7 @@ void test_evolutionary_multithread_determinism() {
         base.mutation_rate_scale = 2.5f;
         base.abiogenesis_floor = 20;
         base.abiogenesis_interval_ticks = 20;
+        base.determinism_mode = cc::DeterminismMode::StrictBitwise;
         base.dt = 1.0f / 30.0f;
 
         base.num_threads = 1;

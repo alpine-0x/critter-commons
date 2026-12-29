@@ -15,6 +15,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(CC_BUILD_TESTS "Build Critter Commons unit and integration tests" ON)
 option(CC_ENABLE_NATIVE_OPT "Enable -mcpu=native / -march=native in Release builds" ON)
+option(CC_STRICT_FP_DETERMINISM "Use -ffp-contract=off for cross-compiler bitwise hash parity" OFF)
 option(CC_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(CC_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 
@@ -30,8 +31,12 @@ target_compile_options(cc_compile_options INTERFACE
     -Wshadow
     -Wconversion
     -Wno-sign-conversion
-    -ffp-contract=off
 )
+if(CC_STRICT_FP_DETERMINISM)
+    target_compile_options(cc_compile_options INTERFACE -ffp-contract=off)
+else()
+    target_compile_options(cc_compile_options INTERFACE -ffp-contract=fast)
+endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     target_compile_options(cc_compile_options INTERFACE -O3)
@@ -147,4 +152,5 @@ if(CC_BUILD_TESTS)
     cc_add_test(test_server_integration tests/test_server_integration.cpp)
     cc_add_test(test_social tests/test_social.cpp)
     cc_add_test(test_flight_and_microfauna tests/test_flight_and_microfauna.cpp)
+    cc_add_test(test_high_scale_parallel tests/test_high_scale_parallel.cpp)
 endif()

@@ -1,8 +1,8 @@
-# Wire Protocol v2, Server API & WebGL2 Frontend
+# Wire Protocol v3, Server API & WebGL2 Frontend
 
 Read this document when editing `include/cc/protocol.hpp`, `src/protocol.cpp`, `src/server.cpp`, `src/net_utils.cpp`, or anything under `web/`.
 
-## 1. Binary WebSocket Protocol v2 (`kWireProtocolVersion = 2`)
+## 1. Binary WebSocket Protocol v3 (`kWireProtocolVersion = 3`)
 
 All multi-byte values are **little-endian**. Every binary message starts with `[msg_type: u8, version: u8, ...]`.
 C++ encoder: `src/protocol.cpp`. JS decoder: `web/js/protocol.js` (`WorldClientState`).
@@ -10,13 +10,15 @@ C++ encoder: `src/protocol.cpp`. JS decoder: `web/js/protocol.js` (`WorldClientS
 ### Message Types (`WireMsgType` / `WIRE_MSG`)
 - **`0x01` `WorldInit`**: World dimensions, grid size, topology, `map_preset`, `start_origin`, `sea_level`, `terrain_height_scale`, climate/ecology config, followed by grid layers (`n = grid_width * grid_height`):
   - `heightU16` (`u16[n]`), `biome` (`u8[n]`), `moisture` (`u8[n]`), `riverFlux` (`u8[n]`), `flowVx` (`i8[n]`), `flowVy` (`i8[n]`).
-- **`0x02` `FrameDelta`**: Per-client delta-compressed frame (`DeltaEncoderState`). Header (44 bytes) includes `simFlags` (bit 0 paused, bit 1 turbo, bit 2 keyframe), `speedX10`, `tick`, `frameSeq`, `worldEpoch`, `tps`, `sunlight`, `tempOffset`, `dayPhase`, `seasonPhase`, `aliveCount`, followed by four sections:
-  - **Section A (Removed)**: `removedCount: u32`, then `id: u64` each.
-  - **Section B (Added / Structurally Changed)**: `structCount: u32`, each entity = 28-byte header (`id`, `speciesId`, `comX/Y/Z`, `grownCount`, `boundRadX10`, 2 reserved) + `grownCount * 24` bytes of `SnapshotSegment`.
-  - **Section C (3D Kinematics & Visuals)**: `kinCount: u32`, 40 bytes per entity (`id`, `x/y/z`, `gaitPhase`, quantized `yaw/pitch/roll`, `gaitDrive/turn/pitchJump/limbAction`, `r/g/b/glow`, `flags`, `hp`).
-  - **Section D (Active Latches)**: `latchCount: u32`, 33 bytes per latch (`id`, `ax/ay/az`, `bx/by/bz`, `latchType`).
-- **`0x03` `FieldSnapshot`**: Bitmask-filtered grid layers (`FIELD_LAYER` bits 0..7):
-  - `0: PLANT`, `1: NUTRIENT`, `2: DETRITUS`, `3: TEMPERATURE`, `4: PHERO0`, `5: PHERO1`, `6: PHERO2`, `7: TERRAIN` (re-sends `u16` heightfield + biome + moisture + river flux + flow after live terrain sculpting).
+- **`0x02` `FrameDelta`**: Per-client camera-AOI dual-tier delta-compressed frame (`DeltaEncoderState` indexed by `uint32_t slot`). Header (48 bytes) includes `simFlags`, `speedX10`, `tick`, `frameSeq`, `worldEpoch`, `tps`, `sunlight`, `tempOffset`, `dayPhase`, `seasonPhase`, `aliveCount`, `microCount`, followed by six sections:
+  - **Section A (Removed Near-AOI Slots)**: `removedCount: u32`, then `slot: u32` each.
+  - **Section B (Added / Structurally Changed Near-AOI)**: `structCount: u32`, each entity = 28-byte header (`slot`, `id`, `speciesId`, `comX/Y/Z`, `grownCount`, `boundRadX10`, `socialRole`, `reserved`) + `grownCount * 24` bytes of `SnapshotSegment`.
+  - **Section C (Near-AOI 3D Kinematics & Visuals, `<= 12,288`)**: `kinCount: u32`, 36 bytes per entity (`slot: u32`, `x/y/z`, `gaitPhase`, quantized `yaw/pitch/roll`, `gaitDrive/turn/pitchJump/limbAction`, `r/g/b/glow`, `flags`, `hp`, `display`, `Reserved`).
+  - **Section C_Macro (Far-Field Continental Impostors)**: `macroCount: u32`, 12 bytes per entity (`x: u16`, `y: u16`, `z: i16`, `yaw: i8`, `rad: u8`, `r/g/b: u8`, `flags: u8`) decoded into a zero-alloc `Float32Array` GPU instance stream.
+  - **Section D (Active Latches & Projectiles)**: `latchCount: u32`, 32 bytes per latch (`slot: u32`, `ax/ay/az`, `bx/by/bz`, `latchType`, 3 reserved).
+  - **Section E (AOI-Filtered Micro-Fauna, `<= 16,384`)**: `microSentCount: u32`, 16 bytes per micro-fauna (`x/y/z`, `kind`, `yawQ`, `sizeQ`, `lumQ`).
+- **`0x03` `FieldSnapshot`**: Bitmask-filtered grid layers (`FIELD_LAYER` bits 0..7) prefixed by `[sendW: u16, sendH: u16]` (dynamic ecology/pheromone overlays automatically downsample to `<= 256×256` on continental `1024×1024` grids).
+- **`0x04` `TerrainPatch`**: Localized sub-rectangle `[x0: u16, y0: u16, w: u16, h: u16]` + patched `heightU16`, `biome`, `moisture`, `riverFlux`, `flowVx`, `flowVy` after live god-mode terrain sculpting.
 
 ### Quantization Constants (Must Match Exactly Between `src/protocol.cpp` and `web/js/protocol.js`)
 
@@ -47,7 +49,7 @@ C++ encoder: `src/protocol.cpp`. JS decoder: `web/js/protocol.js` (`WorldClientS
 
 Supported `action` values:
 - Simulation control: `set_pause`, `step`, `set_speed`, `set_climate`, `reset_world`
-- Overlays & inspection: `set_overlays`, `select_entity`, `pick_entity`, `locate_species`
+- Overlays, camera AOI & inspection: `set_overlays`, `set_view` (`cam_x`, `cam_y`, `cam_z`, `aoi_r`, `inspect_id` — handled lock-free on `net_thread_`), `select_entity`, `pick_entity`, `locate_species`
 - God-mode tools: `sculpt_terrain`, `brush` (`sculpt_raise`/`raise`, `sculpt_lower`/`lower`, `rock_add`, `rock_erase`, `nutrient`, `plant`, `detritus`, `pheromone_0`/`1`/`2`, `heat`, `cold`, `cull`, `mutate`), `spawn`, `cull_fraction`, `kill_entity`, `mutate_entity`
 
 Server→client JSON text messages (encoded in `src/protocol.cpp`):

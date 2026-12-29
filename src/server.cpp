@@ -390,6 +390,18 @@ void SimServer::process_command_locked(
         out.direct_msgs.push_back(std::move(dm));
     };
 
+    auto sync_inspected_entity = [&]() {
+        uint64_t active_id = 0ULL;
+        for (const auto& [cid, sel_id] : client_selected_entity_) {
+            (void)cid;
+            if (sel_id != 0ULL) {
+                active_id = sel_id;
+                break;
+            }
+        }
+        sim_->set_inspected_entity_id(active_id);
+    };
+
     if (action == "set_pause") {
         bool p = false;
         if (get_json_bool(obj, "paused", p)) {
@@ -425,8 +437,12 @@ void SimServer::process_command_locked(
             const uint64_t id = eid > 0.0 ? static_cast<uint64_t>(std::llround(eid)) : 0ULL;
             if (id == 0ULL) {
                 client_selected_entity_.erase(cmd.client_id);
+                out.selected_updates.emplace_back(cmd.client_id, 0ULL);
+                sync_inspected_entity();
             } else {
                 client_selected_entity_[cmd.client_id] = id;
+                out.selected_updates.emplace_back(cmd.client_id, id);
+                sync_inspected_entity();
                 send_direct_json(cmd.client_id, encode_inspector_json(*sim_, id));
             }
         }
@@ -464,6 +480,8 @@ void SimServer::process_command_locked(
             if (idx != EntityHandle::kInvalidSlot) {
                 const uint64_t id = sim_->entities().id[idx];
                 client_selected_entity_[cmd.client_id] = id;
+                out.selected_updates.emplace_back(cmd.client_id, id);
+                sync_inspected_entity();
                 std::ostringstream os;
                 os << "{\"type\":\"picked\",\"found\":true,\"id\":" << id
                    << ",\"x\":" << sim_->entities().x[idx]
@@ -473,6 +491,8 @@ void SimServer::process_command_locked(
                 send_direct_json(cmd.client_id, encode_inspector_json(*sim_, id));
             } else {
                 client_selected_entity_.erase(cmd.client_id);
+                out.selected_updates.emplace_back(cmd.client_id, 0ULL);
+                sync_inspected_entity();
                 send_direct_json(cmd.client_id, "{\"type\":\"picked\",\"found\":false,\"id\":0}");
             }
         }
@@ -483,6 +503,8 @@ void SimServer::process_command_locked(
             if (idx != EntityHandle::kInvalidSlot) {
                 const uint64_t id = sim_->entities().id[idx];
                 client_selected_entity_[cmd.client_id] = id;
+                out.selected_updates.emplace_back(cmd.client_id, id);
+                sync_inspected_entity();
                 std::ostringstream os;
                 os << "{\"type\":\"located\",\"found\":true,\"id\":" << id
                    << ",\"species_id\":" << sim_->entities().species_id[idx]
@@ -503,6 +525,8 @@ void SimServer::process_command_locked(
             if (idx != EntityHandle::kInvalidSlot) {
                 const uint64_t id = sim_->entities().id[idx];
                 client_selected_entity_[cmd.client_id] = id;
+                out.selected_updates.emplace_back(cmd.client_id, id);
+                sync_inspected_entity();
                 std::ostringstream os;
                 os << "{\"type\":\"located\",\"found\":true,\"id\":" << id
                    << ",\"species_id\":" << sim_->entities().species_id[idx]
@@ -645,6 +669,8 @@ void SimServer::process_command_locked(
                 if (idx != EntityHandle::kInvalidSlot) {
                     const uint64_t id = sim_->entities().id[idx];
                     client_selected_entity_[cmd.client_id] = id;
+                    out.selected_updates.emplace_back(cmd.client_id, id);
+                    sync_inspected_entity();
                     std::ostringstream os;
                     os << "{\"type\":\"picked\",\"found\":true,\"id\":" << id
                        << ",\"x\":" << sim_->entities().x[idx]
@@ -728,18 +754,30 @@ void SimServer::process_command_locked(
             cfg.seed = static_cast<uint64_t>(std::max(0LL, std::llround(v)));
         }
         if (get_json_num(obj, "initial_entities", v)) {
-            cfg.initial_entities = static_cast<uint32_t>(std::clamp(std::lround(v), 0L, 16384L));
-            cfg.max_entities = std::max(cfg.max_entities, cfg.initial_entities);
+            cfg.initial_entities = static_cast<uint32_t>(std::clamp(std::lround(v), 0L, 131072L));
+            cfg.max_entities = std::max({
+                cfg.max_entities,
+                cfg.initial_entities,
+                std::min<uint32_t>(262144U, std::max(16384U, cfg.initial_entities * 2U))
+            });
         }
         if (get_json_num(obj, "world_size", v)) {
-            const float ws = static_cast<float>(std::clamp(v, 256.0, 8192.0));
+            const float ws = static_cast<float>(std::clamp(v, 256.0, 32768.0));
             cfg.world_width = ws;
             cfg.world_height = ws;
         }
         if (get_json_num(obj, "grid_size", v)) {
-            const uint32_t gs = static_cast<uint32_t>(std::clamp(std::lround(v), 16L, 256L));
+            const uint32_t gs = static_cast<uint32_t>(std::clamp(std::lround(v), 16L, 1024L));
             cfg.grid_width = gs;
             cfg.grid_height = gs;
+        }
+        if (cfg.enable_micro_fauna && cfg.world_width >= 8192.0f) {
+            const float area_ratio = (cfg.world_width * cfg.world_height) / (2048.0f * 2048.0f);
+            const uint32_t target_mf = std::clamp<uint32_t>(
+                static_cast<uint32_t>(900.0f * std::min(area_ratio, 64.0f)), 900U, 65536U
+            );
+            cfg.max_micro_fauna = std::max(cfg.max_micro_fauna, std::min<uint32_t>(131072U, target_mf * 2U));
+            cfg.initial_micro_fauna = std::min(cfg.max_micro_fauna, std::max(cfg.initial_micro_fauna, target_mf));
         }
         if (get_json_str(obj, "topology", topo)) {
             cfg.topology = (ascii_lower(topo) == "toroidal") ? Topology::Toroidal : Topology::Bounded;
@@ -931,6 +969,25 @@ void SimServer::sim_loop() {
                 last_frame_pub = after_step;
             }
 
+            if (has_clients && terrain_changed && bundle.world_init_bytes.empty()) {
+                TerrainDirtyRect drect{};
+                const uint32_t total_cells = sim_->fields().cell_count();
+                if (sim_->fields_mut().consume_dirty_rect(drect) && total_cells > 16384U) {
+                    const uint64_t patch_area =
+                        static_cast<uint64_t>(drect.x1 - drect.x0 + 1U) *
+                        static_cast<uint64_t>(drect.y1 - drect.y0 + 1U);
+                    if (patch_area * 2ULL < static_cast<uint64_t>(total_cells)) {
+                        auto patch = encode_terrain_patch(*sim_, drect);
+                        if (!patch.empty()) {
+                            bundle.terrain_patches.push_back(std::move(patch));
+                            terrain_changed = false;
+                        }
+                    }
+                } else {
+                    (void)sim_->fields_mut().consume_dirty_rect(drect);
+                }
+            }
+
             if (has_clients && (force_field || (active_sim && (after_step - last_field_pub) >= field_interval))) {
                 uint8_t union_mask = static_cast<uint8_t>(kFieldLayerPlant | kFieldLayerDetritus);
                 for (const auto& [cid, mask] : client_overlay_mask_) {
@@ -981,34 +1038,51 @@ void SimServer::sim_loop() {
                 }
                 for (uint64_t cid : gone_clients) {
                     client_selected_entity_.erase(cid);
+                    bundle.selected_updates.emplace_back(cid, 0ULL);
+                }
+                if (!gone_clients.empty()) {
+                    uint64_t active_id = 0ULL;
+                    for (const auto& [rcid, rsel] : client_selected_entity_) {
+                        (void)rcid;
+                        if (rsel != 0ULL) { active_id = rsel; break; }
+                    }
+                    sim_->set_inspected_entity_id(active_id);
                 }
                 last_inspect_pub = after_step;
             }
 
             const bool should_sleep = paused_ && pending_steps_ == 0U;
-            if (bundle.frame || !bundle.field_bytes.empty() || !bundle.analytics_json.empty() ||
+            if (bundle.frame || !bundle.field_bytes.empty() || !bundle.terrain_patches.empty() ||
+                !bundle.selected_updates.empty() || !bundle.analytics_json.empty() ||
                 !bundle.phylogeny_json.empty() || !bundle.direct_msgs.empty() || !bundle.world_init_bytes.empty()) {
                 {
                     std::lock_guard<std::mutex> ol(outbox_mutex_);
                     if (outbox_.size() >= 4U) {
-                        // Coalesce stale intermediate frames while preserving world_init, direct messages,
-                        // latest analytics/phylogeny, and sculpted terrain updates (kFieldLayerTerrain).
                         BroadcastPayload merged{};
                         for (auto& old : outbox_) {
                             if (!old.world_init_bytes.empty()) {
                                 merged.world_init_bytes = std::move(old.world_init_bytes);
                                 merged.world_epoch = old.world_epoch;
-                                // A new world_init supersedes any earlier epoch's field snapshot and stats.
                                 merged.field_bytes.clear();
                                 merged.field_mask = 0U;
+                                merged.terrain_patches.clear();
                                 merged.analytics_json.clear();
                                 merged.phylogeny_json.clear();
+                            }
+                            if ((old.field_mask & kFieldLayerTerrain) != 0U) {
+                                merged.terrain_patches.clear();
                             }
                             if (!old.field_bytes.empty() &&
                                 ((old.field_mask & kFieldLayerTerrain) != 0U ||
                                  (merged.field_mask & kFieldLayerTerrain) == 0U)) {
                                 merged.field_bytes = std::move(old.field_bytes);
                                 merged.field_mask = old.field_mask;
+                            }
+                            for (auto& tp : old.terrain_patches) {
+                                merged.terrain_patches.push_back(std::move(tp));
+                            }
+                            for (const auto& su : old.selected_updates) {
+                                merged.selected_updates.push_back(su);
                             }
                             if (!old.analytics_json.empty()) {
                                 merged.analytics_json = std::move(old.analytics_json);
@@ -1021,17 +1095,19 @@ void SimServer::sim_loop() {
                             }
                         }
                         outbox_.clear();
-                        // Avoid emitting superseded terrain/stats when the incoming bundle replaces them.
                         if (!bundle.world_init_bytes.empty()) {
                             merged.field_bytes.clear();
                             merged.field_mask = 0U;
+                            merged.terrain_patches.clear();
                             merged.analytics_json.clear();
                             merged.phylogeny_json.clear();
                         } else if ((bundle.field_mask & kFieldLayerTerrain) != 0U) {
                             merged.field_bytes.clear();
                             merged.field_mask = 0U;
+                            merged.terrain_patches.clear();
                         }
                         if (!merged.world_init_bytes.empty() || !merged.direct_msgs.empty() ||
+                            !merged.terrain_patches.empty() || !merged.selected_updates.empty() ||
                             (merged.field_mask & kFieldLayerTerrain) != 0U ||
                             !merged.analytics_json.empty() || !merged.phylogeny_json.empty()) {
                             outbox_.push_back(std::move(merged));
@@ -1073,6 +1149,7 @@ void SimServer::net_loop() {
         size_t write_off = 0;
         WsFrameDecoder ws_decoder{kMaxWsReadBuf, true};
         DeltaEncoderState delta;
+        ClientViewState view;
     };
 
     std::vector<Conn> conns;
@@ -1130,6 +1207,7 @@ void SimServer::net_loop() {
                 c.welcomed = false;
                 c.close_after_write = false;
                 c.delta.reset();
+                c.view = ClientViewState{};
                 ws_client_count_.fetch_add(1U, std::memory_order_acq_rel);
                 send_initial_sync_for_client(c.id);
                 return;
@@ -1386,7 +1464,16 @@ void SimServer::net_loop() {
                     if (c.is_ws && !c.dead) {
                         c.welcomed = true;
                         c.delta.reset();
+                        c.view.selected_id = 0ULL;
                         queue_ws_frame(c, WsOpcode::Binary, b.world_init_bytes.data(), b.world_init_bytes.size(), false);
+                    }
+                }
+            }
+            for (const auto& [cid, sel_id] : b.selected_updates) {
+                for (auto& c : conns) {
+                    if (c.is_ws && !c.dead && c.id == cid) {
+                        c.view.selected_id = sel_id;
+                        break;
                     }
                 }
             }
@@ -1416,8 +1503,15 @@ void SimServer::net_loop() {
                             c.delta.mark_needs_keyframe();
                             continue;
                         }
-                        const auto delta_bytes = c.delta.encode_delta(*b.frame, false);
+                        const auto delta_bytes = c.delta.encode_delta(*b.frame, false, c.view);
                         queue_ws_frame(c, WsOpcode::Binary, delta_bytes.data(), delta_bytes.size(), false);
+                    }
+                }
+            }
+            for (const auto& tp : b.terrain_patches) {
+                for (auto& c : conns) {
+                    if (c.is_ws && c.welcomed && !c.dead) {
+                        queue_ws_frame(c, WsOpcode::Binary, tp.data(), tp.size(), false);
                     }
                 }
             }
@@ -1573,6 +1667,30 @@ void SimServer::net_loop() {
                                 if (txt.find("\"request_keyframe\"") != std::string::npos) {
                                     c.delta.mark_needs_keyframe();
                                     wake_sim = true;
+                                } else if (txt.find("\"set_view\"") != std::string::npos) {
+                                    std::unordered_map<std::string, JsonValue> vobj;
+                                    if (parse_flat_json_object(txt, vobj)) {
+                                        std::string cmd_name;
+                                        if (get_json_str(vobj, "cmd", cmd_name) && cmd_name == "set_view") {
+                                            double vx = 0.0, vy = 0.0, vz = 0.0, vdist = 1500.0, vaoi = 0.0;
+                                            if (get_json_num(vobj, "x", vx) && get_json_num(vobj, "y", vy)) {
+                                                (void)get_json_num(vobj, "z", vz);
+                                                (void)get_json_num(vobj, "dist", vdist);
+                                                c.view.has_view = true;
+                                                c.view.cam_x = static_cast<float>(vx);
+                                                c.view.cam_y = static_cast<float>(vy);
+                                                c.view.cam_z = static_cast<float>(vz);
+                                                c.view.cam_dist = static_cast<float>(std::clamp(vdist, 16.0, 65536.0));
+                                                if (get_json_num(vobj, "aoi", vaoi) && vaoi > 0.0) {
+                                                    c.view.aoi_radius = static_cast<float>(std::clamp(vaoi, 64.0, 65536.0));
+                                                } else {
+                                                    c.view.aoi_radius = std::clamp(
+                                                        std::max(2600.0f, c.view.cam_dist * 2.25f), 2600.0f, 7500.0f
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     std::lock_guard<std::mutex> ql(cmd_mutex_);
                                     cmd_queue_.push_back(ClientCommand{c.id, std::move(txt)});
@@ -1639,6 +1757,12 @@ void SimServer::net_loop() {
                 client_selected_entity_.erase(cid);
                 client_overlay_mask_.erase(cid);
             }
+            uint64_t active_id = 0ULL;
+            for (const auto& [rcid, rsel] : client_selected_entity_) {
+                (void)rcid;
+                if (rsel != 0ULL) { active_id = rsel; break; }
+            }
+            sim_->set_inspected_entity_id(active_id);
         }
     }
 

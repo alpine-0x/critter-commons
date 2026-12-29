@@ -426,7 +426,7 @@ void write_brain_runtime(BinaryWriter& w, const BrainRuntimeState& st, uint16_t 
         w.write_f32(h);
     }
     for (uint32_t s = 0; s < n; ++s) {
-        w.write_f32(st.live_weights[s]);
+        w.write_i16(st.live_weights_q[s]);
     }
     for (float d : st.drives) {
         w.write_f32(d);
@@ -445,11 +445,12 @@ bool read_brain_runtime(BinaryReader& r, BrainRuntimeState& st, uint16_t synapse
         h = std::clamp(h, -1.0f, 1.0f);
     }
     for (uint32_t s = 0; s < n; ++s) {
-        if (!r.read_finite_f32(st.live_weights[s])) return false;
-        st.live_weights[s] = std::clamp(st.live_weights[s], -kBrainLiveWeightMax, kBrainLiveWeightMax);
+        int16_t q = 0;
+        if (!r.read_i16(q)) return false;
+        st.live_weights_q[s] = std::clamp<int16_t>(q, -kBrainLiveWeightMaxQ, kBrainLiveWeightMaxQ);
     }
     for (uint32_t s = n; s < kMaxBrainSynapses; ++s) {
-        st.live_weights[s] = 0.0f;
+        st.live_weights_q[s] = 0;
     }
     for (float& d : st.drives) {
         if (!r.read_finite_f32(d)) return false;
@@ -495,6 +496,12 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
     w.write_u32(c.num_threads);
     w.write_u32(c.max_entities);
     w.write_u32(c.initial_entities);
+    w.write_u8(static_cast<uint8_t>(c.determinism_mode));
+    w.write_u32(c.perception_stride_ticks);
+    w.write_u32(c.field_step_interval_ticks);
+    w.write_bool(c.enable_sim_lod);
+    w.write_u32(c.brain_cruise_stride_ticks);
+    w.write_u32(c.fk_cruise_stride_ticks);
 
     w.write_u8(static_cast<uint8_t>(c.map_preset));
     w.write_u8(static_cast<uint8_t>(c.start_origin));
@@ -611,6 +618,7 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
 
 bool read_config(BinaryReader& r, WorldConfig& c) {
     uint8_t topo_raw = 0;
+    uint8_t det_raw = 0;
     uint8_t preset_raw = 0;
     uint8_t origin_raw = 0;
     bool ok =
@@ -625,6 +633,12 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_u32(c.num_threads) &&
         r.read_u32(c.max_entities) &&
         r.read_u32(c.initial_entities) &&
+        r.read_u8(det_raw) && det_raw <= static_cast<uint8_t>(DeterminismMode::StrictBitwise) &&
+        r.read_u32(c.perception_stride_ticks) &&
+        r.read_u32(c.field_step_interval_ticks) &&
+        r.read_bool(c.enable_sim_lod) &&
+        r.read_u32(c.brain_cruise_stride_ticks) &&
+        r.read_u32(c.fk_cruise_stride_ticks) &&
         r.read_u8(preset_raw) && preset_raw <= static_cast<uint8_t>(MapPreset::CanyonOasis) &&
         r.read_u8(origin_raw) && origin_raw <= static_cast<uint8_t>(StartOrigin::AquaticOrigin) &&
         r.read_finite_f32(c.sea_level) &&
@@ -655,6 +669,7 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_finite_f32(c.flow_drag);
     if (!ok) return false;
     c.topology = static_cast<Topology>(topo_raw);
+    c.determinism_mode = static_cast<DeterminismMode>(det_raw);
     c.map_preset = static_cast<MapPreset>(preset_raw);
     c.start_origin = static_cast<StartOrigin>(origin_raw);
 
@@ -1578,8 +1593,11 @@ struct WorldPersistenceAccess {
             }
             fg.pheromone_back_[ch].assign(ncells, 0.0f);
         }
+        fg.mark_all_pheromone_tiles_active();
 
-        // Reconstruct deterministic world-space 3D segment poses for every entity immediately on load
+        p.rebuild_derived_caches();
+
+        // Reconstruct deterministic CoM-local 3D segment poses for every entity immediately on load
         // (matching Simulation::sync_entity_poses bit-for-bit).
         for (uint32_t i = 0; i < cnt; ++i) {
             sim->sync_entity_poses(i);

@@ -257,13 +257,13 @@ void test_binary_delta_protocol_and_trophic_stats() {
                                  st.trophic_carnivores + st.trophic_parasites + st.trophic_scavengers;
     CC_CHECK_EQ(trophic_sum, st.alive_entities);
 
-    // World init v2 payload exact size & header check (104 + 7 * n)
+    // World init v3 payload exact size & header check (104 + 7 * n)
     const size_t n_cells = 32U * 32U;
     const auto init = cc::encode_world_init(sim, 3);
     CC_CHECK_EQ(init.size(), 104U + n_cells * 7U);
     CC_CHECK_EQ(init[0], static_cast<uint8_t>(cc::WireMsgType::WorldInit));
     CC_CHECK_EQ(init[1], cc::kWireProtocolVersion);
-    CC_CHECK_EQ(cc::kWireProtocolVersion, 1U);
+    CC_CHECK_EQ(cc::kWireProtocolVersion, 3U);
     CC_CHECK((init[3] & 4U) != 0U); // enable_social flag bit set
     CC_CHECK_EQ(read_le32(init.data() + 4), 3U);
     CC_CHECK_NEAR(read_f32(init.data() + 32), 0.44f, 1e-5f);
@@ -275,11 +275,12 @@ void test_binary_delta_protocol_and_trophic_stats() {
     const float h_decoded_0 = (static_cast<float>(read_le16(init.data() + 104)) / 65535.0f) * 180.0f;
     CC_CHECK_NEAR(h_decoded_0, sim.fields().elevation()[0], 0.02f);
 
-    // Field snapshot v2 exact size check (20 + 2*n + 4 + 7*n)
+    // Field snapshot v3 exact size check (20 + 2*n + 4 + 7*n on <=256x256 grid)
     const uint8_t mask = static_cast<uint8_t>(cc::kFieldLayerPlant | cc::kFieldLayerNutrient | cc::kFieldLayerTerrain);
     const auto fsnap = cc::encode_field_snapshot(sim, mask);
     CC_CHECK_EQ(fsnap.size(), 20U + n_cells * 2U + 4U + n_cells * 7U);
     CC_CHECK_EQ(fsnap[1], cc::kWireProtocolVersion);
+    CC_CHECK_EQ(fsnap[3], 1U); // stride == 1 on 32x32
 
     // Keyframe followed by no-change delta, then movement/death/spawn delta
     cc::DeltaEncoderState enc;
@@ -287,23 +288,26 @@ void test_binary_delta_protocol_and_trophic_stats() {
     const auto kf = enc.encode_delta(snap0);
     CC_CHECK_EQ(kf[0], static_cast<uint8_t>(cc::WireMsgType::FrameDelta));
     CC_CHECK_EQ(kf[1], cc::kWireProtocolVersion);
-    CC_CHECK((kf[2] & 4U) != 0U); // is_keyframe bit set
+    CC_CHECK((kf[2] & cc::kFrameFlagKeyframe) != 0U); // is_keyframe bit set
 
-    // Validate keyframe structural + kinematic layout parses cleanly to exact byte length
+    // Validate v3 keyframe structural + slot-kinematic + macro layout parses cleanly to exact byte length
     {
         size_t off = 44;
-        const uint32_t rem = read_le32(kf.data() + off); off += 4 + rem * 8U;
+        const uint32_t rem = read_le32(kf.data() + off); off += 4 + rem * 4U;
         CC_CHECK_EQ(rem, 0U);
         const uint32_t st_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(st_cnt, static_cast<uint32_t>(snap0.entities.size()));
         for (uint32_t i = 0; i < st_cnt; ++i) {
-            const uint8_t seg_cnt = kf[off + 24];
+            const uint8_t seg_cnt = kf[off + 28];
             CC_CHECK(seg_cnt >= 1U && seg_cnt <= cc::kMaxBodySegments);
-            off += 28U + static_cast<size_t>(seg_cnt) * 24U;
+            off += 32U + static_cast<size_t>(seg_cnt) * 24U;
         }
         const uint32_t kin_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(kin_cnt, static_cast<uint32_t>(snap0.entities.size()));
-        off += static_cast<size_t>(kin_cnt) * 48U;
+        off += static_cast<size_t>(kin_cnt) * 44U;
+        const uint32_t macro_cnt = read_le32(kf.data() + off); off += 4;
+        CC_CHECK_EQ(macro_cnt, 0U);
+        off += static_cast<size_t>(macro_cnt) * 12U;
         const uint32_t latch_cnt = read_le32(kf.data() + off); off += 4;
         off += static_cast<size_t>(latch_cnt) * 33U;
         const uint32_t sl_cnt = read_le32(kf.data() + off); off += 4;
@@ -314,16 +318,18 @@ void test_binary_delta_protocol_and_trophic_stats() {
         CC_CHECK_EQ(off, kf.size());
     }
 
-    // Encoding identical snapshot again => 0 removed, 0 struct, 0 kin updates!
+    // Encoding identical snapshot again => 0 removed, 0 struct, 0 kin, 0 macro updates!
     const auto empty_delta = enc.encode_delta(snap0);
-    CC_CHECK((empty_delta[2] & 4U) == 0U);
+    CC_CHECK((empty_delta[2] & cc::kFrameFlagKeyframe) == 0U);
     CC_CHECK_EQ(read_le32(empty_delta.data() + 44), 0U); // removed_count
     CC_CHECK_EQ(read_le32(empty_delta.data() + 48), 0U); // struct_count
     CC_CHECK_EQ(read_le32(empty_delta.data() + 52), 0U); // kin_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 56), 0U); // macro_count
     CC_CHECK(empty_delta.size() < kf.size() / 4U);
 
-    // Kill one entity, step once, verify removed_count >= 1
+    // Kill one entity, step once, verify removed_count >= 1 with victim's slot
     const uint64_t victim_id = sim.entities().id[0];
+    const uint32_t victim_slot = sim.entities().slot_at(0);
     CC_CHECK(sim.kill_entity_by_id(victim_id));
     sim.step();
     const auto snap1 = cc::capture_frame_snapshot(sim, 3, false, false, 10, 60.0f, false);
@@ -332,11 +338,90 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK(rem_cnt >= 1U);
     bool found_victim = false;
     for (uint32_t i = 0; i < rem_cnt; ++i) {
-        if (read_le64(d1.data() + 48 + i * 8) == victim_id) {
+        if (read_le32(d1.data() + 48 + i * 4) == victim_slot) {
             found_victim = true;
         }
     }
     CC_CHECK(found_victim);
+
+    // Verify dual-tier Camera-AOI split (Near-AOI slot entities + 12-byte Section C_Macro impostors + selected override)
+    {
+        uint64_t far_id = 0ULL;
+        for (const auto& se : snap1.entities) {
+            const float dx = se.x - 32.0f;
+            const float dy = se.y - 32.0f;
+            if (dx * dx + dy * dy > 180.0f * 180.0f) {
+                far_id = se.id;
+                break;
+            }
+        }
+        CC_CHECK(far_id != 0ULL);
+
+        cc::ClientViewState view{};
+        view.has_view = true;
+        view.cam_x = 32.0f;
+        view.cam_y = 32.0f;
+        view.aoi_radius = 110.0f;
+        view.selected_id = far_id;
+
+        cc::DeltaEncoderState aoi_enc;
+        const auto aoi_kf = aoi_enc.encode_delta(snap1, true, view);
+        CC_CHECK((aoi_kf[2] & cc::kFrameFlagHasMacro) != 0U);
+
+        size_t off = 44;
+        const uint32_t rem = read_le32(aoi_kf.data() + off); off += 4 + rem * 4U;
+        const uint32_t st_cnt = read_le32(aoi_kf.data() + off); off += 4;
+        bool saw_selected_in_near = false;
+        for (uint32_t i = 0; i < st_cnt; ++i) {
+            if (read_le64(aoi_kf.data() + off + 4) == far_id) {
+                saw_selected_in_near = true;
+            }
+            const uint8_t seg_cnt = aoi_kf[off + 28];
+            off += 32U + static_cast<size_t>(seg_cnt) * 24U;
+        }
+        CC_CHECK(saw_selected_in_near);
+        const uint32_t kin_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(kin_cnt) * 44U;
+        const uint32_t macro_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(macro_cnt) * 12U;
+        CC_CHECK(macro_cnt > 0U);
+        CC_CHECK_EQ(st_cnt + macro_cnt, static_cast<uint32_t>(snap1.entities.size()));
+    }
+
+    // Verify 512x512 dynamic overlay downsampling (512 -> 256, stride 2) + localized MSG_TERRAIN_PATCH (0x04)
+    {
+        cc::WorldConfig big_cfg{};
+        big_cfg.world_width = 4096.0f;
+        big_cfg.world_height = 4096.0f;
+        big_cfg.grid_width = 512;
+        big_cfg.grid_height = 512;
+        big_cfg.erosion_droplets = 0;
+        big_cfg.initial_entities = 0;
+        big_cfg.max_entities = 16;
+        big_cfg.enable_micro_fauna = false;
+        big_cfg.num_threads = 2;
+        cc::Simulation big_sim(big_cfg);
+
+        const uint8_t dyn_mask = static_cast<uint8_t>(cc::kFieldLayerPlant | cc::kFieldLayerNutrient);
+        const auto dyn_snap = cc::encode_field_snapshot(big_sim, dyn_mask);
+        CC_CHECK_EQ(dyn_snap[0], static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot));
+        CC_CHECK_EQ(dyn_snap[3], 2U); // stride == 2
+        CC_CHECK_EQ(read_le32(dyn_snap.data() + 4), 256U);
+        CC_CHECK_EQ(read_le32(dyn_snap.data() + 8), 256U);
+        CC_CHECK_EQ(dyn_snap.size(), 20U + 256U * 256U * 2U);
+
+        CC_CHECK(big_sim.apply_terrain_sculpt_brush(1024.0f, 1024.0f, 48.0f, 20.0f) > 0U);
+        cc::TerrainDirtyRect drect{};
+        CC_CHECK(big_sim.fields_mut().consume_dirty_rect(drect));
+        const auto patch = cc::encode_terrain_patch(big_sim, drect);
+        CC_CHECK(patch.size() >= 24U);
+        CC_CHECK_EQ(patch[0], static_cast<uint8_t>(cc::WireMsgType::TerrainPatch));
+        CC_CHECK_EQ(patch[1], cc::kWireProtocolVersion);
+        CC_CHECK_EQ(read_le32(patch.data() + 4), 512U);
+        CC_CHECK_EQ(read_le32(patch.data() + 8), 512U);
+        const uint16_t rw = read_le16(patch.data() + 16);
+        const uint16_t rh = read_le16(patch.data() + 18);
+        CC_CHECK(rw > 0U && rw < 32U);
+        CC_CHECK_EQ(patch.size(), 24U + static_cast<size_t>(rw) * static_cast<size_t>(rh) * 7U);
+    }
 
     // Inspector JSON v2 contains 3D segment tree, CPG specs, oxygen/hydration, aquatic_terrestrial, and 3D GP registers
     const uint64_t alive_id = sim.entities().id[0];

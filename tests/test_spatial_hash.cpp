@@ -2,6 +2,7 @@
 
 #include "cc/rng.hpp"
 #include "cc/spatial_hash.hpp"
+#include "cc/thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -170,6 +171,72 @@ void test_ieee754_right_edge_and_nonfinite_queries() {
     }
 }
 
+void test_parallel_rebuild_and_narrow_contacts_large_sparse_grid() {
+    constexpr uint32_t kCount = 1200;
+    constexpr float kW = 16384.0f;
+    constexpr float kH = 16384.0f;
+    constexpr float kCell = 16.0f; // 1024x1024 = 1,048,576 cells, mostly empty!
+    cc::Rng rng(20261229ULL);
+
+    std::vector<float> xs(kCount);
+    std::vector<float> ys(kCount);
+    std::vector<float> rs(kCount);
+    for (uint32_t i = 0; i < kCount; ++i) {
+        xs[i] = rng.uniform_f32(0.0f, kW);
+        ys[i] = rng.uniform_f32(0.0f, kH);
+        rs[i] = (i % 29 == 0) ? 26.0f : rng.uniform_f32(2.0f, 14.0f);
+    }
+
+    cc::ThreadPool pool(4);
+    cc::SpatialHashGrid g_serial, g_par_det, g_par_fast;
+    g_serial.init(kW, kH, kCell, cc::Topology::Toroidal, kCount);
+    g_par_det.init(kW, kH, kCell, cc::Topology::Toroidal, kCount);
+    g_par_fast.init(kW, kH, kCell, cc::Topology::Toroidal, kCount);
+
+    g_serial.rebuild(xs.data(), ys.data(), rs.data(), kCount, nullptr, true);
+    g_par_det.rebuild(xs.data(), ys.data(), rs.data(), kCount, &pool, true);
+    g_par_fast.rebuild(xs.data(), ys.data(), rs.data(), kCount, &pool, false);
+
+    CC_CHECK_NEAR(g_par_det.max_entity_radius(), g_serial.max_entity_radius(), 1e-6f);
+    CC_CHECK_NEAR(g_par_fast.max_entity_radius(), g_serial.max_entity_radius(), 1e-6f);
+
+    // Deterministic parallel rebuild must emit identical ordered hit lists to serial rebuild!
+    for (uint32_t i = 0; i < kCount; i += 7U) {
+        std::vector<uint32_t> h_ser, h_det, h_fast, h_brute;
+        g_serial.query_narrow_contacts(
+            i, xs[i], ys[i], rs[i] + 4.0f, xs.data(), ys.data(), rs.data(),
+            [&](uint32_t j, float, float, float) { h_ser.push_back(j); }
+        );
+        g_par_det.query_narrow_contacts(
+            i, xs[i], ys[i], rs[i] + 4.0f, xs.data(), ys.data(), rs.data(),
+            [&](uint32_t j, float, float, float) { h_det.push_back(j); }
+        );
+        g_par_fast.query_narrow_contacts(
+            i, xs[i], ys[i], rs[i] + 4.0f, xs.data(), ys.data(), rs.data(),
+            [&](uint32_t j, float, float, float) { h_fast.push_back(j); }
+        );
+        for (uint32_t j = i + 1U; j < kCount; ++j) {
+            const float dx = cc::shortest_delta(xs[i], xs[j], kW, cc::Topology::Toroidal);
+            const float dy = cc::shortest_delta(ys[i], ys[j], kH, cc::Topology::Toroidal);
+            const float lim = rs[i] + rs[j] + 4.0f;
+            if (dx * dx + dy * dy <= lim * lim) {
+                h_brute.push_back(j);
+            }
+        }
+        CC_CHECK_EQ(h_ser.size(), h_det.size());
+        for (size_t k = 0; k < h_ser.size() && k < h_det.size(); ++k) {
+            CC_CHECK_EQ(h_ser[k], h_det[k]);
+        }
+        std::sort(h_ser.begin(), h_ser.end());
+        std::sort(h_fast.begin(), h_fast.end());
+        CC_CHECK_EQ(h_ser.size(), h_brute.size());
+        CC_CHECK_EQ(h_fast.size(), h_brute.size());
+        for (size_t k = 0; k < h_brute.size() && k < h_fast.size(); ++k) {
+            CC_CHECK_EQ(h_fast[k], h_brute[k]);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -177,5 +244,6 @@ int main() {
     CC_RUN_TEST(test_toroidal_corner_wrap_and_huge_radius);
     CC_RUN_TEST(test_empty_and_out_of_bounds_queries);
     CC_RUN_TEST(test_ieee754_right_edge_and_nonfinite_queries);
+    CC_RUN_TEST(test_parallel_rebuild_and_narrow_contacts_large_sparse_grid);
     return cc_test::summary("test_spatial_hash");
 }

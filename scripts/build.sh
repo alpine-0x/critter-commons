@@ -21,6 +21,7 @@ Usage: $0 [options]
   --gcc                Use g++ (default)
   --asan               Enable AddressSanitizer + UndefinedBehaviorSanitizer (implies Debug)
   --tsan               Enable ThreadSanitizer (implies Debug)
+  --strict-fp          Enable -ffp-contract=off (CC_STRICT_FP_DETERMINISM=ON) for cross-compiler hash parity
   --no-test            Build without running ctest
   --print-build-dir    Print resolved ext4 build directory and exit
   -h, --help           Show this help
@@ -46,6 +47,11 @@ while [[ $# -gt 0 ]]; do
             BUILD_TYPE="Debug"
             SANITIZER_SUFFIX="-tsan"
             EXTRA_CMAKE_ARGS+=("-DCC_ENABLE_TSAN=ON")
+            shift
+            ;;
+        --strict-fp)
+            SANITIZER_SUFFIX="${SANITIZER_SUFFIX}-strictfp"
+            EXTRA_CMAKE_ARGS+=("-DCC_STRICT_FP_DETERMINISM=ON")
             shift
             ;;
         --no-test) RUN_TESTS=0; shift ;;

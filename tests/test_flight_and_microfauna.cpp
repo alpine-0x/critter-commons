@@ -510,6 +510,7 @@ void test_micro_fauna_and_flight_determinism_and_persistence() {
         cfg.max_micro_fauna = 1024;
         cfg.initial_micro_fauna = 400;
         cfg.num_threads = threads;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
         cfg.seed = 90901ULL;
         cfg.dt = 1.0f / 60.0f;
         return cfg;

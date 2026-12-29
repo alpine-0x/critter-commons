@@ -318,8 +318,9 @@ export function raycastHeightfield(rayOrigin, rayDir, world, fields) {
   const seaZ = world.seaLevel * world.terrainHeightScale;
 
   // Clip ray interval to Z slab [minZ, maxZ] and, for bounded worlds, XY world box [0, ww] x [0, wh]
+  const maxRayDist = Math.max(8000.0, Math.hypot(ww, wh) * 2.5 + maxZ * 2.0);
   let tMin = 0.5;
-  let tMax = 6500.0;
+  let tMax = maxRayDist;
 
   const clipSlab = (o, d, lo, hi) => {
     if (Math.abs(d) > 1e-6) {
@@ -344,14 +345,14 @@ export function raycastHeightfield(rayOrigin, rayDir, world, fields) {
     // Fallback to sea level plane
     if (Math.abs(dz) > 1e-5) {
       const ts = (seaZ - oz) / dz;
-      if (ts > 0 && ts < 8000) {
+      if (ts > 0 && ts < maxRayDist) {
         return { x: ox + dx * ts, y: oy + dy * ts, z: seaZ, t: ts, hitTerrain: false };
       }
     }
     return null;
   }
 
-  const steps = 96;
+  const steps = Math.max(ww, wh) > 4096 ? 144 : 96;
   const dt = (tMax - tMin) / steps;
   let prevT = tMin;
   const startX = ox + dx * prevT;
@@ -396,7 +397,7 @@ export function raycastHeightfield(rayOrigin, rayDir, world, fields) {
   // Fallback to sea level plane
   if (Math.abs(dz) > 1e-5) {
     const ts = (seaZ - oz) / dz;
-    if (ts > 0 && ts < 8000) {
+    if (ts > 0 && ts < maxRayDist) {
       return { x: ox + dx * ts, y: oy + dy * ts, z: seaZ, t: ts, hitTerrain: false };
     }
   }

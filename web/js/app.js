@@ -133,6 +133,7 @@ const conn = new SimConnection({
     dot.classList.toggle('online', online);
     if (online) {
       conn.send({ cmd: 'set_overlays', mask: computeOverlayMask() });
+      sendCameraView(true);
     }
   },
   onBinary(buf) {
@@ -147,6 +148,7 @@ const conn = new SimConnection({
       inspector.clear();
       charts.reset();
       conn.send({ cmd: 'set_overlays', mask: computeOverlayMask() });
+      sendCameraView(true);
     } else if (ev.type === 'frame_delta') {
       updateTopbarMeta(ev.meta);
       if (followEntityId > 0 && !state.entities.has(followEntityId)) {
@@ -573,7 +575,10 @@ glCanvas.addEventListener('pointermove', (ev) => {
     const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
     const mid = { x: 0.5 * (pts[0].x + pts[1].x), y: 0.5 * (pts[0].y + pts[1].y) };
     if (pinchStartDist > 10 && dist > 10) {
-      renderer.camera.distance = Math.max(32, Math.min(3400, pinchStartCamDist * (pinchStartDist / dist)));
+      renderer.camera.distance = Math.max(
+        32,
+        Math.min(renderer.maxCamDist(state.world), pinchStartCamDist * (pinchStartDist / dist))
+      );
     }
     const mdx = mid.x - pinchLastMid.x;
     const mdy = mid.y - pinchLastMid.y;
@@ -681,7 +686,34 @@ window.addEventListener('blur', () => {
 const hudFpsEl = document.getElementById('hud-fps');
 let lastFpsDomUpdate = 0;
 let lastFrameTime = performance.now();
+let lastViewSendMs = 0;
+let lastSentX = -1e9, lastSentY = -1e9, lastSentDist = -1e9;
 const followPos = [0, 0, 0];
+
+function sendCameraView(force = false, nowMs = performance.now()) {
+  if (!state.world) return;
+  if (!force && nowMs - lastViewSendMs < 100) return;
+  const cam = renderer.camera;
+  const moved =
+    force ||
+    Math.hypot(cam.targetX - lastSentX, cam.targetY - lastSentY) > Math.max(40, cam.distance * 0.04) ||
+    Math.abs(cam.distance - lastSentDist) > Math.max(30, lastSentDist * 0.05);
+  if (!moved) return;
+  const aoi = Math.max(2600, Math.min(7500, cam.distance * 2.25));
+  if (conn.send({
+    cmd: 'set_view',
+    x: Math.round(cam.targetX * 10) / 10,
+    y: Math.round(cam.targetY * 10) / 10,
+    z: Math.round(cam.targetZ * 10) / 10,
+    dist: Math.round(cam.distance * 10) / 10,
+    aoi: Math.round(aoi),
+  })) {
+    lastViewSendMs = nowMs;
+    lastSentX = cam.targetX;
+    lastSentY = cam.targetY;
+    lastSentDist = cam.distance;
+  }
+}
 
 function frameLoop(now) {
   const dtSec = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) * 0.001));
@@ -717,6 +749,7 @@ function frameLoop(now) {
   }
 
   renderer.render(state, interpNow);
+  sendCameraView(false, now);
 
   if (now - lastFpsDomUpdate >= 300) {
     lastFpsDomUpdate = now;

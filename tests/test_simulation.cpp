@@ -110,6 +110,7 @@ void verify_multithread_determinism(cc::Topology topology) {
     base.seed = topology == cc::Topology::Toroidal ? 1337ULL : 7331ULL;
     base.max_entities = 2048;
     base.initial_entities = 600;
+    base.determinism_mode = cc::DeterminismMode::StrictBitwise;
     base.rock_threshold = 0.65f;
     // Encourage active starvation deaths & grazing during test window to exercise Commit Phase churn!
     base.basal_energy_burn = 4.5f;
@@ -260,6 +261,7 @@ void test_3d_presets_origins_habitat_stats_and_determinism() {
             base.seed = 3000ULL + static_cast<uint64_t>(preset) * 37ULL + static_cast<uint64_t>(origin);
             base.max_entities = 512;
             base.initial_entities = 120;
+            base.determinism_mode = cc::DeterminismMode::StrictBitwise;
             base.dt = 1.0f / 60.0f;
 
             base.num_threads = 1;

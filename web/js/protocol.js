@@ -1,6 +1,6 @@
-// Binary WebSocket protocol v1 decoder & connection manager for Critter Commons 3D.
+// Binary WebSocket protocol v3 decoder & connection manager for Critter Commons 3D.
 
-export const WIRE_PROTOCOL_VERSION = 1;
+export const WIRE_PROTOCOL_VERSION = 3;
 
 export const SEX_NAMES = ['Hermaphrodite', 'Male', 'Female'];
 export const SOCIAL_ROLE_NAMES = ['Solitary', 'Follower', 'Juvenile', 'Hunter', 'Alpha'];
@@ -15,6 +15,7 @@ export const WIRE_MSG = {
   WORLD_INIT: 0x01,
   FRAME_DELTA: 0x02,
   FIELD_SNAPSHOT: 0x03,
+  TERRAIN_PATCH: 0x04,
 };
 
 export const FIELD_LAYER = {
@@ -77,7 +78,23 @@ function decodeUint16LE(dv, offset, count) {
 export class WorldClientState {
   constructor() {
     this.world = null;
-    this.entities = new Map();
+    this.slotTable = [];
+    this.activeSlots = [];
+    this.idToSlot = new Map();
+    // Compatibility view for O(1) ID lookups in UI selection & follow handlers
+    this.entities = {
+      has: (id) => this.idToSlot.has(id),
+      get: (id) => this.getEntityById(id),
+      clear: () => this._clearEntities(),
+      get size() { return this._owner.activeSlots.length; },
+      _owner: this,
+    };
+    this.macroEntities = {
+      count: 0,
+      capacity: 0,
+      dirty: false,
+      data: new Float32Array(0), // 8 floats/instance: x, y, z, radius, yaw, pitch, rgPacked, bFlagsPacked
+    };
     this.latches = [];
     this.socialLinks = [];
     this.microFauna = {
@@ -93,6 +110,8 @@ export class WorldClientState {
     this.fields = {
       width: 0,
       height: 0,
+      overlayWidth: 0,
+      overlayHeight: 0,
       heightU16: null,
       biome: null,
       moisture: null,
@@ -109,6 +128,7 @@ export class WorldClientState {
       phero2: null,
       dirtyMask: 0,
       terrainDirty: false,
+      terrainDirtyRect: null,
     };
     this.frameMeta = {
       tick: 0,
@@ -128,6 +148,39 @@ export class WorldClientState {
     this.deltaIntervalMs = 33.3;
   }
 
+  getEntityById(id) {
+    const s = this.idToSlot.get(id);
+    return s !== undefined ? (this.slotTable[s] || null) : null;
+  }
+
+  _clearEntities() {
+    for (let i = 0; i < this.activeSlots.length; ++i) {
+      this.slotTable[this.activeSlots[i]] = null;
+    }
+    this.activeSlots.length = 0;
+    this.idToSlot.clear();
+  }
+
+  _removeSlot(slot) {
+    if (slot >= this.slotTable.length) return;
+    const ent = this.slotTable[slot];
+    if (!ent) return;
+    this.slotTable[slot] = null;
+    this.idToSlot.delete(ent.id);
+    const idx = ent._activeIdx;
+    const lastIdx = this.activeSlots.length - 1;
+    if (idx >= 0 && idx <= lastIdx) {
+      if (idx !== lastIdx) {
+        const movedSlot = this.activeSlots[lastIdx];
+        this.activeSlots[idx] = movedSlot;
+        const movedEnt = this.slotTable[movedSlot];
+        if (movedEnt) movedEnt._activeIdx = idx;
+      }
+      this.activeSlots.pop();
+    }
+    ent._activeIdx = -1;
+  }
+
   decodeBinary(buffer) {
     const dv = new DataView(buffer);
     const bytes = new Uint8Array(buffer);
@@ -145,6 +198,9 @@ export class WorldClientState {
     }
     if (msgType === WIRE_MSG.FIELD_SNAPSHOT) {
       return this._decodeFieldSnapshot(dv, bytes);
+    }
+    if (msgType === WIRE_MSG.TERRAIN_PATCH) {
+      return this._decodeTerrainPatch(dv, bytes);
     }
     return null;
   }
@@ -212,7 +268,9 @@ export class WorldClientState {
       seasonLengthTicks,
     };
 
-    this.entities.clear();
+    this._clearEntities();
+    this.macroEntities.count = 0;
+    this.macroEntities.dirty = true;
     this.latches = [];
     this.socialLinks = [];
     this.microFauna.count = 0;
@@ -220,6 +278,8 @@ export class WorldClientState {
     const f = this.fields;
     f.width = gridWidth;
     f.height = gridHeight;
+    f.overlayWidth = gridWidth;
+    f.overlayHeight = gridHeight;
     f.maxFlow = maxFlow;
     let off = 104;
     f.heightU16 = decodeUint16LE(dv, off, n); off += n * 2;
@@ -237,30 +297,34 @@ export class WorldClientState {
     f.phero2 = new Uint8Array(n);
     f.dirtyMask = 0xFF;
     f.terrainDirty = true;
+    f.terrainDirtyRect = null;
 
     return { type: 'world_init', world: this.world };
   }
 
   _decodeFrameDelta(dv) {
-    if (dv.byteLength < 68 || !this.world) return null;
+    if (dv.byteLength < 72 || !this.world) return null;
 
     // Fast structural bounds pre-validation so a truncated frame never mutates client state
     {
       let probe = 44;
       const remCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + remCnt * 8 + 4 > dv.byteLength) return null;
-      probe += remCnt * 8;
+      if (probe + remCnt * 4 + 4 > dv.byteLength) return null;
+      probe += remCnt * 4;
       const stCnt = dv.getUint32(probe, true); probe += 4;
       for (let i = 0; i < stCnt; ++i) {
-        if (probe + 28 > dv.byteLength) return null;
-        const gCnt = dv.getUint8(probe + 24);
-        probe += 28 + gCnt * 24;
+        if (probe + 32 > dv.byteLength) return null;
+        const gCnt = dv.getUint8(probe + 28);
+        probe += 32 + gCnt * 24;
         if (probe > dv.byteLength) return null;
       }
       if (probe + 4 > dv.byteLength) return null;
       const kCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + kCnt * 48 + 4 > dv.byteLength) return null;
-      probe += kCnt * 48;
+      if (probe + kCnt * 44 + 4 > dv.byteLength) return null;
+      probe += kCnt * 44;
+      const macroCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + macroCnt * 12 + 4 > dv.byteLength) return null;
+      probe += macroCnt * 12;
       const lCnt = dv.getUint32(probe, true); probe += 4;
       if (probe + lCnt * 33 + 4 > dv.byteLength) return null;
       probe += lCnt * 33;
@@ -281,6 +345,7 @@ export class WorldClientState {
     const simFlags = dv.getUint8(2);
     const speedX10 = dv.getUint8(3);
     const isKeyframe = (simFlags & 4) !== 0;
+    const hasMacro = (simFlags & 16) !== 0;
 
     let off = 4;
     const tick = Number(dv.getBigUint64(off, true)); off += 8;
@@ -294,7 +359,7 @@ export class WorldClientState {
     const aliveCount = dv.getUint32(off, true); off += 4;
 
     if (isKeyframe || worldEpoch !== this.frameMeta.worldEpoch) {
-      this.entities.clear();
+      this._clearEntities();
     }
 
     this.frameMeta = {
@@ -312,8 +377,12 @@ export class WorldClientState {
       aliveCount,
     };
 
-    // Snapshot previous poses for smooth 60 FPS interpolation
-    for (const ent of this.entities.values()) {
+    // Snapshot previous poses for smooth 60 FPS interpolation over active near-AOI slots
+    const activeSlots = this.activeSlots;
+    const slotTable = this.slotTable;
+    for (let i = 0; i < activeSlots.length; ++i) {
+      const ent = slotTable[activeSlots[i]];
+      if (!ent) continue;
       ent.px = ent.x;
       ent.py = ent.y;
       ent.pz = ent.z;
@@ -323,17 +392,14 @@ export class WorldClientState {
       ent.pGaitPhase = ent.gaitPhase;
     }
 
-    // Section A: Removed entity IDs
-    if (off + 4 > dv.byteLength) return null;
+    // Section A: Removed Near-AOI Slots (4 bytes each)
     const removedCount = dv.getUint32(off, true); off += 4;
-    if (off + removedCount * 8 > dv.byteLength) return null;
     for (let i = 0; i < removedCount; ++i) {
-      const rid = Number(dv.getBigUint64(off, true)); off += 8;
-      this.entities.delete(rid);
+      const rslot = dv.getUint32(off, true); off += 4;
+      this._removeSlot(rslot);
     }
 
-    // Section B: Added / Structurally Changed Entities (28 bytes + 24 bytes/segment)
-    if (off + 4 > dv.byteLength) return null;
+    // Section B: Added / Structurally Changed Entities (32 bytes + 24 bytes/segment)
     const structCount = dv.getUint32(off, true); off += 4;
     const invAngle = Math.PI / 32767.0;
     const invLen = 14.0 / 255.0;
@@ -343,7 +409,7 @@ export class WorldClientState {
     const invAmp = 1.25 / 127.0;
 
     for (let i = 0; i < structCount; ++i) {
-      if (off + 28 > dv.byteLength) return null;
+      const slot = dv.getUint32(off, true); off += 4;
       const id = Number(dv.getBigUint64(off, true)); off += 8;
       const speciesId = dv.getUint32(off, true); off += 4;
       const comX = dv.getFloat32(off, true); off += 4;
@@ -352,7 +418,6 @@ export class WorldClientState {
       const grownCount = dv.getUint8(off); off += 1;
       const boundRadX10 = dv.getUint8(off); off += 1;
       off += 2; // reserved
-      if (off + grownCount * 24 > dv.byteLength) return null;
 
       const segments = new Array(grownCount);
       for (let s = 0; s < grownCount; ++s) {
@@ -385,10 +450,11 @@ export class WorldClientState {
         };
       }
 
-      let ent = this.entities.get(id);
-      if (!ent) {
+      let ent = slot < slotTable.length ? slotTable[slot] : null;
+      if (!ent || ent.id !== id) {
+        if (ent) this._removeSlot(slot);
         ent = {
-          id, speciesId,
+          slot, id, speciesId,
           comX, comY, comZ,
           boundingRadius: boundRadX10 / 10.0,
           segments,
@@ -400,8 +466,11 @@ export class WorldClientState {
           groupId: 0, sex: 0, socialRole: 0, alarmed: false, sparring: false, feeding: false,
           dominance: 0, groupSize: 0,
           hasPrev: false,
+          _activeIdx: activeSlots.length,
         };
-        this.entities.set(id, ent);
+        slotTable[slot] = ent;
+        activeSlots.push(slot);
+        this.idToSlot.set(id, slot);
       } else {
         ent.speciesId = speciesId;
         ent.comX = comX;
@@ -412,13 +481,11 @@ export class WorldClientState {
       }
     }
 
-    // Section C: 3D Kinematic, Visual & Social Updates (48 bytes each)
-    if (off + 4 > dv.byteLength) return null;
+    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (44 bytes each, O(1) slotTable lookup)
     const kinCount = dv.getUint32(off, true); off += 4;
-    if (off + kinCount * 48 > dv.byteLength) return null;
     const invAct = 1.0 / 127.0;
     for (let i = 0; i < kinCount; ++i) {
-      const id = Number(dv.getBigUint64(off, true)); off += 8;
+      const slot = dv.getUint32(off, true); off += 4;
       const x = dv.getFloat32(off, true); off += 4;
       const y = dv.getFloat32(off, true); off += 4;
       const z = dv.getFloat32(off, true); off += 4;
@@ -441,7 +508,7 @@ export class WorldClientState {
       const dominance = (dv.getUint8(off) / 255.0) * 18.0; off += 1;
       const groupSize = dv.getUint16(off, true); off += 2;
 
-      const ent = this.entities.get(id);
+      const ent = slot < slotTable.length ? slotTable[slot] : null;
       if (ent) {
         if (!ent.hasPrev) {
           ent.px = x; ent.py = y; ent.pz = z;
@@ -475,6 +542,42 @@ export class WorldClientState {
         ent.dominance = dominance;
         ent.groupSize = groupSize;
       }
+    }
+
+    // Section C_Macro: Continental Macro-Impostor Tier (12 bytes each, zero JS object allocs)
+    const macroCount = dv.getUint32(off, true); off += 4;
+    const wW = this.world.worldWidth;
+    const wH = this.world.worldHeight;
+    const maxZWire = Math.max(this.world.seaZ, this.world.terrainHeightScale) +
+      Math.max(64.0, 0.75 * this.world.terrainHeightScale);
+    const invU16 = 1.0 / 65535.0;
+    const invYaw8 = Math.PI / 127.0;
+
+    if (hasMacro) {
+      const mac = this.macroEntities;
+      if (macroCount > mac.capacity) {
+        const cap = Math.max(macroCount, 1024);
+        mac.capacity = cap;
+        mac.data = new Float32Array(cap * 8);
+      }
+      const md = mac.data;
+      for (let i = 0; i < macroCount; ++i) {
+        const o = i * 8;
+        md[o]     = dv.getUint16(off, true) * invU16 * wW; off += 2;
+        md[o + 1] = dv.getUint16(off, true) * invU16 * wH; off += 2;
+        md[o + 2] = dv.getUint16(off, true) * invU16 * maxZWire; off += 2;
+        md[o + 4] = dv.getInt8(off) * invYaw8; off += 1;
+        md[o + 5] = dv.getInt8(off) * invYaw8; off += 1;
+        const r8 = dv.getUint8(off); off += 1;
+        const g8 = dv.getUint8(off); off += 1;
+        const b8 = dv.getUint8(off); off += 1;
+        const rf = dv.getUint8(off); off += 1;
+        md[o + 3] = Math.max(1.2, (rf & 63) * 0.4);
+        md[o + 6] = r8 + g8 * 256.0;
+        md[o + 7] = b8 + ((rf >> 6) & 3) * 256.0;
+      }
+      mac.count = macroCount;
+      mac.dirty = true;
     }
 
     // Section D: Active 3D Latch Tethers (33 bytes each)
@@ -527,12 +630,6 @@ export class WorldClientState {
       mf.phase = new Float32Array(cap);
     }
     mf.count = microCount;
-    const wW = this.world.worldWidth;
-    const wH = this.world.worldHeight;
-    const maxZWire = Math.max(this.world.seaZ, this.world.terrainHeightScale) +
-      Math.max(64.0, 0.75 * this.world.terrainHeightScale);
-    const invU16 = 1.0 / 65535.0;
-    const invYaw8 = Math.PI / 127.0;
     const invPh6 = (2.0 * Math.PI) / 63.0;
     for (let i = 0; i < microCount; ++i) {
       mf.x[i] = dv.getUint16(off, true) * invU16 * wW; off += 2;
@@ -550,18 +647,23 @@ export class WorldClientState {
   _decodeFieldSnapshot(dv, bytes) {
     if (dv.byteLength < 20) return null;
     const mask = dv.getUint8(2);
-    const gw = dv.getUint32(4, true);
-    const gh = dv.getUint32(8, true);
-    const n = gw * gh;
+    const ovW = dv.getUint32(4, true);
+    const ovH = dv.getUint32(8, true);
+    const ovN = ovW * ovH;
     const f = this.fields;
-    if (f.width !== gw || f.height !== gh) return null;
+    if (f.width === 0 || f.height === 0 || ovW === 0 || ovH === 0) return null;
+
+    if ((mask & 0x7F) !== 0) {
+      f.overlayWidth = ovW;
+      f.overlayHeight = ovH;
+    }
 
     let off = 20;
     const copyLayer = (bit, prop) => {
-      if ((mask & bit) !== 0 && off + n <= bytes.byteLength) {
-        f[prop] = new Uint8Array(bytes.subarray(off, off + n));
+      if ((mask & bit) !== 0 && off + ovN <= bytes.byteLength) {
+        f[prop] = new Uint8Array(bytes.subarray(off, off + ovN));
         f.dirtyMask |= bit;
-        off += n;
+        off += ovN;
       }
     };
 
@@ -573,19 +675,86 @@ export class WorldClientState {
     copyLayer(FIELD_LAYER.PHERO1, 'phero1');
     copyLayer(FIELD_LAYER.PHERO2, 'phero2');
 
-    if ((mask & FIELD_LAYER.TERRAIN) !== 0 && off + 4 + 7 * n <= bytes.byteLength) {
+    const fullN = f.width * f.height;
+    if ((mask & FIELD_LAYER.TERRAIN) !== 0 && off + 4 + 7 * fullN <= bytes.byteLength) {
       f.maxFlow = dv.getFloat32(off, true); off += 4;
-      f.heightU16 = decodeUint16LE(dv, off, n); off += n * 2;
-      f.biome = new Uint8Array(bytes.subarray(off, off + n)); off += n;
-      f.moisture = new Uint8Array(bytes.subarray(off, off + n)); off += n;
-      f.riverFlux = new Uint8Array(bytes.subarray(off, off + n)); off += n;
-      f.flowVx = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + n)); off += n;
-      f.flowVy = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + n)); off += n;
+      f.heightU16 = decodeUint16LE(dv, off, fullN); off += fullN * 2;
+      f.biome = new Uint8Array(bytes.subarray(off, off + fullN)); off += fullN;
+      f.moisture = new Uint8Array(bytes.subarray(off, off + fullN)); off += fullN;
+      f.riverFlux = new Uint8Array(bytes.subarray(off, off + fullN)); off += fullN;
+      f.flowVx = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + fullN)); off += fullN;
+      f.flowVy = new Int8Array(bytes.buffer.slice(bytes.byteOffset + off, bytes.byteOffset + off + fullN)); off += fullN;
       f.terrainDirty = true;
+      f.terrainDirtyRect = null;
       f.dirtyMask |= FIELD_LAYER.TERRAIN;
     }
 
     return { type: 'field_snapshot', mask };
+  }
+
+  _decodeTerrainPatch(dv, bytes) {
+    if (dv.byteLength < 24) return null;
+    const f = this.fields;
+    const gw = dv.getUint32(4, true);
+    const gh = dv.getUint32(8, true);
+    if (f.width !== gw || f.height !== gh || !f.heightU16) return null;
+
+    const x0 = dv.getUint16(12, true);
+    const y0 = dv.getUint16(14, true);
+    const rw = dv.getUint16(16, true);
+    const rh = dv.getUint16(18, true);
+    const maxFlow = dv.getFloat32(20, true);
+    const patchN = rw * rh;
+    if (rw === 0 || rh === 0 || x0 + rw > gw || y0 + rh > gh) return null;
+    if (dv.byteLength < 24 + patchN * 7) return null;
+
+    f.maxFlow = maxFlow;
+    let off = 24;
+    for (let py = 0; py < rh; ++py) {
+      const dstRow = (y0 + py) * gw + x0;
+      for (let px = 0; px < rw; ++px) {
+        f.heightU16[dstRow + px] = dv.getUint16(off, true);
+        off += 2;
+      }
+    }
+    for (let py = 0; py < rh; ++py) {
+      f.biome.set(bytes.subarray(off, off + rw), (y0 + py) * gw + x0);
+      off += rw;
+    }
+    for (let py = 0; py < rh; ++py) {
+      f.moisture.set(bytes.subarray(off, off + rw), (y0 + py) * gw + x0);
+      off += rw;
+    }
+    for (let py = 0; py < rh; ++py) {
+      f.riverFlux.set(bytes.subarray(off, off + rw), (y0 + py) * gw + x0);
+      off += rw;
+    }
+    for (let py = 0; py < rh; ++py) {
+      const dstRow = (y0 + py) * gw + x0;
+      for (let px = 0; px < rw; ++px) {
+        f.flowVx[dstRow + px] = dv.getInt8(off++);
+      }
+    }
+    for (let py = 0; py < rh; ++py) {
+      const dstRow = (y0 + py) * gw + x0;
+      for (let px = 0; px < rw; ++px) {
+        f.flowVy[dstRow + px] = dv.getInt8(off++);
+      }
+    }
+
+    const x1 = x0 + rw - 1;
+    const y1 = y0 + rh - 1;
+    if (!f.terrainDirty) {
+      f.terrainDirtyRect = { x0, y0, x1, y1 };
+      f.terrainDirty = true;
+    } else if (f.terrainDirtyRect) {
+      f.terrainDirtyRect.x0 = Math.min(f.terrainDirtyRect.x0, x0);
+      f.terrainDirtyRect.y0 = Math.min(f.terrainDirtyRect.y0, y0);
+      f.terrainDirtyRect.x1 = Math.max(f.terrainDirtyRect.x1, x1);
+      f.terrainDirtyRect.y1 = Math.max(f.terrainDirtyRect.y1, y1);
+    }
+    f.dirtyMask |= FIELD_LAYER.TERRAIN;
+    return { type: 'terrain_patch' };
   }
 }
 

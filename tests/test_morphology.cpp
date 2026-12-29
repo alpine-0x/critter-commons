@@ -339,18 +339,18 @@ void test_forward_kinematics_cpg_gp_channels_and_tip_velocity() {
     const cc::Quat root_orient = cc::Quat::from_euler_yxz(0.65f, 0.20f, -0.15f);
 
     // First FK evaluation initializes poses with zero tip velocity.
-    cc::evaluate_segment_poses(body, bp, root_pos, root_orient, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
-    CC_CHECK(body.poses_valid);
+    cc::SegmentWorldWorkspace wp{};
+    cc::evaluate_segment_poses(body, bp, root_pos, root_orient, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f, &wp, false);
 
     for (uint32_t k = 0; k < bp.count; ++k) {
         const auto& seg = bp.segments[k];
-        const auto& pose = body.poses[k];
+        const auto& pose = wp[k];
         // Exact segment length invariant in world space.
         CC_CHECK_NEAR((pose.tip_pos - pose.joint_pos).length(), seg.length, 1e-4f);
         CC_CHECK_NEAR(pose.tip_vel.length(), 0.0f, 1e-6f);
         // Exact parent-child attachment continuity in world space.
         if (k >= 1U) {
-            const auto& ppose = body.poses[static_cast<uint32_t>(seg.parent_idx)];
+            const auto& ppose = wp[static_cast<uint32_t>(seg.parent_idx)];
             const cc::Vec3 expected_joint = ppose.joint_pos + (ppose.tip_pos - ppose.joint_pos) * seg.attach_u;
             CC_CHECK_NEAR((pose.joint_pos - expected_joint).length(), 0.0f, 1e-4f);
         }
@@ -359,16 +359,16 @@ void test_forward_kinematics_cpg_gp_channels_and_tip_velocity() {
     // Second FK evaluation at advanced gait phase produces accurate non-zero tip velocity for CPG limbs.
     std::array<cc::Vec3, cc::kMaxBodySegments> prev_tips{};
     for (uint32_t k = 0; k < bp.count; ++k) {
-        prev_tips[k] = body.poses[k].tip_pos;
+        prev_tips[k] = wp[k].tip_pos;
     }
     const float dt = 1.0f / 60.0f;
-    cc::evaluate_segment_poses(body, bp, root_pos, root_orient, 0.25f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, dt);
+    cc::evaluate_segment_poses(body, bp, root_pos, root_orient, 0.25f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, dt, &wp, true);
 
     bool saw_moving_limb = false;
     for (uint32_t k = 1; k < bp.count; ++k) {
-        const cc::Vec3 expected_vel = (body.poses[k].tip_pos - prev_tips[k]) / dt;
-        CC_CHECK_NEAR((body.poses[k].tip_vel - expected_vel).length(), 0.0f, 1e-3f);
-        if (bp.segments[k].type == cc::OrganType::Muscle && body.poses[k].tip_vel.length() > 1.0f) {
+        const cc::Vec3 expected_vel = (wp[k].tip_pos - prev_tips[k]) / dt;
+        CC_CHECK_NEAR((wp[k].tip_vel - expected_vel).length(), 0.0f, 1e-3f);
+        if (bp.segments[k].type == cc::OrganType::Muscle && wp[k].tip_vel.length() > 1.0f) {
             saw_moving_limb = true;
         }
     }
@@ -406,9 +406,10 @@ void test_forward_kinematics_cpg_gp_channels_and_tip_velocity() {
     cc::init_body_state(bs_water, test_bp);
     cc::init_body_state(bs_gp, test_bp);
 
-    cc::evaluate_segment_poses(bs_land, test_bp, {}, cc::Quat::identity(), 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    cc::evaluate_segment_poses(bs_water, test_bp, {}, cc::Quat::identity(), 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
-    cc::evaluate_segment_poses(bs_gp, test_bp, {}, cc::Quat::identity(), 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
+    cc::SegmentWorldWorkspace wp_land{}, wp_water{}, wp_gp{};
+    cc::evaluate_segment_poses(bs_land, test_bp, {}, cc::Quat::identity(), 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &wp_land);
+    cc::evaluate_segment_poses(bs_water, test_bp, {}, cc::Quat::identity(), 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, &wp_water);
+    cc::evaluate_segment_poses(bs_gp, test_bp, {}, cc::Quat::identity(), 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, &wp_gp);
 
     uint32_t idx_l = 99, idx_r = 99, idx_claw = 99;
     for (uint32_t k = 1; k < test_bp.count; ++k) {
@@ -421,14 +422,14 @@ void test_forward_kinematics_cpg_gp_channels_and_tip_velocity() {
     }
     CC_CHECK(idx_l < test_bp.count && idx_r < test_bp.count && idx_claw < test_bp.count);
     // At phase=0 with anti-phase mirror_phase=pi: left pitch is +0.4, right pitch is -0.4!
-    CC_CHECK_NEAR(bs_land.poses[idx_l].joint_pitch, 0.4f, 1e-4f);
-    CC_CHECK_NEAR(bs_land.poses[idx_r].joint_pitch, -0.4f, 1e-4f);
+    CC_CHECK_NEAR(wp_land[idx_l].joint_pitch, 0.4f, 1e-4f);
+    CC_CHECK_NEAR(wp_land[idx_r].joint_pitch, -0.4f, 1e-4f);
     // Underwater (cpg_water_scale = 2.0): amplitude doubles to +0.8 / -0.8!
-    CC_CHECK_NEAR(bs_water.poses[idx_l].joint_pitch, 0.8f, 1e-4f);
-    CC_CHECK_NEAR(bs_water.poses[idx_r].joint_pitch, -0.8f, 1e-4f);
+    CC_CHECK_NEAR(wp_water[idx_l].joint_pitch, 0.8f, 1e-4f);
+    CC_CHECK_NEAR(wp_water[idx_r].joint_pitch, -0.8f, 1e-4f);
     // GP channels modulate joints even when gait_drive == 0!
-    CC_CHECK(bs_gp.poses[idx_l].joint_pitch > 0.5f);
-    CC_CHECK(bs_gp.poses[idx_claw].joint_pitch > 0.4f);
+    CC_CHECK(wp_gp[idx_l].joint_pitch > 0.5f);
+    CC_CHECK(wp_gp[idx_claw].joint_pitch > 0.4f);
 }
 
 void test_severing_pruning_and_growth_order() {
@@ -568,26 +569,28 @@ void test_edge_cases_bounds_nan_and_new_growth_velocity() {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const cc::BodyBlueprint qg = cc::make_quadruped_grazer_blueprint();
     cc::BodyState bs{};
+    cc::SegmentWorldWorkspace nan_wp{};
     cc::init_body_state(bs, qg, 2U, 1.4f);
-    cc::evaluate_segment_poses(bs, qg, {nan, nan, nan}, cc::Quat{0, 0, 0, 0}, nan, nan, nan, nan, nan, nan, nan);
+    cc::evaluate_segment_poses(bs, qg, {nan, nan, nan}, cc::Quat{0, 0, 0, 0}, nan, nan, nan, nan, nan, nan, nan, &nan_wp);
     for (uint32_t k = 0; k < qg.count; ++k) {
-        CC_CHECK(std::isfinite(bs.poses[k].joint_pos.x) && std::isfinite(bs.poses[k].joint_pos.y) && std::isfinite(bs.poses[k].joint_pos.z));
-        CC_CHECK(std::isfinite(bs.poses[k].tip_pos.x) && std::isfinite(bs.poses[k].tip_pos.y) && std::isfinite(bs.poses[k].tip_pos.z));
-        CC_CHECK(std::isfinite(bs.poses[k].tip_vel.x) && std::isfinite(bs.poses[k].tip_vel.y) && std::isfinite(bs.poses[k].tip_vel.z));
+        CC_CHECK(std::isfinite(nan_wp[k].joint_pos.x) && std::isfinite(nan_wp[k].joint_pos.y) && std::isfinite(nan_wp[k].joint_pos.z));
+        CC_CHECK(std::isfinite(nan_wp[k].tip_pos.x) && std::isfinite(nan_wp[k].tip_pos.y) && std::isfinite(nan_wp[k].tip_pos.z));
+        CC_CHECK(std::isfinite(nan_wp[k].tip_vel.x) && std::isfinite(nan_wp[k].tip_vel.y) && std::isfinite(nan_wp[k].tip_vel.z));
     }
 
     // 3. Newly-grown segment far from origin must NOT produce a phantom tip_vel spike!
     cc::BodyState grow_bs{};
+    cc::SegmentWorldWorkspace grow_wp{};
     cc::init_body_state(grow_bs, qg, 2U, 1.4f);
     const cc::Vec3 far_pos{500.0f, 600.0f, 120.0f};
-    cc::evaluate_segment_poses(grow_bs, qg, far_pos, cc::Quat::identity(), 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
+    cc::evaluate_segment_poses(grow_bs, qg, far_pos, cc::Quat::identity(), 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f, &grow_wp, false);
     const uint32_t next_seg = cc::find_next_growth_segment(grow_bs, qg);
     CC_CHECK(next_seg >= 2U && next_seg < qg.count);
     grow_bs.grown_mask |= (1U << next_seg);
     grow_bs.segment_hp[next_seg] = cc::segment_max_hp(qg.segments[next_seg]);
     (void)cc::recompute_body_physics(grow_bs, qg, 1.4f);
-    cc::evaluate_segment_poses(grow_bs, qg, far_pos, cc::Quat::identity(), 0.05f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
-    CC_CHECK_NEAR(grow_bs.poses[next_seg].tip_vel.length(), 0.0f, 1e-5f);
+    cc::evaluate_segment_poses(grow_bs, qg, far_pos, cc::Quat::identity(), 0.05f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f, &grow_wp, true);
+    CC_CHECK_NEAR(grow_wp[next_seg].tip_vel.length(), 0.0f, 1e-5f);
 }
 
 void test_disconnected_segment_no_teleport_and_3d_symmetry_invariants() {
@@ -607,22 +610,23 @@ void test_disconnected_segment_no_teleport_and_3d_symmetry_invariants() {
     chain = cc::sanitize_blueprint(chain);
 
     cc::BodyState bs{};
+    cc::SegmentWorldWorkspace chain_wp{};
     cc::init_body_state(bs, chain, 0, 1.4f);
     const cc::Vec3 pos{200.0f, 300.0f, 40.0f};
-    cc::evaluate_segment_poses(bs, chain, pos, cc::Quat::identity(), 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
+    cc::evaluate_segment_poses(bs, chain, pos, cc::Quat::identity(), 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f, &chain_wp, false);
 
     // Sever segment 1 mid-tick while bits 2 and 3 are still set in grown_mask!
     bs.grown_mask &= ~(1U << 1U);
     bs.segment_hp[1] = 0.0f;
 
-    cc::evaluate_segment_poses(bs, chain, pos, cc::Quat::identity(), 0.1f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
+    cc::evaluate_segment_poses(bs, chain, pos, cc::Quat::identity(), 0.1f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f, &chain_wp, true);
     // Segments 2 and 3 must be cleanly zeroed (NOT teleported to pos with massive tip_vel).
-    CC_CHECK_NEAR(bs.poses[2].joint_pos.length(), 0.0f, 1e-6f);
-    CC_CHECK_NEAR(bs.poses[2].tip_pos.length(), 0.0f, 1e-6f);
-    CC_CHECK_NEAR(bs.poses[2].tip_vel.length(), 0.0f, 1e-6f);
-    CC_CHECK_NEAR(bs.poses[3].joint_pos.length(), 0.0f, 1e-6f);
-    CC_CHECK_NEAR(bs.poses[3].tip_pos.length(), 0.0f, 1e-6f);
-    CC_CHECK_NEAR(bs.poses[3].tip_vel.length(), 0.0f, 1e-6f);
+    CC_CHECK_NEAR(chain_wp[2].joint_pos.length(), 0.0f, 1e-6f);
+    CC_CHECK_NEAR(chain_wp[2].tip_pos.length(), 0.0f, 1e-6f);
+    CC_CHECK_NEAR(chain_wp[2].tip_vel.length(), 0.0f, 1e-6f);
+    CC_CHECK_NEAR(chain_wp[3].joint_pos.length(), 0.0f, 1e-6f);
+    CC_CHECK_NEAR(chain_wp[3].tip_pos.length(), 0.0f, 1e-6f);
+    CC_CHECK_NEAR(chain_wp[3].tip_vel.length(), 0.0f, 1e-6f);
 
     // recompute_body_physics must exclude disconnected segments from mass/inertia while leaving grown_mask for pruning.
     (void)cc::recompute_body_physics(bs, chain, 1.4f);
@@ -640,13 +644,14 @@ void test_disconnected_segment_no_teleport_and_3d_symmetry_invariants() {
     for (uint32_t arch : {1U, 4U, 6U, 7U}) {
         const cc::BodyBlueprint bp = cc::make_archetype_blueprint(arch);
         cc::BodyState st{};
+        cc::SegmentWorldWorkspace st_wp{};
         cc::init_body_state(st, bp, 0, 1.4f);
-        cc::evaluate_segment_poses(st, bp, {}, cc::Quat::identity(), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        cc::evaluate_segment_poses(st, bp, {}, cc::Quat::identity(), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, &st_wp);
         bool saw_center_gp2 = false;
         for (uint32_t k = 1; k < bp.count; ++k) {
             if (st.segment_side[k] == 0 && bp.segments[k].gp_channel == 2U) {
                 saw_center_gp2 = true;
-                CC_CHECK_NEAR(st.poses[k].joint_yaw, 0.0f, 1e-6f);
+                CC_CHECK_NEAR(st_wp[k].joint_yaw, 0.0f, 1e-6f);
                 CC_CHECK_NEAR(st.poses[k].local_tip.y, 0.0f, 1e-5f);
             }
         }

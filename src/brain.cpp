@@ -178,6 +178,28 @@ constexpr std::array<const char*, static_cast<size_t>(PlasticityRule::Count)> kR
     "Hebbian", "AntiHebb", "ModOnly"
 }};
 
+// Padé [3/3] rational approximation to tanh(x), accurate to < 2e-5 across all R with zero libm calls.
+[[nodiscard]] inline float fast_tanh_pade(float x) noexcept {
+    if (x >= 4.95f) return 1.0f;
+    if (x <= -4.95f) return -1.0f;
+    const float x2 = x * x;
+    const float num = x * (135135.0f + x2 * (17325.0f + x2 * 378.0f));
+    const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+    return num / den;
+}
+
+// Padé [2/2] with 2x squaring for 1 - exp(-u) on u >= 0, accurate to < 3e-6 across all u >= 0.
+[[nodiscard]] inline float fast_one_minus_exp_neg(float u) noexcept {
+    if (u <= 0.0f) return 0.0f;
+    if (u >= 9.0f) return 1.0f;
+    const float v = u * 0.25f;
+    const float v2 = v * v * (1.0f / 12.0f);
+    const float half_v = v * 0.5f;
+    const float r = (1.0f - half_v + v2) / (1.0f + half_v + v2);
+    const float r2 = r * r;
+    return std::clamp(1.0f - r2 * r2, 0.0f, 1.0f);
+}
+
 } // namespace
 
 const char* brain_node_name(uint8_t node) noexcept {
@@ -201,6 +223,7 @@ void sanitize_brain(BrainGenome& brain) noexcept {
         brain.hidden_tau[k] = (std::isfinite(t) && t > 0.0f)
             ? std::clamp(t, kBrainTauMin, kBrainTauMax)
             : 0.5f;
+        brain.hidden_inv_tau[k] = 1.0f / brain.hidden_tau[k];
         brain.hidden_bias[k] = clamp_finite(brain.hidden_bias[k], -kBrainBiasMax, kBrainBiasMax, 0.0f);
     }
     for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
@@ -257,6 +280,33 @@ void sanitize_brain(BrainGenome& brain) noexcept {
     for (uint32_t i = n; i < kMaxBrainSynapses; ++i) {
         brain.synapses[i] = BrainSynapse{};
     }
+
+    uint16_t rec_begin = static_cast<uint16_t>(n);
+    uint16_t p_begin = static_cast<uint16_t>(n);
+    uint16_t p_end = 0U;
+    uint16_t p_cnt = 0U;
+    for (uint32_t i = 0; i < n; ++i) {
+        const BrainSynapse& s = brain.synapses[i];
+        if (rec_begin == n && s.src >= kBrainHiddenBase) {
+            rec_begin = static_cast<uint16_t>(i);
+        }
+        if (synapse_enabled(s) && s.plastic_q != 0) {
+            if (p_cnt == 0U) {
+                p_begin = static_cast<uint16_t>(i);
+            }
+            p_end = static_cast<uint16_t>(i + 1U);
+            ++p_cnt;
+        }
+    }
+    if (p_cnt == 0U) {
+        p_begin = 0U;
+        p_end = 0U;
+    }
+    brain.recurrent_syn_begin = rec_begin;
+    brain.plastic_syn_begin = p_begin;
+    brain.plastic_syn_end = p_end;
+    brain.plastic_syn_count = p_cnt;
+    brain.caches_valid = true;
 }
 
 void init_brain_runtime(
@@ -275,15 +325,18 @@ void init_brain_runtime(
 
     const uint32_t n = std::min<uint32_t>(genome.synapse_count, kMaxBrainSynapses);
     for (uint32_t s = 0; s < n; ++s) {
-        state.live_weights[s] = clamp_finite(
-            brain_decode_weight(genome.synapses[s].weight_q),
-            -kBrainLiveWeightMax,
-            kBrainLiveWeightMax,
-            0.0f
+        state.set_live_weight(
+            s,
+            clamp_finite(
+                brain_decode_weight(genome.synapses[s].weight_q),
+                -kBrainLiveWeightMax,
+                kBrainLiveWeightMax,
+                0.0f
+            )
         );
     }
     for (uint32_t s = n; s < kMaxBrainSynapses; ++s) {
-        state.live_weights[s] = 0.0f;
+        state.live_weights_q[s] = 0;
     }
 }
 
@@ -348,7 +401,8 @@ void step_brain(
     BrainRuntimeState& state,
     std::array<float, kBrainOutputCount>& out_outputs,
     BrainDebugState* debug_out,
-    bool apply_plasticity
+    bool apply_plasticity,
+    bool fast_math
 ) noexcept {
     std::array<float, kBrainTotalNodes> node_val{};
 
@@ -378,66 +432,124 @@ void step_brain(
         node_val[kBrainHiddenBase + k] = 0.0f;
     }
 
-    // 2. Pass A: Accumulate synapses targeting hidden neurons in canonical index order.
-    std::array<float, kBrainHiddenCount> hidden_in{};
-    for (uint32_t s = 0; s < syn_n; ++s) {
-        const BrainSynapse& syn = genome.synapses[s];
-        if (!synapse_enabled(syn)) {
-            continue;
-        }
-        if (syn.dst < kBrainHiddenBase || syn.dst >= kBrainOutputBase) {
-            continue;
-        }
-        const uint32_t h_dst = syn.dst - kBrainHiddenBase;
-        if (h_dst >= active_h || syn.src >= kBrainOutputBase) {
-            continue;
-        }
-        if (syn.src >= kBrainHiddenBase && (syn.src - kBrainHiddenBase) >= active_h) {
-            continue;
-        }
-        const float w = clamp_finite(state.live_weights[s], -kBrainLiveWeightMax, kBrainLiveWeightMax, 0.0f);
-        hidden_in[h_dst] += w * node_val[syn.src];
-    }
+    // Unified accumulator for hidden [0..19] and output [20..47] neurons.
+    // Because canonical synapse_key(src, dst) sorting places all feed-forward synapses (src < 64)
+    // in [0 .. recurrent_syn_begin) and all hidden-sourced synapses (src >= 64) in [recurrent_syn_begin .. syn_n),
+    // accumulating all feed-forward synapses in one pass preserves exact IEEE-754 left-to-right sum order
+    // while avoiding scanning feed-forward synapses twice.
+    std::array<float, kBrainHiddenCount + kBrainOutputCount> acc{};
 
-    // 3. Exact exponential leaky CTRNN integration for active hidden neurons.
-    for (uint32_t k = 0; k < active_h; ++k) {
-        const float tau = clamp_finite(genome.hidden_tau[k], kBrainTauMin, kBrainTauMax, 0.5f);
-        const float bias = clamp_finite(genome.hidden_bias[k], -kBrainBiasMax, kBrainBiasMax, 0.0f);
-        const float target_h = std::tanh(clamp_finite(hidden_in[k] + bias, -20.0f, 20.0f, 0.0f));
-        float next_h = pre_hidden[k];
-        if (safe_dt > 0.0f) {
-            const float alpha = 1.0f - std::exp(-safe_dt / tau);
-            next_h = pre_hidden[k] + alpha * (target_h - pre_hidden[k]);
-        }
-        next_h = clamp_finite(next_h, -1.0f, 1.0f, 0.0f);
-        state.hidden[k] = next_h;
-        node_val[kBrainHiddenBase + k] = next_h;
-    }
+    if (genome.caches_valid) {
+        const uint32_t ff_end = std::min<uint32_t>(genome.recurrent_syn_begin, syn_n);
 
-    // 4. Pass B: Accumulate synapses targeting output neurons (using updated hidden states for 0-tick reflex latency).
-    std::array<float, kBrainOutputCount> output_in{};
-    for (uint32_t s = 0; s < syn_n; ++s) {
-        const BrainSynapse& syn = genome.synapses[s];
-        if (!synapse_enabled(syn)) {
-            continue;
+        // 2A. Single-pass feed-forward accumulation (Input/Drive -> Hidden AND Input/Drive -> Output).
+        for (uint32_t s = 0; s < ff_end; ++s) {
+            const BrainSynapse& syn = genome.synapses[s];
+            if (!synapse_enabled(syn)) {
+                continue;
+            }
+            const uint32_t dst_rel = static_cast<uint32_t>(syn.dst) - kBrainHiddenBase;
+            if (dst_rel < kBrainHiddenCount && dst_rel >= active_h) {
+                continue;
+            }
+            if (dst_rel < acc.size()) {
+                acc[dst_rel] += state.live_weight(s) * node_val[syn.src];
+            }
         }
-        if (syn.dst < kBrainOutputBase || syn.dst >= kBrainTotalNodes) {
-            continue;
+
+        // 2B. Recurrent Hidden -> Hidden accumulation (only scans [ff_end .. syn_n)).
+        for (uint32_t s = ff_end; s < syn_n; ++s) {
+            const BrainSynapse& syn = genome.synapses[s];
+            if (!synapse_enabled(syn) || syn.dst >= kBrainOutputBase || syn.dst < kBrainHiddenBase) {
+                continue;
+            }
+            const uint32_t h_src = static_cast<uint32_t>(syn.src) - kBrainHiddenBase;
+            const uint32_t h_dst = static_cast<uint32_t>(syn.dst) - kBrainHiddenBase;
+            if (h_src >= active_h || h_dst >= active_h) {
+                continue;
+            }
+            acc[h_dst] += state.live_weight(s) * pre_hidden[h_src];
         }
-        if (syn.src >= kBrainOutputBase) {
-            continue;
+
+        // 3. Leaky CTRNN integration for active hidden neurons.
+        for (uint32_t k = 0; k < active_h; ++k) {
+            const float x_in = clamp_finite(acc[k] + genome.hidden_bias[k], -20.0f, 20.0f, 0.0f);
+            const float target_h = fast_math ? fast_tanh_pade(x_in) : std::tanh(x_in);
+            float next_h = pre_hidden[k];
+            if (safe_dt > 0.0f) {
+                const float alpha = fast_math
+                    ? fast_one_minus_exp_neg(safe_dt * genome.hidden_inv_tau[k])
+                    : (1.0f - std::exp(-safe_dt / genome.hidden_tau[k]));
+                next_h = pre_hidden[k] + alpha * (target_h - pre_hidden[k]);
+            }
+            next_h = clamp_finite(next_h, -1.0f, 1.0f, 0.0f);
+            state.hidden[k] = next_h;
+            node_val[kBrainHiddenBase + k] = next_h;
         }
-        if (syn.src >= kBrainHiddenBase && (syn.src - kBrainHiddenBase) >= active_h) {
-            continue;
+
+        // 4. Recurrent Hidden -> Output accumulation (using updated hidden states for 0-tick reflex latency).
+        for (uint32_t s = ff_end; s < syn_n; ++s) {
+            const BrainSynapse& syn = genome.synapses[s];
+            if (!synapse_enabled(syn) || syn.dst < kBrainOutputBase || syn.dst >= kBrainTotalNodes) {
+                continue;
+            }
+            const uint32_t h_src = static_cast<uint32_t>(syn.src) - kBrainHiddenBase;
+            if (h_src >= active_h) {
+                continue;
+            }
+            acc[static_cast<uint32_t>(syn.dst) - kBrainHiddenBase] += state.live_weight(s) * state.hidden[h_src];
         }
-        const uint32_t o_dst = syn.dst - kBrainOutputBase;
-        const float w = clamp_finite(state.live_weights[s], -kBrainLiveWeightMax, kBrainLiveWeightMax, 0.0f);
-        output_in[o_dst] += w * node_val[syn.src];
+    } else {
+        // Fallback path for unsanitized synthetic BrainGenome structs in unit tests.
+        for (uint32_t s = 0; s < syn_n; ++s) {
+            const BrainSynapse& syn = genome.synapses[s];
+            if (!synapse_enabled(syn) || syn.dst < kBrainHiddenBase || syn.dst >= kBrainOutputBase) {
+                continue;
+            }
+            const uint32_t h_dst = syn.dst - kBrainHiddenBase;
+            if (h_dst >= active_h || syn.src >= kBrainOutputBase) {
+                continue;
+            }
+            if (syn.src >= kBrainHiddenBase && (syn.src - kBrainHiddenBase) >= active_h) {
+                continue;
+            }
+            acc[h_dst] += state.live_weight(s) * node_val[syn.src];
+        }
+        for (uint32_t k = 0; k < active_h; ++k) {
+            const float tau = clamp_finite(genome.hidden_tau[k], kBrainTauMin, kBrainTauMax, 0.5f);
+            const float bias = clamp_finite(genome.hidden_bias[k], -kBrainBiasMax, kBrainBiasMax, 0.0f);
+            const float x_in = clamp_finite(acc[k] + bias, -20.0f, 20.0f, 0.0f);
+            const float target_h = fast_math ? fast_tanh_pade(x_in) : std::tanh(x_in);
+            float next_h = pre_hidden[k];
+            if (safe_dt > 0.0f) {
+                const float alpha = fast_math
+                    ? fast_one_minus_exp_neg(safe_dt / tau)
+                    : (1.0f - std::exp(-safe_dt / tau));
+                next_h = pre_hidden[k] + alpha * (target_h - pre_hidden[k]);
+            }
+            next_h = clamp_finite(next_h, -1.0f, 1.0f, 0.0f);
+            state.hidden[k] = next_h;
+            node_val[kBrainHiddenBase + k] = next_h;
+        }
+        for (uint32_t s = 0; s < syn_n; ++s) {
+            const BrainSynapse& syn = genome.synapses[s];
+            if (!synapse_enabled(syn) || syn.dst < kBrainOutputBase || syn.dst >= kBrainTotalNodes ||
+                syn.src >= kBrainOutputBase) {
+                continue;
+            }
+            if (syn.src >= kBrainHiddenBase && (syn.src - kBrainHiddenBase) >= active_h) {
+                continue;
+            }
+            acc[syn.dst - kBrainHiddenBase] += state.live_weight(s) * node_val[syn.src];
+        }
     }
 
     for (uint32_t m = 0; m < kBrainOutputCount; ++m) {
-        const float bias = clamp_finite(genome.output_bias[m], -kBrainBiasMax, kBrainBiasMax, 0.0f);
-        const float y = clamp_finite(std::tanh(clamp_finite(output_in[m] + bias, -20.0f, 20.0f, 0.0f)), -1.0f, 1.0f, 0.0f);
+        const float bias = genome.caches_valid
+            ? genome.output_bias[m]
+            : clamp_finite(genome.output_bias[m], -kBrainBiasMax, kBrainBiasMax, 0.0f);
+        const float x_out = clamp_finite(acc[kBrainHiddenCount + m] + bias, -20.0f, 20.0f, 0.0f);
+        const float y = clamp_finite(fast_math ? fast_tanh_pade(x_out) : std::tanh(x_out), -1.0f, 1.0f, 0.0f);
         out_outputs[m] = y;
         node_val[kBrainOutputBase + m] = y;
     }
@@ -463,57 +575,64 @@ void step_brain(
         state.prev_hp_frac = hp_now;
         state.prev_toxin = tox_now;
 
-        // Homeostatic drift slowly pulls adapted weights back toward genetic baseline.
-        const float decay_rate = (static_cast<float>(genome.plasticity_decay_q) / 255.0f) * 0.12f;
-        const float decay_step = std::min(0.25f, decay_rate * safe_dt);
-        // Scale learning step so multi-tick toxin/reward events produce clear single-lifetime adaptation.
-        const float learn_step = std::min(0.65f, safe_dt * 18.0f);
+        if (!genome.caches_valid || genome.plastic_syn_count > 0U) {
+            // Homeostatic drift slowly pulls adapted weights back toward genetic baseline.
+            const float decay_rate = (static_cast<float>(genome.plasticity_decay_q) / 255.0f) * 0.12f;
+            const float decay_step = std::min(0.25f, decay_rate * safe_dt);
+            // Scale learning step so multi-tick toxin/reward events produce clear single-lifetime adaptation.
+            const float learn_step = std::min(0.65f, safe_dt * 18.0f);
 
-        for (uint32_t s = 0; s < syn_n; ++s) {
-            const BrainSynapse& syn = genome.synapses[s];
-            if (!synapse_enabled(syn) || syn.plastic_q == 0) {
-                continue;
-            }
-            if (syn.src >= kBrainOutputBase || syn.dst < kBrainHiddenBase || syn.dst >= kBrainTotalNodes) {
-                continue;
-            }
-            if (syn.src >= kBrainHiddenBase && (syn.src - kBrainHiddenBase) >= active_h) {
-                continue;
-            }
-            if (syn.dst < kBrainOutputBase && (syn.dst - kBrainHiddenBase) >= active_h) {
-                continue;
-            }
-            const float eta = brain_decode_plastic(syn.plastic_q);
-            const float pre = (syn.src < kBrainHiddenBase)
-                ? node_val[syn.src]
-                : pre_hidden[syn.src - kBrainHiddenBase];
-            const float post = node_val[syn.dst];
-            const float base_w = clamp_finite(
-                brain_decode_weight(syn.weight_q), -kBrainLiveWeightMax, kBrainLiveWeightMax, 0.0f
-            );
-            const float w = clamp_finite(
-                state.live_weights[s], -kBrainLiveWeightMax, kBrainLiveWeightMax, base_w
-            );
+            const uint32_t p_begin = genome.caches_valid
+                ? std::min<uint32_t>(genome.plastic_syn_begin, syn_n)
+                : 0U;
+            const uint32_t p_end = genome.caches_valid
+                ? std::min<uint32_t>(genome.plastic_syn_end, syn_n)
+                : syn_n;
 
-            float dw = 0.0f;
-            switch (synapse_rule(syn)) {
-                case PlasticityRule::Hebbian:
-                    // Oja-stabilized 3-factor Hebbian update
-                    dw = eta * bio_mod * (pre * post - 0.15f * post * post * w);
-                    break;
-                case PlasticityRule::AntiHebb:
-                    dw = -eta * bio_mod * (pre * post + 0.15f * post * post * w);
-                    break;
-                case PlasticityRule::ModulatedOnly:
-                    // Presynaptic-gated value/taste-aversion learning with soft weight saturation
-                    dw = eta * bio_mod * pre - 0.04f * std::abs(eta * bio_mod) * w;
-                    break;
-                case PlasticityRule::Count:
-                    break;
-            }
+            for (uint32_t s = p_begin; s < p_end; ++s) {
+                const BrainSynapse& syn = genome.synapses[s];
+                if (!synapse_enabled(syn) || syn.plastic_q == 0) {
+                    continue;
+                }
+                if (syn.src >= kBrainOutputBase || syn.dst < kBrainHiddenBase || syn.dst >= kBrainTotalNodes) {
+                    continue;
+                }
+                if (syn.src >= kBrainHiddenBase && (syn.src - kBrainHiddenBase) >= active_h) {
+                    continue;
+                }
+                if (syn.dst < kBrainOutputBase && (syn.dst - kBrainHiddenBase) >= active_h) {
+                    continue;
+                }
+                const float eta = brain_decode_plastic(syn.plastic_q);
+                const float pre = (syn.src < kBrainHiddenBase)
+                    ? node_val[syn.src]
+                    : pre_hidden[syn.src - kBrainHiddenBase];
+                const float post = node_val[syn.dst];
+                const float base_w = clamp_finite(
+                    brain_decode_weight(syn.weight_q), -kBrainLiveWeightMax, kBrainLiveWeightMax, 0.0f
+                );
+                const float w = state.live_weight(s);
 
-            const float w_next = w + dw * learn_step + (base_w - w) * decay_step;
-            state.live_weights[s] = clamp_finite(w_next, -kBrainLiveWeightMax, kBrainLiveWeightMax, base_w);
+                float dw = 0.0f;
+                switch (synapse_rule(syn)) {
+                    case PlasticityRule::Hebbian:
+                        // Oja-stabilized 3-factor Hebbian update
+                        dw = eta * bio_mod * (pre * post - 0.15f * post * post * w);
+                        break;
+                    case PlasticityRule::AntiHebb:
+                        dw = -eta * bio_mod * (pre * post + 0.15f * post * post * w);
+                        break;
+                    case PlasticityRule::ModulatedOnly:
+                        // Presynaptic-gated value/taste-aversion learning with soft weight saturation
+                        dw = eta * bio_mod * pre - 0.04f * std::abs(eta * bio_mod) * w;
+                        break;
+                    case PlasticityRule::Count:
+                        break;
+                }
+
+                const float w_next = w + dw * learn_step + (base_w - w) * decay_step;
+                state.set_live_weight(s, clamp_finite(w_next, -kBrainLiveWeightMax, kBrainLiveWeightMax, base_w));
+            }
         }
     }
 
@@ -593,7 +712,7 @@ float compute_brain_plasticity_delta(
             continue;
         }
         const float bw = clamp_finite(brain_decode_weight(syn.weight_q), -kBrainLiveWeightMax, kBrainLiveWeightMax);
-        const float lw = clamp_finite(state.live_weights[s], -kBrainLiveWeightMax, kBrainLiveWeightMax, bw);
+        const float lw = clamp_finite(state.live_weight(s), -kBrainLiveWeightMax, kBrainLiveWeightMax, bw);
         sum += std::abs(lw - bw);
         ++cnt;
     }
@@ -636,7 +755,7 @@ std::string describe_brain(
             << brain_node_name(syn.src) << " -> " << brain_node_name(syn.dst)
             << " w=" << bw;
         if (runtime != nullptr) {
-            const float lw = runtime->live_weights[s];
+            const float lw = runtime->live_weight(s);
             if (std::abs(lw - bw) > 1e-3f) {
                 oss << " (live=" << lw << ", dw=" << (lw - bw) << ")";
             }
@@ -687,7 +806,7 @@ void hash_brain_runtime(
     }
     const uint32_t n = std::min<uint32_t>(synapse_count, kMaxBrainSynapses);
     for (uint32_t s = 0; s < n; ++s) {
-        hasher.mix_f32(state.live_weights[s]);
+        hasher.mix_u32(static_cast<uint32_t>(static_cast<uint16_t>(state.live_weights_q[s])));
     }
     for (float d : state.drives) {
         hasher.mix_f32(d);

@@ -186,6 +186,7 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
         "WorldInit": "WORLD_INIT",
         "FrameDelta": "FRAME_DELTA",
         "FieldSnapshot": "FIELD_SNAPSHOT",
+        "TerrainPatch": "TERRAIN_PATCH",
     }
     js_msg_block = extract_brace_block(proto_js, r"WIRE_MSG\s*=\s*\{")
     for cpp_key, js_key in msg_map.items():
