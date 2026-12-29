@@ -153,6 +153,23 @@ struct SnapshotWorldEffect {
     float radius = 2.0f;
 };
 
+// 32-byte wire record for an active interactive WorldObject (Section H: Carcass/Egg/FoodCache).
+struct SnapshotWorldObject {
+    uint32_t id = 0;                 // Lower 32 bits of WorldObjectPool::id
+    uint8_t kind = 0;                // ObjectKind (0=Carcass, 1=Egg, 2=FoodCache)
+    uint8_t flags = 0;               // kWorldObjectFlag* (carried/brooded/sheltered)
+    uint8_t progress_u8 = 0;         // [0..255]: Egg incubation [0,1], or Carcass/Cache freshness [0,1]
+    uint8_t r = 128;
+    uint8_t g = 128;
+    uint8_t b = 128;
+    uint16_t biomass_x100 = 0;       // [0..65535] -> [0, 655.35] biomass
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float radius = 2.0f;
+    float aux = 0.0f;
+};
+
 struct FrameSnapshot {
     uint64_t tick = 0;
     uint32_t world_epoch = 0;
@@ -165,6 +182,7 @@ struct FrameSnapshot {
     float global_temp_offset = 0.0f;
     float day_phase = 0.0f;
     float season_phase = 0.0f;
+    float sea_level_z = 0.0f;
     float world_width = 2048.0f;
     float world_height = 2048.0f;
     float max_z_wire = 320.0f;
@@ -177,6 +195,7 @@ struct FrameSnapshot {
     std::vector<SnapshotSocialLink> social_links;
     std::vector<SnapshotMicroFauna> micro_fauna;
     std::vector<SnapshotWorldEffect> world_effects;
+    std::vector<SnapshotWorldObject> world_objects;
 };
 
 // Captures an immutable 3D snapshot of all living entities & segment trees for network streaming.

@@ -283,6 +283,18 @@ struct EntityHandle {
 
 inline constexpr EntityHandle kInvalidHandle{};
 
+struct WorldObjectHandle {
+    static constexpr uint32_t kInvalidSlot = std::numeric_limits<uint32_t>::max();
+
+    uint32_t slot = kInvalidSlot;
+    uint32_t generation = 0;
+
+    [[nodiscard]] constexpr bool is_valid() const noexcept { return slot != kInvalidSlot; }
+    constexpr bool operator==(const WorldObjectHandle&) const noexcept = default;
+};
+
+inline constexpr WorldObjectHandle kInvalidObjectHandle{};
+
 // Wraps coordinate v into [0, extent) safely in IEEE-754 float32.
 [[nodiscard]] inline float wrap_coord(float v, float extent) noexcept {
     if (extent <= 0.0f || !std::isfinite(v)) {

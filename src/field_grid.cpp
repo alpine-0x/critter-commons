@@ -377,7 +377,7 @@ void FieldGrid::init(const WorldConfig& config, ThreadPool* pool) {
     // Initialize dynamic sunlight, temperature, nutrients, and biome-matched plant biomass.
     // Scale per-cell stocks & capacities by cell_area_scale() so ecosystem carrying capacity
     // scales proportionally with world area (world_width * world_height) regardless of grid resolution.
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
     const float area_scale = cell_area_scale();
     const float cap = config_.plant_carrying_capacity * area_scale;
     for (size_t i = 0; i < n; ++i) {
@@ -899,7 +899,7 @@ void FieldGrid::recompute_normals_and_slopes(ThreadPool* pool) {
 
 void FieldGrid::compute_base_temperature(ThreadPool* pool) {
     const uint64_t temp_seed = derive_seed(config_.seed, 202ULL, 0xCAFEULL);
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
     const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
 
     auto temp_rows = [&](size_t y_beg, size_t y_end) {
@@ -942,7 +942,7 @@ void FieldGrid::recompute_rivers_moisture_and_biomes() {
     const int h = static_cast<int>(height_);
     const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     const bool toroidal = (config_.topology == Topology::Toroidal);
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
     const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
     const float land_span = std::max(h_scale - sea_z, 1e-4f);
     const float sea_span = std::max(sea_z, 1e-4f);
@@ -1161,7 +1161,7 @@ void FieldGrid::recompute_biomes_and_canopy_light() noexcept {
     if (n == 0U) {
         return;
     }
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
     const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
     const float land_span = std::max(h_scale - sea_z, 1e-4f);
     const float sea_span = std::max(sea_z, 1e-4f);
@@ -1183,7 +1183,7 @@ void FieldGrid::recompute_biomes_and_canopy_light() noexcept {
 
 void FieldGrid::recompute_rock_and_base_light() {
     const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
     const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
     const float sea_span = std::max(sea_z, 1e-4f);
 
@@ -1235,7 +1235,7 @@ void FieldGrid::generate_hybrid_flow(ThreadPool* pool) {
     const int w = static_cast<int>(width_);
     const int h = static_cast<int>(height_);
     const bool toroidal = (config_.topology == Topology::Toroidal);
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
 
     const uint64_t psi_seed = derive_seed(config_.seed, 303ULL, 0xC001ULL);
     std::vector<float> psi(n, 0.0f);
@@ -1508,6 +1508,17 @@ void FieldGrid::update_cycle(uint64_t tick) noexcept {
     cycle_.global_temp_offset =
         config_.temp_season_amp * season_wave +
         config_.temp_day_amp * std::sin(kTwoPi * cycle_.day_phase - 0.5f);
+
+    if (config_.sea_level > 0.0f && config_.tide_amplitude > 0.0f && config_.tide_period_ticks > 0ULL) {
+        const float amp = std::min(config_.tide_amplitude, config_.terrain_height_scale * 0.45f);
+        const double tide_t = static_cast<double>(tick % config_.tide_period_ticks) /
+                              static_cast<double>(config_.tide_period_ticks);
+        cycle_.tide_phase = static_cast<float>(tide_t);
+        cycle_.tide_offset_z = amp * std::sin(kTwoPi * cycle_.tide_phase);
+    } else {
+        cycle_.tide_phase = 0.0f;
+        cycle_.tide_offset_z = 0.0f;
+    }
 }
 
 void FieldGrid::step(uint64_t tick, float dt, ThreadPool* pool) {
@@ -1523,7 +1534,7 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
     const int w = static_cast<int>(width_);
     const int h = static_cast<int>(height_);
     const bool toroidal = (config_.topology == Topology::Toroidal);
-    const float sea_z = sea_level_z();
+    const float sea_z = effective_sea_level_z();
 
     // Clamp diffusion alpha <= 0.14 and Courant advection <= 0.08 so 4*(alpha + |c|) <= 0.88 < 1.0,
     // guaranteeing unconditional non-negativity and exact symmetric face-flux conservation
@@ -2020,6 +2031,13 @@ float FieldGrid::sample_water_depth(float wx, float wy) const noexcept {
     return sea_level_z() - sample_height(wx, wy);
 }
 
+float FieldGrid::sample_effective_water_depth(float wx, float wy) const noexcept {
+    if (width_ == 0U || height_ == 0U || elevation_.empty()) {
+        return 0.0f;
+    }
+    return effective_sea_level_z() - sample_height(wx, wy);
+}
+
 float FieldGrid::sample_moisture(float wx, float wy) const noexcept {
     return sample_bilinear(moisture_, wx, wy);
 }
@@ -2069,7 +2087,7 @@ float FieldGrid::sample_updraft(float wx, float wy) const noexcept {
     if (width_ == 0U || height_ == 0U || elevation_.empty()) {
         return 0.0f;
     }
-    const float wd = sample_water_depth(wx, wy);
+    const float wd = sample_effective_water_depth(wx, wy);
     // Solar thermal lift over warm, dry sunlit land (strongest over Desert/Meadow in daytime).
     float thermal = 0.0f;
     if (wd <= 0.0f) {
@@ -2081,7 +2099,7 @@ float FieldGrid::sample_updraft(float wx, float wy) const noexcept {
         thermal = sun * temp_warmth * dryness * 0.95f;
     } else {
         // Gentle cool downdraft over open deep ocean water
-        thermal = -0.06f * std::clamp(wd / std::max(sea_level_z(), 1.0f), 0.0f, 1.0f);
+        thermal = -0.06f * std::clamp(wd / std::max(effective_sea_level_z(), 1.0f), 0.0f, 1.0f);
     }
 
     // Orographic ridge lift on windward slopes driven by deterministic prevailing breeze.
@@ -2102,6 +2120,62 @@ float FieldGrid::sample_updraft(float wx, float wy) const noexcept {
     }
 
     return std::clamp(thermal + ridge, -0.25f, 1.5f);
+}
+
+float FieldGrid::sample_shelter(float wx, float wy) const noexcept {
+    if (width_ == 0U || height_ == 0U || biome_.empty()) {
+        return 0.0f;
+    }
+    int gx = 0;
+    int gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    const size_t idx = static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx);
+    const BiomeType b = static_cast<BiomeType>(biome_[idx]);
+
+    // 1. Canopy cover from Forest / dense vegetation biomass.
+    const float local_cap = std::max(0.25f, config_.plant_carrying_capacity * cell_area_scale());
+    const float plant_v = std::atomic_ref<const float>(plant_biomass_[idx]).load(std::memory_order_relaxed);
+    const float plant_frac = std::clamp(plant_v / local_cap, 0.0f, 1.0f);
+
+    float canopy = 0.0f;
+    if (b == BiomeType::Forest) {
+        canopy = std::clamp(0.32f + 0.60f * plant_frac, 0.0f, 0.92f);
+    } else if (b == BiomeType::Meadow || b == BiomeType::BeachMarsh || b == BiomeType::ShallowsReef) {
+        canopy = std::clamp(0.42f * std::max(0.0f, plant_frac - 0.20f), 0.0f, 0.45f);
+    }
+
+    // 2. Rock ledge / cavern overhang cover from adjacent rock_mask cells & steep cliff faces.
+    const int w = static_cast<int>(width_);
+    const int h = static_cast<int>(height_);
+    const bool toroidal = (config_.topology == Topology::Toroidal);
+    static constexpr int kDx[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
+    static constexpr int kDy[8] = {0, 0, -1, 1, -1, -1, 1, 1};
+    static constexpr float kW[8] = {0.26f, 0.26f, 0.26f, 0.26f, 0.13f, 0.13f, 0.13f, 0.13f};
+
+    float rock_cover = 0.0f;
+    if (rock_[idx] != 0U) {
+        rock_cover = 0.85f;
+    } else {
+        for (int k = 0; k < 8; ++k) {
+            const int nx = gx + kDx[k];
+            const int ny = gy + kDy[k];
+            if (!toroidal && (nx < 0 || nx >= w || ny < 0 || ny >= h)) {
+                continue;
+            }
+            const uint32_t nidx = index_of(nx, ny);
+            if (rock_[nidx] != 0U) {
+                rock_cover += kW[k];
+            } else if (slope_[nidx] >= 0.48f) {
+                rock_cover += kW[k] * 0.45f;
+            }
+        }
+        if (slope_[idx] >= 0.42f) {
+            rock_cover += 0.16f;
+        }
+        rock_cover = std::clamp(rock_cover, 0.0f, 0.85f);
+    }
+
+    return std::clamp(canopy + rock_cover * (1.0f - 0.35f * canopy), 0.0f, 1.0f);
 }
 
 float FieldGrid::sample_pheromone(uint32_t channel, float wx, float wy) const noexcept {
@@ -2471,7 +2545,7 @@ uint32_t FieldGrid::apply_terrain_sculpt_brush(float wx, float wy, float radius,
         return 0U;
     }
     const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
-    const float sea_z = sea_level_z();
+    const float sea_z = base_sea_level_z();
 
     const uint32_t modified = for_each_brush_cell(
         width_, height_, config_.world_width, config_.world_height, cell_w_, cell_h_,
@@ -2726,6 +2800,8 @@ void FieldGrid::hash_state(StateHasher& hasher) const noexcept {
     hasher.mix_f32(cycle_.season_phase);
     hasher.mix_f32(cycle_.global_sunlight);
     hasher.mix_f32(cycle_.global_temp_offset);
+    hasher.mix_f32(cycle_.tide_phase);
+    hasher.mix_f32(cycle_.tide_offset_z);
 
     const size_t n = dissolved_nutrient_.size();
     for (size_t i = 0; i < n; ++i) {

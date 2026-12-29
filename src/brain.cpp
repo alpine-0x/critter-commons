@@ -1260,6 +1260,11 @@ BrainGenome make_armored_scavenger_brain() noexcept {
 
     b.out_bias(O_LATCH, -0.20f);
     b.gate_syn(H1, O_LATCH, 2.4f);
+    // Haul carcasses/food caches toward shelter with Grip claws, drop once safely sheltered
+    b.out_bias(O_CARRY, -0.35f);
+    b.syn(S_OBJ_DIST, O_CARRY, 1.8f);
+    b.syn(S_OBJ_CLASS, O_CARRY, 1.2f);
+    b.syn(S_SHELTER, O_CARRY, -1.6f);
     b.syn(S_TOUCH_ENT, O_LIMB_ACTION, 3.0f);
     b.syn(H4, O_TURN, 1.2f);
     b.gate_syn(H2, O_TURN, 2.2f);

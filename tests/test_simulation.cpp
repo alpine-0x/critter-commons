@@ -375,6 +375,883 @@ void test_ecosystem_sustains_population_and_reproduction() {
     CC_CHECK(m_big_coarse.plant_biomass > m_small.plant_biomass * 3.5);
 }
 
+void test_milestone_c_world_objects_carrying_shelter_and_conservation() {
+    auto make_flat_arena = [](uint64_t seed) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = seed;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.max_world_objects = 256;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 20.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.initial_plant_biomass = 0.0f;
+        cfg.initial_dissolved_nutrient = 2.0f;
+        cfg.plant_growth_rate = 0.0f;
+        cfg.egg_incubation_ticks = 40U;
+        cfg.carcass_decay_rate = 0.12f;
+        cfg.dt = 1.0f / 60.0f;
+        return cfg;
+    };
+
+    // A. Carcass spawn on death, Mouth scavenging, conservative decay -> strict matter conservation.
+    {
+        auto cfg = make_flat_arena(71001ULL);
+        cc::Simulation sim(cfg);
+
+        cc::EntitySpawnDesc prey{};
+        prey.x = 200.0f;
+        prey.y = 200.0f;
+        prey.z = sim.fields().sample_height(200.0f, 200.0f) + 3.0f;
+        prey.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        prey.use_blueprint = true;
+        prey.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+        prey.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+        prey.initial_energy_ratio = 0.6f;
+        const cc::EntityHandle h_prey = sim.spawn_entity(prey);
+        CC_CHECK(h_prey.is_valid());
+        const uint32_t prey_idx = sim.entities().resolve_dense(h_prey);
+        const float prey_bio = sim.entities().biomass[prey_idx];
+        CC_CHECK(prey_bio > 0.2f);
+
+        cc::EntitySpawnDesc scav{};
+        scav.x = 204.0f;
+        scav.y = 200.0f;
+        scav.z = sim.fields().sample_height(204.0f, 200.0f) + 3.0f;
+        scav.yaw = cc::kPi; // facing prey
+        scav.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        scav.use_blueprint = true;
+        scav.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        scav.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        scav.initial_energy_ratio = 0.45f;
+        const cc::EntityHandle h_scav = sim.spawn_entity(scav);
+        CC_CHECK(h_scav.is_valid());
+
+        const double matter_0 = sim.compute_stats().total_matter;
+        // Zero Core segment HP & energy on prey so it cannot regenerate before Step 2E death -> drops a Carcass.
+        sim.entities_mut().energy[prey_idx] = 0.0f;
+        sim.entities_mut().body[prey_idx].segment_hp[0] = 0.0f;
+        sim.entities_mut().body[prey_idx].total_hp = 0.0f;
+        sim.entities_mut().hp[prey_idx] = 0.0f;
+        sim.step();
+
+        const cc::SimStats st_after_death = sim.compute_stats();
+        CC_CHECK_EQ(st_after_death.total_carcasses_spawned, 1ULL);
+        CC_CHECK_EQ(st_after_death.carcass_count, 1U);
+        CC_CHECK(st_after_death.world_objects_biomass > 0.1f);
+        CC_CHECK(std::abs(st_after_death.total_matter - matter_0) < 1e-3);
+
+        // Position scavenger mouth directly at carcass and eat it.
+        const uint32_t sc_idx = sim.entities().resolve_dense(h_scav);
+        sim.entities_mut().x[sc_idx] = sim.world_objects().x[0] + 2.0f;
+        sim.entities_mut().y[sc_idx] = sim.world_objects().y[0];
+        sim.entities_mut().z[sc_idx] = sim.world_objects().z[0];
+        sim.entities_mut().actuators[sc_idx].ingest = 1.0f;
+        const float energy_before = sim.entities().energy[sc_idx];
+        const float carcass_bio_before = sim.world_objects().biomass[0];
+
+        sim.step_n(12);
+        const uint32_t sc_idx2 = sim.entities().resolve_dense(h_scav);
+        CC_CHECK(sim.entities().energy[sc_idx2] > energy_before);
+        CC_CHECK(sim.world_objects().empty() || sim.world_objects().biomass[0] < carcass_bio_before);
+        CC_CHECK(std::abs(sim.compute_stats().total_matter - matter_0) < 1e-3);
+
+        // Stop scavenging and accelerate decay until carcass disappears cleanly into detritus + nutrient.
+        sim.entities_mut().actuators[sc_idx2].ingest = 0.0f;
+        sim.entities_mut().x[sc_idx2] = 400.0f;
+        sim.step_n(900);
+        const cc::SimStats st_decayed = sim.compute_stats();
+        CC_CHECK(std::abs(st_decayed.total_matter - matter_0) < 1e-3);
+        CC_CHECK(st_decayed.world_objects_biomass < carcass_bio_before);
+    }
+
+    // B. Oviparous Egg laying, brooding/shelter incubation boost, empty-pool hatching, kin safety & predation.
+    {
+        auto cfg = make_flat_arena(71002ULL);
+        cfg.repro_min_age_ticks = 0;
+        cfg.repro_cooldown_ticks = 10;
+        cfg.repro_min_energy = 10.0f;
+        cfg.egg_incubation_ticks = 45U;
+        cc::Simulation sim(cfg);
+
+        cc::EntitySpawnDesc mom{};
+        mom.x = 240.0f;
+        mom.y = 240.0f;
+        mom.z = sim.fields().sample_height(240.0f, 240.0f) + 3.0f;
+        mom.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        mom.use_blueprint = true;
+        mom.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        mom.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        mom.traits.oviparity = 0.92f;
+        mom.traits.parental_care = 0.85f;
+        mom.initial_energy_ratio = 0.98f;
+        const cc::EntityHandle h_mom = sim.spawn_entity(mom);
+        CC_CHECK(h_mom.is_valid());
+        const uint32_t m_idx = sim.entities().resolve_dense(h_mom);
+        sim.entities_mut().biomass[m_idx] = sim.entities().body[m_idx].living_biomass + 1.5f;
+        sim.entities_mut().energy[m_idx] = sim.entities().max_energy[m_idx];
+        sim.entities_mut().actuators[m_idx].want_reproduce_asexual = true;
+        sim.entities_mut().actuators[m_idx].ingest = 1.0f; // Kin mom must NOT eat her own egg!
+
+        const double matter_0 = sim.compute_stats().total_matter;
+        sim.step();
+
+        const cc::SimStats st_laid = sim.compute_stats();
+        CC_CHECK_EQ(st_laid.total_eggs_laid, 1ULL);
+        CC_CHECK_EQ(st_laid.egg_count, 1U);
+        CC_CHECK_EQ(st_laid.alive_entities, 1U); // Egg laid, NOT immediate live birth!
+        CC_CHECK(std::abs(st_laid.total_matter - matter_0) < 1e-3);
+        CC_CHECK((sim.world_objects().flags[0] & cc::kWorldObjectFlagHasGenome) != 0U);
+
+        // Step 5 ticks with mom right beside her egg with ingest=1.0: mom must NOT eat her own egg,
+        // and brooding must advance incubation faster than base rate.
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h_mom)].want_reproduce_asexual = false;
+        sim.step_n(5);
+        CC_CHECK_EQ(sim.compute_stats().total_eggs_eaten, 0ULL);
+        CC_CHECK_EQ(sim.compute_stats().egg_count, 1U);
+        const float brooded_prog = sim.world_objects().incubation_progress[0];
+        CC_CHECK(brooded_prog > (5.0f / 45.0f) * 1.15f); // Brooding boost verified!
+
+        // Empty-pool edge case: remove mom completely (pool_.count() == 0) and verify egg STILL hatches!
+        const uint64_t mom_id = sim.entities().id[sim.entities().resolve_dense(h_mom)];
+        CC_CHECK(sim.kill_entity_by_id(mom_id));
+        CC_CHECK_EQ(sim.entities().count(), 0U);
+        const double matter_post_kill = sim.compute_stats().total_matter;
+
+        sim.step_n(60);
+        const cc::SimStats st_hatched = sim.compute_stats();
+        CC_CHECK_EQ(st_hatched.total_eggs_hatched, 1ULL);
+        CC_CHECK_EQ(st_hatched.egg_count, 0U);
+        CC_CHECK_EQ(st_hatched.alive_entities, 1U);
+        CC_CHECK(std::abs(st_hatched.total_matter - matter_post_kill) < 1e-3);
+
+        // Non-kin egg predation: spawn a new egg and a hungry unrelated predator next to it.
+        cc::WorldObjectDesc egg_d{};
+        egg_d.kind = cc::ObjectKind::Egg;
+        egg_d.x = 300.0f;
+        egg_d.y = 300.0f;
+        egg_d.z = sim.fields().sample_height(300.0f, 300.0f) + 2.0f;
+        egg_d.radius = 2.0f;
+        egg_d.biomass = 0.28f;
+        egg_d.energy = 25.0f;
+        egg_d.species_id = 99U;
+        egg_d.family_id = 999U;
+        egg_d.max_age_ticks = 600U;
+        cc::Genome egg_g = sim.extract_genome(0U);
+        const cc::WorldObjectHandle h_egg = sim.world_objects_mut().spawn(egg_d, &egg_g);
+        CC_CHECK(h_egg.is_valid());
+        sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+
+        cc::EntitySpawnDesc pred{};
+        pred.x = 302.0f;
+        pred.y = 300.0f;
+        pred.z = egg_d.z;
+        pred.yaw = cc::kPi;
+        pred.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        pred.use_blueprint = true;
+        pred.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::RaptorialPredator));
+        pred.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::RaptorialPredator));
+        pred.traits.diet = 0.95f;
+        pred.initial_energy_ratio = 0.45f;
+        const cc::EntityHandle h_pred = sim.spawn_entity(pred);
+        CC_CHECK(h_pred.is_valid());
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h_pred)].ingest = 1.0f;
+
+        const double matter_pred0 = sim.compute_stats().total_matter;
+        sim.step_n(20);
+        const cc::SimStats st_pred = sim.compute_stats();
+        CC_CHECK(st_pred.total_eggs_eaten >= 1ULL);
+        CC_CHECK(!sim.world_objects().is_alive(h_egg));
+        CC_CHECK(std::abs(st_pred.total_matter - matter_pred0) < 1e-3);
+    }
+
+    // C & D. FoodCache hoarding + Grip LatchType::CarryObject pickup, drag penalty, drop & carrier death.
+    {
+        auto cfg = make_flat_arena(71003ULL);
+        cc::Simulation sim(cfg);
+
+        // Spawn twin scavengers with Grip: Twin A carries a heavy Carcass, Twin B moves unencumbered.
+        auto spawn_twin = [&](float y_pos) {
+            cc::EntitySpawnDesc d{};
+            d.x = 180.0f;
+            d.y = y_pos;
+            d.z = sim.fields().sample_height(180.0f, y_pos) + 3.0f;
+            d.yaw = 0.0f;
+            d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            d.use_blueprint = true;
+            d.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+            d.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+            d.initial_energy_ratio = 0.95f;
+            return sim.spawn_entity(d);
+        };
+        const cc::EntityHandle h_a = spawn_twin(180.0f);
+        const cc::EntityHandle h_b = spawn_twin(320.0f);
+        CC_CHECK(h_a.is_valid() && h_b.is_valid());
+
+        // Place a haulable Carcass right at Twin A's Grip tip.
+        const uint32_t ia = sim.entities().resolve_dense(h_a);
+        cc::WorldObjectDesc obj{};
+        obj.kind = cc::ObjectKind::Carcass;
+        obj.x = sim.entities().x[ia] + 4.0f;
+        obj.y = sim.entities().y[ia];
+        obj.z = sim.entities().z[ia];
+        obj.radius = 2.2f;
+        obj.biomass = 0.75f;
+        obj.energy = 60.0f;
+        obj.max_age_ticks = 3600U;
+        const cc::WorldObjectHandle h_obj = sim.world_objects_mut().spawn(obj, nullptr);
+        CC_CHECK(h_obj.is_valid());
+        sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+
+        const uint32_t ib = sim.entities().resolve_dense(h_b);
+        sim.entities_mut().actuators[ia].carry = 0.95f;
+        sim.entities_mut().actuators[ia].gait_drive = 1.0f;
+        sim.entities_mut().actuators[ib].carry = 0.0f;
+        sim.entities_mut().actuators[ib].gait_drive = 1.0f;
+
+        sim.step_n(60);
+        const uint32_t ia2 = sim.entities().resolve_dense(h_a);
+        const uint32_t ib2 = sim.entities().resolve_dense(h_b);
+        CC_CHECK(sim.entities().latch_type[ia2] == cc::LatchType::CarryObject);
+        CC_CHECK(sim.entities().carried_object_handle[ia2] == h_obj);
+        const uint32_t od = sim.world_objects().resolve_dense(h_obj);
+        CC_CHECK(od != cc::WorldObjectHandle::kInvalidSlot);
+        CC_CHECK((sim.world_objects().flags[od] & cc::kWorldObjectFlagCarried) != 0U);
+        // Object must have moved forward along with Twin A!
+        CC_CHECK(sim.world_objects().x[od] > obj.x + 2.0f);
+        // Carrying heavy payload must incur realistic mass/drag slowdown vs unencumbered Twin B!
+        CC_CHECK(sim.entities().x[ia2] < sim.entities().x[ib2]);
+
+        // Release when carry actuator drops below 0.40.
+        sim.entities_mut().actuators[ia2].carry = 0.0f;
+        sim.step();
+        CC_CHECK(sim.entities().latch_type[sim.entities().resolve_dense(h_a)] == cc::LatchType::None);
+        CC_CHECK(!sim.entities().carried_object_handle[sim.entities().resolve_dense(h_a)].is_valid());
+        const uint32_t od_rel = sim.world_objects().resolve_dense(h_obj);
+        CC_CHECK(od_rel != cc::WorldObjectHandle::kInvalidSlot);
+        CC_CHECK((sim.world_objects().flags[od_rel] & cc::kWorldObjectFlagCarried) == 0U);
+
+        // Re-pick up and kill carrier -> object must be cleanly released with no dangling carrier handle!
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h_a)].carry = 0.95f;
+        sim.entities_mut().actuators[sim.entities().resolve_dense(h_a)].gait_drive = 0.0f;
+        sim.step();
+        CC_CHECK(sim.entities().latch_type[sim.entities().resolve_dense(h_a)] == cc::LatchType::CarryObject);
+        const uint64_t id_a = sim.entities().id[sim.entities().resolve_dense(h_a)];
+        CC_CHECK(sim.kill_entity_by_id(id_a));
+        const uint32_t od_dead = sim.world_objects().resolve_dense(h_obj);
+        CC_CHECK(od_dead != cc::WorldObjectHandle::kInvalidSlot);
+        CC_CHECK((sim.world_objects().flags[od_dead] & cc::kWorldObjectFlagCarried) == 0U);
+
+        // FoodCache hoarding: give Twin B surplus biomass, share_care & carry, then measure closed-system matter.
+        const uint32_t ib3 = sim.entities().resolve_dense(h_b);
+        sim.entities_mut().biomass[ib3] = sim.entities().body[ib3].living_biomass + 1.0f;
+        sim.entities_mut().actuators[ib3].share_care = 0.85f;
+        sim.entities_mut().actuators[ib3].carry = 0.80f;
+        sim.entities_mut().actuators[ib3].gait_drive = 0.0f;
+        const double matter_cache0 = sim.compute_stats().total_matter;
+        sim.step_n(95);
+        const cc::SimStats st_cache = sim.compute_stats();
+        CC_CHECK(st_cache.food_cache_count >= 1U);
+        CC_CHECK(std::abs(st_cache.total_matter - matter_cache0) < 1e-3);
+    }
+
+    // E. Canopy Shelter conceals ground target from aerial predator vision (up to -55% range).
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.map_preset = cc::MapPreset::RiverDelta;
+        cfg.seed = 314159ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 1;
+        cfg.max_entities = 32;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.sea_level = 0.35f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.eye_vision_range = 120.0f;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation sim(cfg);
+        // Find a high-shelter Forest cell and a low-shelter open land cell.
+        float forest_x = -1.0f, forest_y = -1.0f, open_x = -1.0f, open_y = -1.0f;
+        for (uint32_t y = 4; y + 4 < sim.fields().height(); ++y) {
+            for (uint32_t x = 4; x + 4 < sim.fields().width(); ++x) {
+                const float wx = (static_cast<float>(x) + 0.5f) * sim.fields().cell_width();
+                const float wy = (static_cast<float>(y) + 0.5f) * sim.fields().cell_height();
+                if (sim.fields().is_rock_at(wx, wy)) continue;
+                const float sh = sim.fields().sample_shelter(wx, wy);
+                if (forest_x < 0.0f && sh >= 0.65f) {
+                    forest_x = wx;
+                    forest_y = wy;
+                } else if (open_x < 0.0f && sh <= 0.08f &&
+                           sim.fields().sample_water_depth(wx, wy) < -2.0f) {
+                    open_x = wx;
+                    open_y = wy;
+                }
+            }
+        }
+        CC_CHECK(forest_x > 0.0f && open_x > 0.0f);
+
+        auto test_aerial_detection = [&](float tx, float ty, float dist_xy) -> bool {
+            cc::Simulation s(cfg);
+            const float tz = s.fields().sample_height(tx, ty);
+            cc::EntitySpawnDesc prey{};
+            prey.x = tx;
+            prey.y = ty;
+            prey.z = tz + 2.0f;
+            prey.species_id = 1U;
+            prey.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            prey.use_blueprint = true;
+            prey.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+            prey.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+            prey.traits.pattern_type = 0U; // Solid pattern (isolate pure shelter cover effect)
+            prey.color_r = 0.98f;
+            prey.color_g = 0.05f;
+            prey.color_b = 0.95f; // High-contrast magenta against all terrain biomes
+            prey.use_traits_color = false;
+            (void)s.spawn_entity(prey);
+
+            const float hx = (tx >= dist_xy + 16.0f) ? (tx - dist_xy) : (tx + dist_xy);
+            float max_mid_h = std::max(tz, s.fields().sample_height(hx, ty));
+            for (int k = 1; k < 8; ++k) {
+                const float u = static_cast<float>(k) / 8.0f;
+                max_mid_h = std::max(max_mid_h, s.fields().sample_height(hx + u * (tx - hx), ty));
+            }
+            cc::EntitySpawnDesc hawk{};
+            hawk.x = hx;
+            hawk.y = ty;
+            hawk.z = max_mid_h + 24.0f;
+            hawk.species_id = 2U;
+            const float dx_hp = tx - hawk.x;
+            const float dz_hp = prey.z - hawk.z;
+            hawk.yaw = (dx_hp >= 0.0f) ? 0.0f : cc::kPi;
+            // In cc::Quat::from_euler_yxz, negative pitch tilts +X nose downward (-Z).
+            hawk.pitch = std::atan2(dz_hp, std::max(std::abs(dx_hp), 1.0f));
+            hawk.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            hawk.use_blueprint = true;
+            hawk.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::AerialRaptor));
+            hawk.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::AerialRaptor));
+            const cc::EntityHandle hh = s.spawn_entity(hawk);
+            s.step();
+            const uint32_t hi = s.entities().resolve_dense(hh);
+            return s.entities().vision[hi].primary.target_class == cc::VisionTargetClass::Creature;
+        };
+
+        // At 68 units horizontal (~72 units 3D), aerial raptor detects the open-ground prey clearly,
+        // whereas Forest canopy shelter (-55% vs aerial predators) conceals it!
+        CC_CHECK(test_aerial_detection(open_x, open_y, 68.0f));
+        CC_CHECK(!test_aerial_detection(forest_x, forest_y, 68.0f));
+    }
+
+    // F. 1,000-tick closed-system matter conservation (including WorldObjects) in StrictBitwise AND FastParallel!
+    for (cc::DeterminismMode mode : {cc::DeterminismMode::StrictBitwise, cc::DeterminismMode::FastParallel}) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.map_preset = cc::MapPreset::Archipelago;
+        cfg.seed = 909192ULL;
+        cfg.determinism_mode = mode;
+        cfg.num_threads = 4;
+        cfg.max_entities = 512;
+        cfg.initial_entities = 140;
+        cfg.abiogenesis_floor = 0; // Closed system!
+        cfg.enable_world_objects = true;
+        cfg.max_world_objects = 512;
+        cfg.tide_amplitude = 1.8f;
+        cfg.tide_period_ticks = 400ULL;
+        cfg.egg_incubation_ticks = 120U;
+        cfg.carcass_decay_rate = 0.08f;
+        cfg.dt = 1.0f / 30.0f;
+
+        cc::Simulation sim(cfg);
+        const cc::SimStats s0 = sim.compute_stats();
+        sim.step_n(1000);
+        const cc::SimStats s1 = sim.compute_stats();
+
+        const double rel_err = std::abs(s1.total_matter - s0.total_matter) / std::max(s0.total_matter, 1.0);
+        CC_CHECK(rel_err < 1e-4);
+        // Verify WorldObjects actively participated (carcasses and/or eggs created during the 1000-tick run).
+        CC_CHECK(s1.total_carcasses_spawned + s1.total_eggs_laid > 0ULL);
+    }
+
+    // G. Regression tests: simultaneous multi-predator egg raid (no double-counting + parent alarm in
+    //    StrictBitwise & FastParallel), shadowed feeding (closer own egg must not block eating carcass),
+    //    god-mode mutate_entity_by_id releasing CarryObject, pool-full saturation conservation, and
+    //    thermodynamic 50% Core HP on hatched eggs.
+    for (cc::DeterminismMode mode : {cc::DeterminismMode::StrictBitwise, cc::DeterminismMode::FastParallel}) {
+        auto cfg = make_flat_arena(77100ULL + static_cast<uint64_t>(mode));
+        cfg.determinism_mode = mode;
+        cfg.num_threads = 4;
+        cfg.enable_social = true;
+        cfg.graze_rate = 12.0f; // Fast bites so multiple predators simultaneously cross 0.12f on same tick!
+        cc::Simulation sim(cfg);
+
+        // Spawn parent watching over its egg.
+        cc::EntitySpawnDesc mom{};
+        mom.x = 220.0f;
+        mom.y = 220.0f;
+        mom.z = sim.fields().sample_height(220.0f, 220.0f) + 3.0f;
+        mom.species_id = 10U;
+        mom.family_id = 100U;
+        mom.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        mom.use_blueprint = true;
+        mom.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        mom.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        mom.initial_energy_ratio = 0.7f;
+        const cc::EntityHandle h_mom = sim.spawn_entity(mom);
+        CC_CHECK(h_mom.is_valid());
+
+        cc::WorldObjectDesc egg{};
+        egg.kind = cc::ObjectKind::Egg;
+        egg.x = 260.0f;
+        egg.y = 220.0f;
+        egg.z = sim.fields().sample_height(260.0f, 220.0f) + 2.0f;
+        egg.radius = 2.0f;
+        egg.biomass = 0.28f;
+        egg.energy = 20.0f;
+        egg.species_id = 10U;
+        egg.family_id = 100U;
+        egg.parent_id = sim.entities().id[sim.entities().resolve_dense(h_mom)];
+        egg.parent_handle = h_mom;
+        egg.max_age_ticks = 600U;
+        cc::Genome eg = sim.extract_genome(sim.entities().resolve_dense(h_mom));
+        const cc::WorldObjectHandle h_egg = sim.world_objects_mut().spawn(egg, &eg);
+        CC_CHECK(h_egg.is_valid());
+
+        // Spawn 4 hungry unrelated predators surrounding the SINGLE egg and biting simultaneously!
+        for (int p = 0; p < 4; ++p) {
+            cc::EntitySpawnDesc pred{};
+            pred.x = 260.0f + ((p & 1) ? 2.0f : -2.0f);
+            pred.y = 220.0f + ((p & 2) ? 2.0f : -2.0f);
+            pred.z = egg.z;
+            pred.species_id = 20U + static_cast<uint32_t>(p);
+            pred.family_id = 200U + static_cast<uint32_t>(p);
+            pred.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            pred.use_blueprint = true;
+            pred.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::RaptorialPredator));
+            pred.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::RaptorialPredator));
+            pred.traits.diet = 0.90f;
+            pred.initial_energy_ratio = 0.25f;
+            const auto hp = sim.spawn_entity(pred);
+            CC_CHECK(hp.is_valid());
+            sim.entities_mut().actuators[sim.entities().resolve_dense(hp)].ingest = 1.0f;
+        }
+
+        const double m0 = sim.compute_stats().total_matter;
+        sim.step_n(4);
+        const cc::SimStats st = sim.compute_stats();
+        CC_CHECK(!sim.world_objects().is_alive(h_egg));
+        // Exactly ONE egg was eaten — never double-counted even with 4 concurrent predators!
+        CC_CHECK_EQ(st.total_eggs_eaten, 1ULL);
+        CC_CHECK(std::abs(st.total_matter - m0) < 1e-3);
+        // Parent must be alarmed in BOTH StrictBitwise and FastParallel!
+        const uint32_t mi = sim.entities().resolve_dense(h_mom);
+        CC_CHECK(mi != cc::EntityHandle::kInvalidSlot);
+        if (mi != cc::EntityHandle::kInvalidSlot) {
+            CC_CHECK(sim.entities().alarm_level[mi] > 0.5f);
+            CC_CHECK(sim.entities().pack_target_timer[mi] > 0U);
+        }
+    }
+
+    // H. Shadowed & non-AI tick Mouth feeding + mutate_entity_by_id releasing CarryObject +
+    //    thermodynamic 50% Core HP on hatched eggs + pool-full saturation conservation.
+    {
+        auto cfg = make_flat_arena(77200ULL);
+        cfg.perception_stride_ticks = 8; // Ensure non-AI ticks are exercised!
+        cfg.max_world_objects = 3;       // Small pool to exercise saturation fallback too!
+        cfg.egg_incubation_ticks = 20U;
+        cc::Simulation sim(cfg);
+
+        cc::EntitySpawnDesc scav{};
+        scav.x = 250.0f;
+        scav.y = 250.0f;
+        scav.z = sim.fields().sample_height(250.0f, 250.0f) + 3.0f;
+        scav.species_id = 31U;
+        scav.family_id = 310U;
+        scav.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        scav.use_blueprint = true;
+        scav.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        scav.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        scav.initial_energy_ratio = 0.35f;
+        const cc::EntityHandle h_sc = sim.spawn_entity(scav);
+        const uint32_t si0 = sim.entities().resolve_dense(h_sc);
+        const uint64_t sc_id = sim.entities().id[si0];
+        const cc::Genome eg = sim.extract_genome(si0);
+
+        // Place own Egg CLOSER (1.0 unit away) and Carcass FARTHER (4.0 units away) —
+        // closer inedible own egg must NOT shadow the edible carcass!
+        cc::WorldObjectDesc own_egg{};
+        own_egg.kind = cc::ObjectKind::Egg;
+        own_egg.x = 251.0f;
+        own_egg.y = 250.0f;
+        own_egg.z = scav.z;
+        own_egg.radius = 1.8f;
+        own_egg.biomass = 0.35f;
+        own_egg.energy = 12.0f;
+        own_egg.species_id = 31U;
+        own_egg.family_id = 310U;
+        own_egg.parent_id = sc_id;
+        own_egg.parent_handle = h_sc;
+        own_egg.max_age_ticks = 400U;
+        const auto h_own_egg = sim.world_objects_mut().spawn(own_egg, &eg);
+        CC_CHECK(h_own_egg.is_valid());
+
+        cc::WorldObjectDesc carc{};
+        carc.kind = cc::ObjectKind::Carcass;
+        carc.x = 254.0f;
+        carc.y = 250.0f;
+        carc.z = scav.z;
+        carc.radius = 2.5f;
+        carc.biomass = 0.80f;
+        carc.energy = 15.0f;
+        carc.max_age_ticks = 2000U;
+        const auto h_carc = sim.world_objects_mut().spawn(carc, nullptr);
+        CC_CHECK(h_carc.is_valid());
+
+        sim.entities_mut().actuators[si0].ingest = 1.0f;
+        const float e_before = sim.entities().energy[si0];
+        const float egg_bio_before = sim.world_objects().biomass[sim.world_objects().resolve_dense(h_own_egg)];
+        const float carc_bio_before = sim.world_objects().biomass[sim.world_objects().resolve_dense(h_carc)];
+        sim.step_n(5);
+
+        const uint32_t si1 = sim.entities().resolve_dense(h_sc);
+        CC_CHECK(sim.entities().energy[si1] > e_before);
+        // Own egg untouched; carcass actively consumed despite being farther than own egg!
+        const uint32_t ed1 = sim.world_objects().resolve_dense(h_own_egg);
+        const uint32_t cd1 = sim.world_objects().resolve_dense(h_carc);
+        CC_CHECK(ed1 != cc::WorldObjectHandle::kInvalidSlot);
+        CC_CHECK(cd1 != cc::WorldObjectHandle::kInvalidSlot);
+        if (ed1 != cc::WorldObjectHandle::kInvalidSlot && cd1 != cc::WorldObjectHandle::kInvalidSlot) {
+            CC_CHECK_NEAR(sim.world_objects().biomass[ed1], egg_bio_before, 1e-5f);
+            CC_CHECK(sim.world_objects().biomass[cd1] < carc_bio_before - 0.01f);
+        }
+
+        // Now pick up the carcass with Grip, then invoke god-mode mutate_entity_by_id():
+        // carrier must cleanly release the object without dangling CarryObject handles!
+        sim.entities_mut().actuators[si1].ingest = 0.0f;
+        sim.entities_mut().actuators[si1].carry = 1.0f;
+        sim.step_n(2);
+        const uint32_t si2 = sim.entities().resolve_dense(h_sc);
+        CC_CHECK(sim.entities().latch_type[si2] == cc::LatchType::CarryObject);
+        const cc::WorldObjectHandle carried_h = sim.entities().carried_object_handle[si2];
+        CC_CHECK(carried_h.is_valid());
+        CC_CHECK(sim.mutate_entity_by_id(sc_id, 1.0f, 123ULL));
+        const uint32_t si3 = sim.entities().resolve_dense(h_sc);
+        CC_CHECK(sim.entities().latch_type[si3] == cc::LatchType::None);
+        CC_CHECK(!sim.entities().carried_object_handle[si3].is_valid());
+        const uint32_t rel_d = sim.world_objects().resolve_dense(carried_h);
+        CC_CHECK(rel_d != cc::WorldObjectHandle::kInvalidSlot);
+        if (rel_d != cc::WorldObjectHandle::kInvalidSlot) {
+            CC_CHECK((sim.world_objects().flags[rel_d] & cc::kWorldObjectFlagCarried) == 0U);
+            CC_CHECK(!sim.world_objects().carrier_handle[rel_d].is_valid());
+        }
+
+        // Step until own egg hatches and verify thermodynamic embryonic HP maturation:
+        // yolk-paid HP above 50% strictly deducts full cell_regen_energy_cost from egg energy!
+        sim.entities_mut().actuators[si3].carry = 0.0f;
+        const uint32_t prev_alive = sim.entities().count();
+        for (int t = 0; t < 40 && sim.entities().count() == prev_alive; ++t) {
+            sim.step();
+        }
+        CC_CHECK(sim.compute_stats().total_eggs_hatched == 1ULL);
+        CC_CHECK(sim.entities().count() > prev_alive);
+        const uint32_t hatch_idx = sim.entities().count() - 1U;
+        const float core_max = cc::segment_max_hp(sim.entities().blueprint[hatch_idx].segments[0]);
+        const float reserve_e = std::max(12.0f, sim.entities().max_energy[hatch_idx] * 0.50f);
+        // Egg started with 12.0 ATP (<= reserve_e) -> must start at 50% Core HP with zero free HP!
+        const float max_thermodynamic_hp =
+            core_max * 0.50f + std::max(0.0f, 12.0f - reserve_e) / cfg.cell_regen_energy_cost + 0.5f;
+        CC_CHECK(sim.entities().body[hatch_idx].segment_hp[0] <= max_thermodynamic_hp);
+        CC_CHECK(sim.entities().energy[hatch_idx] >= 11.0f);
+
+        // Pool-full saturation fallback conservation: fill remaining capacity, kill 4 creatures, verify conservation.
+        const double m_sat0 = sim.compute_stats().total_matter;
+        for (int k = 0; k < 4; ++k) {
+            cc::EntitySpawnDesc victim{};
+            victim.x = 120.0f + static_cast<float>(k) * 20.0f;
+            victim.y = 120.0f;
+            victim.z = sim.fields().sample_height(victim.x, victim.y) + 3.0f;
+            victim.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            victim.use_blueprint = true;
+            victim.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+            victim.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::QuadrupedGrazer));
+            const auto hv = sim.spawn_entity(victim);
+            CC_CHECK(hv.is_valid());
+            const uint32_t vi = sim.entities().resolve_dense(hv);
+            sim.entities_mut().energy[vi] = 0.0f;
+            sim.entities_mut().body[vi].segment_hp[0] = 0.0f;
+            sim.entities_mut().body[vi].total_hp = 0.0f;
+            sim.entities_mut().hp[vi] = 0.0f;
+        }
+        const double m_sat_after_spawn = sim.compute_stats().total_matter;
+        CC_CHECK(m_sat_after_spawn > m_sat0);
+        sim.step_n(3);
+        CC_CHECK(sim.world_objects().count() <= cfg.max_world_objects);
+        CC_CHECK(std::abs(sim.compute_stats().total_matter - m_sat_after_spawn) < 1e-3);
+    }
+}
+
+void test_milestone_c_query_circle_carry_rock_and_egg_parent_death() {
+    // 1. WorldObjectPool::query_circle toroidal deduplication (even grid) & large-radius (11.5f) hit test.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 256.0f;
+        cfg.world_height = 256.0f;
+        cfg.grid_width = 16;   // even grid: cell = 16x16
+        cfg.grid_height = 16;
+        cfg.topology = cc::Topology::Toroidal;
+        cfg.max_world_objects = 32;
+
+        cc::WorldObjectPool wo;
+        wo.init(cfg);
+
+        // Place an object at the antipodal column (x = 136, y = 136) relative to query (8, 8).
+        cc::WorldObjectDesc d0{};
+        d0.kind = cc::ObjectKind::Carcass;
+        d0.x = 136.0f;
+        d0.y = 136.0f;
+        d0.z = 10.0f;
+        d0.radius = 2.0f;
+        d0.biomass = 0.5f;
+        CC_CHECK(wo.spawn(d0, nullptr).is_valid());
+
+        // Place a large-radius (11.5f) object across a cell boundary where distance > search_r + 8.0f
+        // but distance <= search_r + 11.5f (regression test for max_obj_r = kMaxWorldObjectRadius).
+        cc::WorldObjectDesc d1{};
+        d1.kind = cc::ObjectKind::Carcass;
+        d1.x = 42.0f;
+        d1.y = 8.0f;
+        d1.z = 10.0f;
+        d1.radius = 11.5f;
+        d1.biomass = 1.0f;
+        CC_CHECK(wo.spawn(d1, nullptr).is_valid());
+        wo.rebuild_spatial_grid(cfg);
+
+        // Full-world toroidal query must visit every object EXACTLY ONCE (zero duplicate callbacks).
+        std::array<uint32_t, 2> hits = {0U, 0U};
+        wo.query_circle(8.0f, 8.0f, 200.0f, cfg, [&](uint32_t idx, float, float, float) {
+            if (idx < hits.size()) {
+                ++hits[idx];
+            }
+        });
+        CC_CHECK_EQ(hits[0], 1U);
+        CC_CHECK_EQ(hits[1], 1U);
+
+        // Query from cell 0 (x=15.0) with search_radius=24.0 against a radius=11.5 object in cell 3 (x=50.0):
+        // distance = 35.0 <= 24.0 + 11.5 = 35.5; requires max_obj_r >= kMaxWorldObjectRadius (12.0) to scan cell 3.
+        cc::WorldObjectDesc d2{};
+        d2.kind = cc::ObjectKind::Carcass;
+        d2.x = 50.0f; // cell 3 (48..64)
+        d2.y = 8.0f;
+        d2.z = 10.0f;
+        d2.radius = 11.5f;
+        d2.biomass = 1.0f;
+        const cc::WorldObjectHandle h_d2 = wo.spawn(d2, nullptr);
+        CC_CHECK(h_d2.is_valid());
+        wo.rebuild_spatial_grid(cfg);
+        const uint32_t idx_d2 = wo.resolve_dense(h_d2);
+        uint32_t d2_hits = 0U;
+        wo.query_circle(15.0f, 8.0f, 24.0f, cfg, [&](uint32_t idx, float, float, float) {
+            if (idx == idx_d2) {
+                ++d2_hits;
+            }
+        });
+        CC_CHECK_EQ(d2_hits, 1U);
+
+        // Non-finite / non-positive search radius safely returns zero hits without UB.
+        uint32_t bad_hits = 0U;
+        wo.query_circle(8.0f, 8.0f, std::numeric_limits<float>::infinity(), cfg, [&](uint32_t, float, float, float) {
+            ++bad_hits;
+        });
+        wo.query_circle(8.0f, 8.0f, std::numeric_limits<float>::quiet_NaN(), cfg, [&](uint32_t, float, float, float) {
+            ++bad_hits;
+        });
+        CC_CHECK_EQ(bad_hits, 0U);
+    }
+
+    // 2. Egg hatching on the exact tick its parent dies must NOT assign a stale dead family_parent handle.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 384.0f;
+        cfg.world_height = 384.0f;
+        cfg.grid_width = 24;
+        cfg.grid_height = 24;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.map_preset = cc::MapPreset::RiverDelta;
+        cfg.seed = 20261231ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.max_entities = 32;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.enable_social = true;
+        cfg.max_world_objects = 32;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 40.0f;
+        cfg.erosion_droplets = 0;
+        cfg.egg_incubation_ticks = 10U;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation sim(cfg);
+        (void)sim.apply_terrain_sculpt_brush(192.0f, 192.0f, 64.0f, -40.0f);
+
+        cc::EntitySpawnDesc pdesc{};
+        pdesc.x = 192.0f;
+        pdesc.y = 192.0f;
+        pdesc.z = sim.fields().sample_height(192.0f, 192.0f) + 3.0f;
+        pdesc.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        pdesc.use_blueprint = true;
+        pdesc.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        pdesc.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        pdesc.family_id = 77U;
+        pdesc.group_id = 77U;
+        const cc::EntityHandle h_parent = sim.spawn_entity(pdesc);
+        CC_CHECK(h_parent.is_valid());
+        const uint32_t pd = sim.entities().resolve_dense(h_parent);
+        const cc::Genome pg = sim.extract_genome(pd);
+
+        cc::WorldObjectDesc ed{};
+        ed.kind = cc::ObjectKind::Egg;
+        ed.x = 196.0f;
+        ed.y = 192.0f;
+        ed.z = sim.fields().sample_height(196.0f, 192.0f) + 2.0f;
+        ed.radius = 1.8f;
+        ed.biomass = 0.30f;
+        ed.energy = 18.0f;
+        ed.species_id = sim.entities().species_id[pd];
+        ed.family_id = 77U;
+        ed.group_id = 77U;
+        ed.parent_id = sim.entities().id[pd];
+        ed.parent_handle = h_parent;
+        ed.max_age_ticks = 600U;
+        const cc::WorldObjectHandle h_egg = sim.world_objects_mut().spawn(ed, &pg);
+        CC_CHECK(h_egg.is_valid());
+        const uint32_t od = sim.world_objects().resolve_dense(h_egg);
+        // Set egg right on the verge of hatching AND set parent to die on this exact same tick.
+        sim.world_objects_mut().incubation_progress[od] = 0.99f;
+        sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+        sim.entities_mut().energy[pd] = 0.0f;
+        sim.entities_mut().body[pd].segment_hp[0] = 0.0f;
+        sim.entities_mut().body[pd].total_hp = 0.0f;
+        sim.entities_mut().hp[pd] = 0.0f;
+
+        sim.step();
+
+        CC_CHECK(!sim.entities().is_alive(h_parent));
+        CC_CHECK_EQ(sim.compute_stats().total_eggs_hatched, 1ULL);
+        CC_CHECK_EQ(sim.entities().count(), 1U);
+        if (sim.entities().count() == 1U) {
+            CC_CHECK(!sim.entities().family_parent[0].is_valid());
+            CC_CHECK(sim.entities().social_role[0] != cc::SocialRole::Juvenile);
+        }
+    }
+
+    // 3. Ground carrier facing a rock wall must NOT push its carried WorldObject into the rock cell.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 256.0f;
+        cfg.world_height = 256.0f;
+        cfg.grid_width = 16; // cell = 16x16
+        cfg.grid_height = 16;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.map_preset = cc::MapPreset::RiverDelta;
+        cfg.seed = 20261233ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.max_entities = 16;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.max_world_objects = 16;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 0.90f;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation sim(cfg);
+        (void)sim.apply_terrain_sculpt_brush(128.0f, 136.0f, 80.0f, -80.0f);
+        // Sculpt a rock wall centered on cell (8, 8) (center 136, 136 -> world x in [128, 144)).
+        (void)sim.apply_rock_brush(136.0f, 136.0f, 16.0f, true);
+        CC_CHECK(sim.fields().is_rock_at(136.0f, 136.0f));
+        CC_CHECK(!sim.fields().is_rock_at(124.0f, 136.0f));
+
+        cc::EntitySpawnDesc desc{};
+        desc.x = 114.0f;
+        desc.y = 136.0f;
+        desc.z = sim.fields().sample_height(114.0f, 136.0f) + 3.0f;
+        desc.yaw = 0.0f; // facing +X toward the rock cell at x=128..144
+        desc.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        desc.use_blueprint = true;
+        desc.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        desc.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        desc.initial_energy_ratio = 0.95f;
+        const cc::EntityHandle hc = sim.spawn_entity(desc);
+        CC_CHECK(hc.is_valid());
+
+        cc::WorldObjectDesc cd{};
+        cd.kind = cc::ObjectKind::Carcass;
+        cd.x = 118.0f;
+        cd.y = 136.0f;
+        cd.z = sim.fields().sample_height(118.0f, 136.0f) + 2.0f;
+        cd.radius = 2.0f;
+        cd.biomass = 0.50f;
+        cd.energy = 30.0f;
+        cd.max_age_ticks = 3600U;
+        const cc::WorldObjectHandle ho = sim.world_objects_mut().spawn(cd, nullptr);
+        CC_CHECK(ho.is_valid());
+        sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+
+        const uint32_t di = sim.entities().resolve_dense(hc);
+        sim.entities_mut().actuators[di].carry = 1.0f;
+        sim.step_n(2);
+        const uint32_t di1 = sim.entities().resolve_dense(hc);
+        CC_CHECK(sim.entities().latch_type[di1] == cc::LatchType::CarryObject);
+
+        // Move carrier right up to the rock wall edge (open cell 7, x=125) facing +X so its Grip tip
+        // projects across x=128 into rock cell (8, 8); carried object must NOT embed into rock.
+        sim.entities_mut().x[di1] = 125.0f;
+        sim.entities_mut().y[di1] = 136.0f;
+        sim.entities_mut().yaw[di1] = 0.0f;
+        sim.step();
+
+        const uint32_t di2 = sim.entities().resolve_dense(hc);
+        const uint32_t oi2 = sim.world_objects().resolve_dense(ho);
+        CC_CHECK(sim.entities().latch_type[di2] == cc::LatchType::CarryObject);
+        CC_CHECK(oi2 != cc::WorldObjectHandle::kInvalidSlot);
+        if (oi2 != cc::WorldObjectHandle::kInvalidSlot) {
+            CC_CHECK(!sim.fields().is_rock_at(sim.world_objects().x[oi2], sim.world_objects().y[oi2]));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -384,5 +1261,7 @@ int main() {
     CC_RUN_TEST(test_empty_single_and_invalid_config);
     CC_RUN_TEST(test_3d_presets_origins_habitat_stats_and_determinism);
     CC_RUN_TEST(test_ecosystem_sustains_population_and_reproduction);
+    CC_RUN_TEST(test_milestone_c_world_objects_carrying_shelter_and_conservation);
+    CC_RUN_TEST(test_milestone_c_query_circle_carry_rock_and_egg_parent_death);
     return cc_test::summary("test_simulation");
 }

@@ -168,6 +168,7 @@ Simulation::Simulation(const WorldConfig& config)
     micro_pool_.init(config_);
     acoustics_.init(config_);
     world_effects_.init(kMaxWorldEffects);
+    world_objects_.init(config_);
     {
         Rng micro_rng(derive_seed(config_.seed, 0ULL, 0x4D494352ULL));
         micro_pool_.seed_initial(fields_, config_, micro_rng);
@@ -203,6 +204,7 @@ Simulation::Simulation(const WorldConfig& config, UninitializedTag)
     micro_pool_.init(config_);
     acoustics_.init(config_);
     world_effects_.init(kMaxWorldEffects);
+    world_objects_.init(config_);
 }
 
 void Simulation::init_scratch_buffers() {
@@ -218,7 +220,7 @@ void Simulation::init_scratch_buffers() {
         static_cast<size_t>(config_.grid_width) * static_cast<size_t>(config_.grid_height),
         0U
     );
-    pending_births_.reserve(config_.max_entities);
+    pending_births_.reserve(static_cast<size_t>(config_.max_entities) + static_cast<size_t>(config_.max_world_objects));
     social_id_order_.reserve(config_.max_entities);
     social_group_ids_.reserve(config_.max_entities);
     social_group_sizes_.reserve(config_.max_entities);
@@ -256,6 +258,12 @@ void Simulation::init_scratch_buffers() {
         vec.clear();
         vec.reserve(per_worker_res);
     }
+    tls_egg_raid_alerts_.resize(workers);
+    const uint32_t per_worker_raid_res = std::min<uint32_t>(std::max(1U, config_.max_world_objects), 512U);
+    for (auto& vec : tls_egg_raid_alerts_) {
+        vec.clear();
+        vec.reserve(per_worker_raid_res);
+    }
 }
 
 void Simulation::spawn_initial_population() {
@@ -268,7 +276,7 @@ void Simulation::spawn_initial_population() {
         ? std::min(config_.hex_cell_radius * 3.0f, 0.25f * std::min(config_.world_width, config_.world_height))
         : 0.0f;
 
-    const float sea_z = fields_.sea_level_z();
+    const float sea_z = fields_.effective_sea_level_z();
     const float shore_band = std::max(4.0f, 0.12f * config_.terrain_height_scale);
     const auto& rocks = fields_.rock_mask();
     const auto& elev = fields_.elevation();
@@ -568,7 +576,7 @@ void Simulation::sync_entity_poses(uint32_t i) noexcept {
     const BodyBlueprint& bp = pool_.blueprint[i];
     BodyState& b = pool_.body[i];
     const float core_r = std::max(0.5f, segment_bounding_radius(bp.segments[0]));
-    const float wb = compute_water_blend(pool_.z[i], fields_.sea_level_z(), core_r);
+    const float wb = compute_water_blend(pool_.z[i], fields_.effective_sea_level_z(), core_r);
     const uint8_t flags = pool_.flags[i];
     const bool is_spore = (flags & kEntityFlagSpore) != 0U;
     const bool dormant = (flags & kEntityFlagDormant) != 0U;
@@ -726,7 +734,7 @@ std::array<float, kBrainSensorCount> Simulation::build_sensor_inputs(
         pool_.vx[i] * pool_.vx[i] + pool_.vy[i] * pool_.vy[i] + pool_.vz[i] * pool_.vz[i]
     );
     s[S_SPEED] = std::tanh(spd / 25.0f);
-    s[S_SHELTER] = 0.0f; // Reserved for Milestone C shelter cover
+    s[S_SHELTER] = pool_.sensed_shelter[i];
     const float mat_ticks = static_cast<float>(std::max<uint32_t>(config_.juvenile_bond_max_age_ticks, 1U));
     s[S_AGE_NORM] = std::clamp(static_cast<float>(pool_.age_ticks[i]) / mat_ticks, 0.0f, 1.0f);
     return s;
@@ -1001,6 +1009,76 @@ MultiVisionReading Simulation::compute_entity_vision(
         }
     }
 
+    // Interactive WorldObjects (Carcasses, Eggs, FoodCaches) detected in food_or_hazard slot.
+    if (config_.enable_world_objects && !world_objects_.empty() && num_eyes > 0U) {
+        world_objects_.query_circle(
+            px, py, max_range + r_i, config_,
+            [&](uint32_t o, float dx, float dy, float /*dist_sq*/) {
+                const float obio = std::atomic_ref<const float>(world_objects_.biomass[o]).load(std::memory_order_relaxed);
+                if (obio <= 1e-5f) {
+                    return;
+                }
+                const float r_o = world_objects_.radius[o];
+                const float dz = world_objects_.z[o] - pz;
+                if (std::abs(dz) > max_range + r_i + r_o) {
+                    return;
+                }
+                float bg_r = 0.0f, bg_g = 0.0f, bg_b = 0.0f;
+                fields_.sample_biome_color(world_objects_.x[o], world_objects_.y[o], bg_r, bg_g, bg_b);
+                const float ocr = world_objects_.color_r[o];
+                const float ocg = world_objects_.color_g[o];
+                const float ocb = world_objects_.color_b[o];
+                const float oc = std::clamp(
+                    std::sqrt((ocr - bg_r) * (ocr - bg_r) +
+                              (ocg - bg_g) * (ocg - bg_g) +
+                              (ocb - bg_b) * (ocb - bg_b)) * kInvSqrt3 + 0.18f,
+                    0.0f, 1.0f
+                );
+                const float eff_obj_range = max_range * (0.40f + 0.60f * oc);
+                for (uint32_t e = 0; e < num_eyes; ++e) {
+                    const Vec3 to_o{dx - eyes[e].off.x, dy - eyes[e].off.y, dz - eyes[e].off.z};
+                    const float cd2 = to_o.length_sq();
+                    if (cd2 <= 1e-6f) {
+                        continue;
+                    }
+                    const float cd = std::sqrt(cd2);
+                    const float sd = std::max(0.0f, cd - r_o);
+                    if (sd > eff_obj_range || (sd >= best_obj_dist && sd >= best_primary_dist)) {
+                        continue;
+                    }
+                    const Vec3 dir_w = to_o * (1.0f / cd);
+                    if (dir_w.dot(eyes[e].dir) < cos_half_fov) {
+                        continue;
+                    }
+                    if (ray_blocked_3d(root_pos + eyes[e].off, dir_w, sd)) {
+                        continue;
+                    }
+                    VisionReading cand{};
+                    cand.distance = std::clamp(sd / max_range, 0.0f, 1.0f);
+                    const Vec3 loc_o = q_inv.rotate_vec(to_o);
+                    cand.rel_angle = wrap_angle(std::atan2(loc_o.y, loc_o.x));
+                    cand.rel_pitch = std::atan2(loc_o.z, std::max(std::hypot(loc_o.x, loc_o.y), 1e-5f));
+                    cand.color_r = ocr;
+                    cand.color_g = ocg;
+                    cand.color_b = ocb;
+                    cand.contrast = oc;
+                    cand.target_class = VisionTargetClass::Food;
+                    cand.social_rel = VisionSocialRelation::None;
+                    cand.target_dominance = 0.0f;
+                    cand.target_dense = EntityHandle::kInvalidSlot;
+                    if (sd < best_obj_dist) {
+                        best_obj_dist = sd;
+                        mv.food_or_hazard = cand;
+                    }
+                    if (sd < best_primary_dist) {
+                        best_primary_dist = sd;
+                        mv.primary = cand;
+                    }
+                }
+            }
+        );
+    }
+
     const uint32_t my_sp = pool_.species_id[i];
     const BiologicalSex my_sex = pool_.sex[i];
 
@@ -1087,7 +1165,21 @@ MultiVisionReading Simulation::compute_entity_vision(
             const float contrast = (config_.enable_social && sensed_kin_density >= 0.50f)
                 ? std::min(1.0f, contrast_raw * 1.15f)
                 : contrast_raw;
-            const float eff_range = max_range * (0.25f + 0.75f * contrast);
+            float eff_range = max_range * (0.25f + 0.75f * contrast);
+
+            // Milestone C: Canopy & rock ledge shelter conceals ground targets (up to 55% vs aerial predators).
+            const float tgt_shelter = fields_.sample_shelter(xs[j], ys[j]);
+            if (tgt_shelter > 0.01f) {
+                const float tgt_terr_z = fields_.sample_height(xs[j], ys[j]);
+                const bool tgt_under_cover = (zs[j] <= tgt_terr_z + r_j + 8.0f);
+                const bool obs_aerial = (pz > zs[j] + 4.0f) ||
+                                        (pool_.sensed_altitude[i] > 0.06f) ||
+                                        (body_i.total_wing_area > 2.0f);
+                if (tgt_under_cover) {
+                    const float atten = obs_aerial ? (0.55f * tgt_shelter) : (0.20f * tgt_shelter);
+                    eff_range *= std::max(0.25f, 1.0f - atten);
+                }
+            }
 
             const bool target_is_spore = (pool_.flags[j] & kEntityFlagSpore) != 0U;
             const VisionSocialRelation rel = classify_social_relation(i, j);
@@ -1369,8 +1461,8 @@ bool Simulation::evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState
     const PhysiologyTraits& tr = pool_.traits[dense_idx];
     const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
     const float core_rz = std::max(0.5f, pool_.blueprint[dense_idx].segments[0].radius_y);
-    const float wdepth_d = fields_.sample_water_depth(px, py);
-    const float sea_z_d = fields_.sea_level_z();
+    const float wdepth_d = fields_.sample_effective_water_depth(px, py);
+    const float sea_z_d = fields_.effective_sea_level_z();
     const float terr_z_d = sea_z_d - wdepth_d;
     const bool is_underwater = (pz < sea_z_d);
     const bool is_spore = (pool_.flags[dense_idx] & kEntityFlagSpore) != 0U;
@@ -1484,7 +1576,7 @@ bool Simulation::evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState
         pool_.vz[dense_idx] * pool_.vz[dense_idx]
     );
     sensors[S_SPEED] = std::tanh(spd / 25.0f);
-    sensors[S_SHELTER] = 0.0f;
+    sensors[S_SHELTER] = fields_.sample_shelter(px, py);
     const float mat_ticks = static_cast<float>(std::max<uint32_t>(config_.juvenile_bond_max_age_ticks, 1U));
     sensors[S_AGE_NORM] = std::clamp(static_cast<float>(pool_.age_ticks[dense_idx]) / mat_ticks, 0.0f, 1.0f);
 
@@ -1504,6 +1596,9 @@ void Simulation::step() {
     if (acoustics_.is_grid_dirty()) {
         acoustics_.rebuild_spatial_grid(config_);
     }
+    if (config_.enable_world_objects && !world_objects_.empty()) {
+        world_objects_.rebuild_spatial_grid(config_);
+    }
     phase1_parallel_compute();
     if (strict_det) {
         phase2_ordered_commit();
@@ -1512,11 +1607,23 @@ void Simulation::step() {
     }
     run_abiogenesis_floor();
     ++tick_;
+    const float prev_sea_z = fields_.effective_sea_level_z();
     const uint32_t field_stride = std::max(1U, config_.field_step_interval_ticks);
     if (field_stride == 1U || (tick_ % field_stride) == 0ULL) {
         fields_.step(tick_, config_.dt * static_cast<float>(field_stride), &thread_pool_);
     } else {
         fields_.update_cycle_only(tick_);
+    }
+    const float new_sea_z = fields_.effective_sea_level_z();
+    if (new_sea_z != prev_sea_z) {
+        const uint32_t post_cnt = pool_.count();
+        for (uint32_t i = 0; i < post_cnt; ++i) {
+            const float core_r = std::max(0.5f, segment_bounding_radius(pool_.blueprint[i].segments[0]));
+            if (compute_water_blend(pool_.z[i], new_sea_z, core_r) !=
+                compute_water_blend(pool_.z[i], prev_sea_z, core_r)) {
+                sync_entity_poses(i);
+            }
+        }
     }
     spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count(), &thread_pool_, strict_det);
     if (config_.enable_social && config_.social_update_interval_ticks > 0U &&
@@ -1536,7 +1643,7 @@ void Simulation::phase1_parallel_compute() {
     if (config_.enable_micro_fauna) {
         crest_lure_count_ = 0U;
         if (count > 0U && micro_pool_.count() > 0U) {
-            const float sea_z_l = fields_.sea_level_z();
+            const float sea_z_l = fields_.effective_sea_level_z();
             const float sun_l = fields_.cycle_state().global_sunlight;
             for (uint32_t i = 0; i < count && crest_lure_count_ < crest_lures_.size(); ++i) {
                 if ((pool_.flags[i] & (kEntityFlagDormant | kEntityFlagSpore)) != 0U) {
@@ -1589,7 +1696,7 @@ void Simulation::phase1_parallel_compute() {
     const float sensor_r = config_.sensor_radius;
     const float flow_drag = config_.flow_drag;
     const float look_ahead = std::max(fields_.cell_width(), fields_.cell_height()) * 1.25f;
-    const float sea_z = fields_.sea_level_z();
+    const float sea_z = fields_.effective_sea_level_z();
     const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
 
     const float* xs = pool_.x.data();
@@ -1636,7 +1743,7 @@ void Simulation::phase1_parallel_compute() {
             const float nutr = fields_.sample_nutrient(px, py) * inv_area;
             const float plant = fields_.sample_plant(px, py) * inv_area;
             const float detr = fields_.sample_detritus(px, py) * inv_area;
-            const float wdepth = fields_.sample_water_depth(px, py);
+            const float wdepth = fields_.sample_effective_water_depth(px, py);
             const Vec2 flow = fields_.sample_flow(px, py);
             const float p0 = fields_.sample_pheromone(0, px, py);
             const float p1 = fields_.sample_pheromone(1, px, py);
@@ -1664,6 +1771,7 @@ void Simulation::phase1_parallel_compute() {
             const float alt_i = std::max(0.0f, pz - std::max(terr_z_i, sea_z));
             pool_.sensed_altitude[i] = std::clamp(alt_i / depth_scale, 0.0f, 1.0f);
             pool_.sensed_updraft[i] = fields_.sample_updraft(px, py);
+            pool_.sensed_shelter[i] = fields_.sample_shelter(px, py);
 
             // 2. Tight 60 Hz collision broadphase (query_narrow_contacts, j > i) with lazy capsule evaluation:
             //    entity i's 24 segments are transformed ONLY if at least one neighbor j > i overlaps its 3D bounding sphere!
@@ -1853,6 +1961,7 @@ void Simulation::phase1_parallel_compute() {
                            pool_.touched_entity[i] != 0U ||
                            pool_.touched_rock[i] != 0U ||
                            pool_.latch_type[i] == LatchType::Host ||
+                           pool_.latch_type[i] == LatchType::CarryObject ||
                            pool_.stun_ticks[i] > 0U ||
                            pool_.web_ticks[i] > 0U ||
                            manual_ctrl ||
@@ -3071,7 +3180,7 @@ void Simulation::apply_cell_combat(
         impact.group_id = pool_.group_id[attacker];
         impact.family_id = pool_.family_id[attacker];
         impact.kind = SoundKind::Movement;
-        impact.is_underwater = (pool_.z[defender] < fields_.sea_level_z()) ? 1U : 0U;
+        impact.is_underwater = (pool_.z[defender] < fields_.effective_sea_level_z()) ? 1U : 0U;
         (void)acoustics_.emit(impact);
 
         if (!config_.enable_social) {
@@ -3168,9 +3277,18 @@ void Simulation::apply_cell_combat(
 void Simulation::phase2_ordered_commit() {
     acoustics_.clear();
     pending_effect_triggers_.clear();
+    pending_births_.clear();
     const uint32_t count = pool_.count();
     if (count == 0U) {
-        commit_world_effects_and_triggers(config_.dt, fields_.sea_level_z());
+        const float sea_z0 = fields_.effective_sea_level_z();
+        commit_world_effects_and_triggers(config_.dt, sea_z0);
+        if (config_.enable_world_objects) {
+            commit_world_objects_and_carrying(config_.dt, sea_z0, 0U);
+            for (PendingBirth& pb : pending_births_) {
+                commit_pending_birth(pb);
+            }
+            world_objects_.rebuild_spatial_grid(config_);
+        }
         acoustics_.rebuild_spatial_grid(config_);
         if (config_.enable_micro_fauna) {
             micro_pool_.phase2_commit(fields_, config_, tick_);
@@ -3188,7 +3306,7 @@ void Simulation::phase2_ordered_commit() {
     const float max_omega = config_.max_omega;
     const float ang_drag_factor = std::exp(-std::max(0.0f, config_.angular_drag) * dt);
     const bool bounded = (topo == Topology::Bounded);
-    const float sea_z = fields_.sea_level_z();
+    const float sea_z = fields_.effective_sea_level_z();
 
     std::fill(body_dirty_.begin(), body_dirty_.begin() + count, 0U);
     std::fill(mated_this_tick_.begin(), mated_this_tick_.begin() + count, 0U);
@@ -3460,6 +3578,8 @@ void Simulation::phase2_ordered_commit() {
                                             const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
                                             pb.desc.energy = std::max(2.0f, (share_i + share_j) * 0.78f - fix_cost);
                                             pb.desc.biomass = child_bio;
+                                            pb.lay_as_egg = config_.enable_world_objects &&
+                                                (0.5f * (pool_.traits[i].oviparity + pool_.traits[j].oviparity) >= 0.50f);
                                             pending_births_.push_back(pb);
                                         } else if (from_grid > 0.0f) {
                                             (void)fields_.deposit_detritus(sx, sy, from_grid);
@@ -3705,7 +3825,7 @@ void Simulation::phase2_ordered_commit() {
     }
 
     // ------------------------------------------------------------------------
-    // Step 2C: Resolve active Grip latches (Host parasite siphon & Rock anchor).
+    // Step 2C: Resolve active Grip latches (Host parasite siphon, Rock anchor, CarryObject).
     // ------------------------------------------------------------------------
     for (uint32_t i = 0; i < count; ++i) {
         const LatchType lt = pool_.latch_type[i];
@@ -3714,8 +3834,32 @@ void Simulation::phase2_ordered_commit() {
         }
         const bool is_dead = (pool_.flags[i] & kEntityFlagPendingDeath) != 0U;
         const bool is_dormant = (pool_.flags[i] & kEntityFlagDormant) != 0U;
-        const bool want_latch = clamp_finite(pool_.actuators[i].latch, 0.0f, 1.0f) > 0.5f;
         const uint8_t lcell = pool_.latch_local_cell[i];
+        if (lt == LatchType::CarryObject) {
+            const bool want_carry = clamp_finite(pool_.actuators[i].carry, 0.0f, 1.0f) > 0.40f;
+            const bool carry_valid = !is_dead && !is_dormant && pool_.stun_ticks[i] == 0U && want_carry &&
+                                     pool_.body[i].is_segment_grown(lcell) &&
+                                     pool_.blueprint[i].segments[lcell].type == OrganType::Grip &&
+                                     world_objects_.is_alive(pool_.carried_object_handle[i]);
+            if (!carry_valid) {
+                release_carried_object(i);
+                continue;
+            }
+            const uint32_t od = world_objects_.resolve_dense(pool_.carried_object_handle[i]);
+            if (od != WorldObjectHandle::kInvalidSlot) {
+                const float obj_mass = std::max(0.05f, world_objects_.biomass[od]);
+                const float mass_scale = pool_.mass[i] / (pool_.mass[i] + obj_mass * 1.35f);
+                pool_.force_x[i] *= mass_scale;
+                pool_.force_y[i] *= mass_scale;
+                pool_.force_z[i] *= mass_scale;
+                const float carry_damp = std::exp(-std::min(8.0f, obj_mass * 1.4f) * dt);
+                pool_.vx[i] *= carry_damp;
+                pool_.vy[i] *= carry_damp;
+                pool_.vz[i] *= carry_damp;
+            }
+            continue;
+        }
+        const bool want_latch = clamp_finite(pool_.actuators[i].latch, 0.0f, 1.0f) > 0.5f;
         const bool dormant_breaks_latch = is_dormant && (lt == LatchType::Host);
         const bool grip_valid = !is_dead && !dormant_breaks_latch && want_latch &&
                                 pool_.body[i].is_segment_grown(lcell) &&
@@ -4287,7 +4431,7 @@ void Simulation::phase2_ordered_commit() {
                     const float tip_tz = fields_.sample_height(tip_x, tip_y);
                     const bool touching_substrate = (tip_z <= tip_tz + seg_r + 1.5f);
                     const bool steep_cliff = fields_.sample_slope(tip_x, tip_y) >= 0.38f;
-                    const bool ventral_holdfast = (gdir.z < -0.35f) && (fields_.sample_water_depth(tip_x, tip_y) > 0.5f);
+                    const bool ventral_holdfast = (gdir.z < -0.35f) && (fields_.sample_effective_water_depth(tip_x, tip_y) > 0.5f);
                     if (touching_substrate && (steep_cliff || ventral_holdfast)) {
                         near_rock = true;
                     }
@@ -4382,7 +4526,9 @@ void Simulation::phase2_ordered_commit() {
             if (dormant) {
                 basal *= config_.dormancy_upkeep_scale;
             }
-            const float excess_temp = std::max(0.0f, std::abs(pool_.sensed_temperature[i] - tr.temp_preference) - 8.0f);
+            const float shelter_here = pool_.sensed_shelter[i];
+            const float excess_temp = std::max(0.0f, std::abs(pool_.sensed_temperature[i] - tr.temp_preference) - 8.0f) *
+                                      (1.0f - 0.50f * shelter_here);
             const float temp_burn = excess_temp * config_.temp_penalty_rate * (dormant ? 0.25f : 1.0f);
 
             float color_burn = 0.0f;
@@ -4433,7 +4579,7 @@ void Simulation::phase2_ordered_commit() {
                 const float skin_vuln = 1.0f - 0.72f * tr.aquatic_terrestrial;
                 const float dorm_mod = dormant ? 0.30f : 1.0f;
                 const float des_rate = config_.desiccation_rate *
-                    (dryness * (2.0f + 1.1f * heat)) * skin_vuln * dorm_mod;
+                    (dryness * (2.0f + 1.1f * heat)) * skin_vuln * dorm_mod * (1.0f - 0.55f * shelter_here);
                 pool_.hydration[i] = std::max(0.0f, pool_.hydration[i] - des_rate * dt);
             }
             if (pool_.hydration[i] < 0.20f) {
@@ -4574,6 +4720,72 @@ void Simulation::phase2_ordered_commit() {
                                 if (respired > 0.0f) {
                                     (void)fields_.deposit_nutrient(nx, ny, respired);
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Strictly matter-conserving Mouth feeding on Carcasses, FoodCaches & egg-predation!
+                if (config_.enable_world_objects && !world_objects_.empty() &&
+                    (pool_.energy[i] < pool_.max_energy[i] || pool_.biomass[i] < b.max_biomass)) {
+                    uint32_t oidx = kInvalidObjectIdx;
+                    float best_od2 = std::numeric_limits<float>::infinity();
+                    world_objects_.query_circle(
+                        nx, ny, pool_.radius[i] + 6.0f, config_,
+                        [&](uint32_t idx, float odx, float ody, float /*d2_xy*/) {
+                            if (world_objects_.biomass[idx] <= 1e-5f) {
+                                return;
+                            }
+                            const ObjectKind okind_c = static_cast<ObjectKind>(world_objects_.kind[idx]);
+                            const bool is_own_egg_c = (okind_c == ObjectKind::Egg) &&
+                                ((pool_.family_id[i] != 0U && world_objects_.family_id[idx] == pool_.family_id[i]) ||
+                                 (world_objects_.parent_id[idx] == pool_.id[i]) ||
+                                 (world_objects_.species_id[idx] == pool_.species_id[i] && tr.parental_care >= 0.35f));
+                            if (okind_c == ObjectKind::Egg && (is_own_egg_c || tr.diet < 0.38f)) {
+                                return;
+                            }
+                            const float odz = world_objects_.z[idx] - nz;
+                            const float bite_r = pool_.radius[i] + world_objects_.radius[idx] + 6.0f;
+                            const float d2 = odx * odx + ody * ody + odz * odz;
+                            if (d2 <= bite_r * bite_r && (d2 < best_od2 || (d2 == best_od2 && idx < oidx))) {
+                                best_od2 = d2;
+                                oidx = idx;
+                            }
+                        }
+                    );
+                    if (oidx < world_objects_.count()) {
+                        const ObjectKind okind = static_cast<ObjectKind>(world_objects_.kind[oidx]);
+                        const float bite_req = config_.graze_rate * ingest_cmd * 1.65f * dt;
+                        bool destroyed_egg = false;
+                        const float eaten_o = world_objects_.consume_biomass(
+                            oidx, bite_req, (okind == ObjectKind::Egg) ? &destroyed_egg : nullptr, 0.12f
+                        );
+                        if (eaten_o > 0.0f) {
+                            float e_scale = config_.energy_per_detritus * 1.45f * std::max(0.35f, scav_eff);
+                            if (okind == ObjectKind::Egg) {
+                                e_scale = config_.energy_per_detritus * 1.60f * std::max(0.45f, scav_eff);
+                                if (destroyed_egg) {
+                                    ++total_eggs_eaten_;
+                                }
+                                // Alert parent if nearby during egg raid!
+                                const uint32_t ep = pool_.resolve_dense(world_objects_.parent_handle[oidx]);
+                                if (ep != EntityHandle::kInvalidSlot && ep < count && ep != i) {
+                                    pool_.alarm_level[ep] = 1.0f;
+                                    if (config_.enable_social) {
+                                        pool_.pack_target[ep] = pool_.handle_at(i);
+                                        pool_.pack_target_timer[ep] = 120U;
+                                    }
+                                }
+                            } else if (okind == ObjectKind::FoodCache) {
+                                e_scale = std::max(config_.energy_per_plant * herb_eff,
+                                                   config_.energy_per_detritus * scav_eff) * 1.25f;
+                            }
+                            pool_.energy[i] = std::min(pool_.max_energy[i], pool_.energy[i] + eaten_o * e_scale);
+                            const float assimilated = eaten_o * 0.50f;
+                            const float respired = eaten_o - assimilated;
+                            pool_.biomass[i] += assimilated;
+                            if (respired > 0.0f) {
+                                (void)fields_.deposit_nutrient(nx, ny, respired);
                             }
                         }
                     }
@@ -4809,6 +5021,7 @@ void Simulation::phase2_ordered_commit() {
                             const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
                             pb.desc.energy = std::max(2.0f, invested * 0.72f - fix_cost);
                             pb.desc.biomass = child_bio;
+                            pb.lay_as_egg = config_.enable_world_objects && (tr.oviparity >= 0.50f);
                             pending_births_.push_back(pb);
                         } else if (from_grid > 0.0f) {
                             (void)fields_.deposit_detritus(sx, sy, from_grid);
@@ -5171,17 +5384,32 @@ void Simulation::phase2_ordered_commit() {
     // Commit Milestone B active organ triggers & step transient WorldEffectPool before death sweep.
     commit_world_effects_and_triggers(dt, sea_z);
 
+    // Commit Milestone C interactive WorldObjects (Carcasses, Eggs, FoodCaches & Grip carrying).
+    if (config_.enable_world_objects) {
+        commit_world_objects_and_carrying(dt, sea_z, count);
+    }
+
     // ------------------------------------------------------------------------
     // Step 2E: Sweep dead entities in deterministic reverse dense order.
     // ------------------------------------------------------------------------
     for (uint32_t rev = count; rev > 0U; --rev) {
         const uint32_t i = rev - 1U;
         if ((pool_.flags[i] & kEntityFlagPendingDeath) != 0U) {
+            if (pool_.latch_type[i] == LatchType::CarryObject) {
+                release_carried_object(i);
+            }
             if (pack_hit_this_tick_[i] != 0U) {
                 ++total_pack_kills_;
             }
             if (pool_.biomass[i] > 0.0f) {
-                (void)fields_.deposit_detritus(pool_.x[i], pool_.y[i], pool_.biomass[i]);
+                const bool allow_carcass = config_.enable_world_objects &&
+                    ((pool_.flags[i] & kEntityFlagSpore) == 0U) &&
+                    (pool_.biomass[i] >= 0.05f);
+                spawn_carcass_or_detritus(
+                    pool_.x[i], pool_.y[i], pool_.z[i], pool_.biomass[i],
+                    pool_.color_r[i], pool_.color_g[i], pool_.color_b[i],
+                    pool_.species_id[i], allow_carcass
+                );
             }
             phylogeny_.on_entity_died(pool_.species_id[i], tick_);
             pool_.despawn_dense(i);
@@ -5190,55 +5418,15 @@ void Simulation::phase2_ordered_commit() {
     }
 
     // ------------------------------------------------------------------------
-    // Step 2F: Commit queued births (spores, asexual buds, sexual offspring)
-    // in deterministic canonical order with genetic-distance speciation.
+    // Step 2F: Commit queued births (spores, asexual buds, sexual offspring,
+    // egg lays & hatched eggs) in deterministic canonical order.
     // ------------------------------------------------------------------------
     for (PendingBirth& pb : pending_births_) {
-        pb.desc.x = apply_topology_coord(pb.desc.x, world_w, topo);
-        pb.desc.y = apply_topology_coord(pb.desc.y, world_h, topo);
-        const EntityHandle sh = pool_.spawn(pb.desc);
-        if (sh.is_valid()) {
-            ++total_spawns_;
-            total_mutations_ += pb.mutation_events;
-            const uint32_t idx = pool_.resolve_dense(sh);
-            if (idx != EntityHandle::kInvalidSlot) {
-                // Newborn zygotes/spores start at 50% Core HP (matching newly grown segments) so
-                // offspring tissue energy strictly obeys thermodynamic conservation against biting.
-                pool_.body[idx].segment_hp[0] *= 0.50f;
-                pool_.body[idx].total_hp = pool_.body[idx].segment_hp[0];
-                pool_.hp[idx] = pool_.body[idx].total_hp;
-                pool_.brain_state[idx].prev_hp_frac = pool_.hp[idx] / std::max(pool_.max_hp[idx], 1e-4f);
+        commit_pending_birth(pb);
+    }
 
-                const float terr_z = fields_.sample_height(pool_.x[idx], pool_.y[idx]);
-                const float clearance = compute_standing_clearance(pool_.blueprint[idx], pool_.body[idx]);
-                if (pool_.z[idx] < terr_z + clearance) {
-                    pool_.z[idx] = terr_z + clearance;
-                }
-                sync_entity_poses(idx);
-                pool_.dominance_score[idx] = compute_entity_dominance(idx);
-
-                const Genome child_g = extract_genome(idx);
-                const uint32_t assigned_sid = phylogeny_.classify_offspring(
-                    pb.parent_species_id,
-                    child_g,
-                    pool_.id[idx],
-                    tick_,
-                    config_.speciation_threshold
-                );
-                pool_.species_id[idx] = assigned_sid;
-                phylogeny_.on_entity_spawned(assigned_sid, pool_.generation[idx], tick_);
-            }
-            if (pb.kind == BirthKind::Spore) {
-                ++total_spores_launched_;
-            } else if (pb.kind == BirthKind::Asexual) {
-                ++total_asexual_births_;
-            } else {
-                ++total_sexual_births_;
-            }
-        } else if (pb.desc.biomass > 0.0f) {
-            // Defensive fallback: return offspring biomass to detritus if pool unexpectedly full.
-            (void)fields_.deposit_detritus(pb.desc.x, pb.desc.y, pb.desc.biomass);
-        }
+    if (config_.enable_world_objects) {
+        world_objects_.rebuild_spatial_grid(config_);
     }
 
     if (config_.enable_micro_fauna) {
@@ -5331,7 +5519,7 @@ void Simulation::apply_cell_combat_fast(
         impact.group_id = pool_.group_id[attacker];
         impact.family_id = pool_.family_id[attacker];
         impact.kind = SoundKind::Movement;
-        impact.is_underwater = (pool_.z[defender] < fields_.sea_level_z()) ? 1U : 0U;
+        impact.is_underwater = (pool_.z[defender] < fields_.effective_sea_level_z()) ? 1U : 0U;
         (void)acoustics_.emit(impact);
 
         if (!config_.enable_social) {
@@ -5683,6 +5871,8 @@ void Simulation::resolve_contact_pair_fast(
                                 const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
                                 pb.desc.energy = std::max(2.0f, (share_i + share_j) * 0.78f - fix_cost);
                                 pb.desc.biomass = child_bio;
+                                pb.lay_as_egg = config_.enable_world_objects &&
+                                    (0.5f * (pool_.traits[i].oviparity + pool_.traits[j].oviparity) >= 0.50f);
                                 tls_pending_births_[worker_slot].push_back(pb);
                             } else {
                                 if (from_grid > 0.0f) {
@@ -5833,9 +6023,18 @@ void Simulation::resolve_contact_pair_fast(
 void Simulation::phase2_fast_parallel_commit() {
     acoustics_.clear();
     pending_effect_triggers_.clear();
+    pending_births_.clear();
     const uint32_t count = pool_.count();
     if (count == 0U) {
-        commit_world_effects_and_triggers(config_.dt, fields_.sea_level_z());
+        const float sea_z0 = fields_.effective_sea_level_z();
+        commit_world_effects_and_triggers(config_.dt, sea_z0);
+        if (config_.enable_world_objects) {
+            commit_world_objects_and_carrying(config_.dt, sea_z0, 0U);
+            for (PendingBirth& pb : pending_births_) {
+                commit_pending_birth(pb);
+            }
+            world_objects_.rebuild_spatial_grid(config_);
+        }
         acoustics_.rebuild_spatial_grid(config_);
         if (config_.enable_micro_fauna) {
             micro_pool_.phase2_commit(fields_, config_, tick_, &thread_pool_);
@@ -5853,7 +6052,7 @@ void Simulation::phase2_fast_parallel_commit() {
     const float max_omega = config_.max_omega;
     const float ang_drag_factor = std::exp(-std::max(0.0f, config_.angular_drag) * dt);
     const bool bounded = (topo == Topology::Bounded);
-    const float sea_z = fields_.sea_level_z();
+    const float sea_z = fields_.effective_sea_level_z();
 
     const uint32_t workers = std::max(1U, thread_pool_.thread_count());
     if (tls_pending_births_.size() < workers) {
@@ -5866,6 +6065,12 @@ void Simulation::phase2_fast_parallel_commit() {
         tls_effect_triggers_.resize(workers);
     }
     for (auto& v : tls_effect_triggers_) {
+        v.clear();
+    }
+    if (tls_egg_raid_alerts_.size() < workers) {
+        tls_egg_raid_alerts_.resize(workers);
+    }
+    for (auto& v : tls_egg_raid_alerts_) {
         v.clear();
     }
     pending_births_.clear();
@@ -6090,9 +6295,31 @@ void Simulation::phase2_fast_parallel_commit() {
                 }
             }
 
-            // 3. Rock latches resolve per-entity in parallel; Host latches queue into compact list.
+            // 3. Rock & CarryObject latches resolve per-entity in parallel; Host latches queue into compact list.
             const LatchType lt = pool_.latch_type[i];
-            if (lt != LatchType::None) {
+            if (lt == LatchType::CarryObject) {
+                const bool is_dead = (pool_.flags[i] & kEntityFlagPendingDeath) != 0U;
+                const bool is_dormant = (pool_.flags[i] & kEntityFlagDormant) != 0U;
+                const bool want_carry = clamp_finite(pool_.actuators[i].carry, 0.0f, 1.0f) > 0.40f;
+                const uint8_t lcell = pool_.latch_local_cell[i];
+                if (!is_dead && !is_dormant && pool_.stun_ticks[i] == 0U && want_carry &&
+                    pool_.body[i].is_segment_grown(lcell) &&
+                    pool_.blueprint[i].segments[lcell].type == OrganType::Grip &&
+                    world_objects_.is_alive(pool_.carried_object_handle[i])) {
+                    const uint32_t od = world_objects_.resolve_dense(pool_.carried_object_handle[i]);
+                    if (od != WorldObjectHandle::kInvalidSlot) {
+                        const float obj_mass = std::max(0.05f, world_objects_.biomass[od]);
+                        const float mass_scale = pool_.mass[i] / (pool_.mass[i] + obj_mass * 1.35f);
+                        pool_.force_x[i] *= mass_scale;
+                        pool_.force_y[i] *= mass_scale;
+                        pool_.force_z[i] *= mass_scale;
+                        const float carry_damp = std::exp(-std::min(8.0f, obj_mass * 1.4f) * dt);
+                        pool_.vx[i] *= carry_damp;
+                        pool_.vy[i] *= carry_damp;
+                        pool_.vz[i] *= carry_damp;
+                    }
+                }
+            } else if (lt != LatchType::None) {
                 const bool is_dead = (pool_.flags[i] & kEntityFlagPendingDeath) != 0U;
                 const bool is_dormant = (pool_.flags[i] & kEntityFlagDormant) != 0U;
                 const bool want_latch = clamp_finite(pool_.actuators[i].latch, 0.0f, 1.0f) > 0.5f;
@@ -6674,7 +6901,7 @@ void Simulation::phase2_fast_parallel_commit() {
                         const float tip_tz = fields_.sample_height(tip_x, tip_y);
                         const bool touching_substrate = (tip_z <= tip_tz + seg_r + 1.5f);
                         const bool steep_cliff = fields_.sample_slope(tip_x, tip_y) >= 0.38f;
-                        const bool ventral_holdfast = (gdir.z < -0.35f) && (fields_.sample_water_depth(tip_x, tip_y) > 0.5f);
+                        const bool ventral_holdfast = (gdir.z < -0.35f) && (fields_.sample_effective_water_depth(tip_x, tip_y) > 0.5f);
                         if (touching_substrate && (steep_cliff || ventral_holdfast)) {
                             near_rock = true;
                         }
@@ -6766,7 +6993,9 @@ void Simulation::phase2_fast_parallel_commit() {
                     if (dormant) {
                         basal *= config_.dormancy_upkeep_scale;
                     }
-                    const float excess_temp = std::max(0.0f, std::abs(pool_.sensed_temperature[i] - tr.temp_preference) - 8.0f);
+                    const float shelter_here = pool_.sensed_shelter[i];
+                    const float excess_temp = std::max(0.0f, std::abs(pool_.sensed_temperature[i] - tr.temp_preference) - 8.0f) *
+                                              (1.0f - 0.50f * shelter_here);
                     const float temp_burn = excess_temp * config_.temp_penalty_rate * (dormant ? 0.25f : 1.0f);
 
                     float color_burn = 0.0f;
@@ -6815,7 +7044,7 @@ void Simulation::phase2_fast_parallel_commit() {
                         const float skin_vuln = 1.0f - 0.72f * tr.aquatic_terrestrial;
                         const float dorm_mod = dormant ? 0.30f : 1.0f;
                         const float des_rate = config_.desiccation_rate *
-                            (dryness * (2.0f + 1.1f * heat)) * skin_vuln * dorm_mod;
+                            (dryness * (2.0f + 1.1f * heat)) * skin_vuln * dorm_mod * (1.0f - 0.55f * shelter_here);
                         pool_.hydration[i] = std::max(0.0f, pool_.hydration[i] - des_rate * dt);
                     }
                     if (pool_.hydration[i] < 0.20f) {
@@ -6947,6 +7176,69 @@ void Simulation::phase2_fast_parallel_commit() {
                                         if (respired > 0.0f) {
                                             (void)fields_.atomic_deposit_nutrient(nx, ny, respired);
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Lock-free strictly matter-conserving Mouth feeding on Carcasses, FoodCaches & Eggs!
+                        if (config_.enable_world_objects && !world_objects_.empty() &&
+                            (pool_.energy[i] < pool_.max_energy[i] || pool_.biomass[i] < b.max_biomass)) {
+                            uint32_t oidx = kInvalidObjectIdx;
+                            float best_od2 = std::numeric_limits<float>::infinity();
+                            world_objects_.query_circle(
+                                nx, ny, pool_.radius[i] + 6.0f, config_,
+                                [&](uint32_t idx, float odx, float ody, float /*d2_xy*/) {
+                                    if (std::atomic_ref<const float>(world_objects_.biomass[idx]).load(std::memory_order_relaxed) <= 1e-5f) {
+                                        return;
+                                    }
+                                    const ObjectKind okind_c = static_cast<ObjectKind>(world_objects_.kind[idx]);
+                                    const bool is_own_egg_c = (okind_c == ObjectKind::Egg) &&
+                                        ((pool_.family_id[i] != 0U && world_objects_.family_id[idx] == pool_.family_id[i]) ||
+                                         (world_objects_.parent_id[idx] == pool_.id[i]) ||
+                                         (world_objects_.species_id[idx] == pool_.species_id[i] && tr.parental_care >= 0.35f));
+                                    if (okind_c == ObjectKind::Egg && (is_own_egg_c || tr.diet < 0.38f)) {
+                                        return;
+                                    }
+                                    const float odz = world_objects_.z[idx] - nz;
+                                    const float bite_r = pool_.radius[i] + world_objects_.radius[idx] + 6.0f;
+                                    const float d2 = odx * odx + ody * ody + odz * odz;
+                                    if (d2 <= bite_r * bite_r && (d2 < best_od2 || (d2 == best_od2 && idx < oidx))) {
+                                        best_od2 = d2;
+                                        oidx = idx;
+                                    }
+                                }
+                            );
+                            if (oidx < world_objects_.count()) {
+                                const ObjectKind okind = static_cast<ObjectKind>(world_objects_.kind[oidx]);
+                                const float bite_req = config_.graze_rate * ingest_cmd * 1.65f * dt;
+                                bool destroyed_egg = false;
+                                const float eaten_o = world_objects_.atomic_consume_biomass(
+                                    oidx, bite_req, (okind == ObjectKind::Egg) ? &destroyed_egg : nullptr, 0.12f
+                                );
+                                if (eaten_o > 0.0f) {
+                                    float e_scale = config_.energy_per_detritus * 1.45f * std::max(0.35f, scav_eff);
+                                    if (okind == ObjectKind::Egg) {
+                                        e_scale = config_.energy_per_detritus * 1.60f * std::max(0.45f, scav_eff);
+                                        if (destroyed_egg) {
+                                            std::atomic_ref<uint64_t>(total_eggs_eaten_).fetch_add(1ULL, std::memory_order_relaxed);
+                                        }
+                                        if (world_objects_.parent_handle[oidx].is_valid()) {
+                                            tls_egg_raid_alerts_[wslot].push_back(EggRaidAlert{
+                                                world_objects_.parent_handle[oidx],
+                                                pool_.handle_at(i)
+                                            });
+                                        }
+                                    } else if (okind == ObjectKind::FoodCache) {
+                                        e_scale = std::max(config_.energy_per_plant * herb_eff,
+                                                           config_.energy_per_detritus * scav_eff) * 1.25f;
+                                    }
+                                    pool_.energy[i] = std::min(pool_.max_energy[i], pool_.energy[i] + eaten_o * e_scale);
+                                    const float assimilated = eaten_o * 0.50f;
+                                    const float respired = eaten_o - assimilated;
+                                    pool_.biomass[i] += assimilated;
+                                    if (respired > 0.0f) {
+                                        (void)fields_.atomic_deposit_nutrient(nx, ny, respired);
                                     }
                                 }
                             }
@@ -7183,6 +7475,7 @@ void Simulation::phase2_fast_parallel_commit() {
                                     const float fix_cost = parent_auto ? 0.0f : (from_grid * 6.0f);
                                     pb.desc.energy = std::max(2.0f, invested * 0.72f - fix_cost);
                                     pb.desc.biomass = child_bio;
+                                    pb.lay_as_egg = config_.enable_world_objects && (tr.oviparity >= 0.50f);
                                     tls_pending_births_[wslot].push_back(pb);
                                 } else {
                                     if (from_grid > 0.0f) {
@@ -7589,15 +7882,43 @@ void Simulation::phase2_fast_parallel_commit() {
     }
     commit_world_effects_and_triggers(dt, sea_z);
 
+    // Flush egg-raid parent alarms sequentially (exact behavioral parity with StrictBitwise, zero races).
+    for (const auto& avec : tls_egg_raid_alerts_) {
+        for (const EggRaidAlert& al : avec) {
+            const uint32_t ep = pool_.resolve_dense(al.parent);
+            if (ep != EntityHandle::kInvalidSlot && ep < count && pool_.handle_at(ep) != al.raider) {
+                pool_.alarm_level[ep] = 1.0f;
+                if (config_.enable_social) {
+                    pool_.pack_target[ep] = al.raider;
+                    pool_.pack_target_timer[ep] = 120U;
+                }
+            }
+        }
+    }
+
+    if (config_.enable_world_objects) {
+        commit_world_objects_and_carrying(dt, sea_z, count);
+    }
+
     // Step 2E: Reverse death sweep (<0.15 ms).
     for (uint32_t rev = count; rev > 0U; --rev) {
         const uint32_t i = rev - 1U;
         if ((pool_.flags[i] & kEntityFlagPendingDeath) != 0U) {
+            if (pool_.latch_type[i] == LatchType::CarryObject) {
+                release_carried_object(i);
+            }
             if (pack_hit_this_tick_[i] != 0U) {
                 ++total_pack_kills_;
             }
             if (pool_.biomass[i] > 0.0f) {
-                (void)fields_.deposit_detritus(pool_.x[i], pool_.y[i], pool_.biomass[i]);
+                const bool allow_carcass = config_.enable_world_objects &&
+                    ((pool_.flags[i] & kEntityFlagSpore) == 0U) &&
+                    (pool_.biomass[i] >= 0.05f);
+                spawn_carcass_or_detritus(
+                    pool_.x[i], pool_.y[i], pool_.z[i], pool_.biomass[i],
+                    pool_.color_r[i], pool_.color_g[i], pool_.color_b[i],
+                    pool_.species_id[i], allow_carcass
+                );
             }
             phylogeny_.on_entity_died(pool_.species_id[i], tick_);
             pool_.despawn_dense(i);
@@ -7605,52 +7926,18 @@ void Simulation::phase2_fast_parallel_commit() {
         }
     }
 
-    // Step 2F: Commit merged TLS pending births with fast extant-daughter phylogeny classification.
-    for (const auto& tvec : tls_pending_births_) {
-        for (PendingBirth pb : tvec) {
-            pb.desc.x = apply_topology_coord(pb.desc.x, world_w, topo);
-            pb.desc.y = apply_topology_coord(pb.desc.y, world_h, topo);
-            const EntityHandle sh = pool_.spawn(pb.desc);
-            if (sh.is_valid()) {
-                ++total_spawns_;
-                total_mutations_ += pb.mutation_events;
-                const uint32_t idx = pool_.resolve_dense(sh);
-                if (idx != EntityHandle::kInvalidSlot) {
-                    pool_.body[idx].segment_hp[0] *= 0.50f;
-                    pool_.body[idx].total_hp = pool_.body[idx].segment_hp[0];
-                    pool_.hp[idx] = pool_.body[idx].total_hp;
-                    pool_.brain_state[idx].prev_hp_frac = pool_.hp[idx] / std::max(pool_.max_hp[idx], 1e-4f);
-
-                    const float terr_z = fields_.sample_height(pool_.x[idx], pool_.y[idx]);
-                    const float clearance = compute_standing_clearance(pool_.blueprint[idx], pool_.body[idx]);
-                    if (pool_.z[idx] < terr_z + clearance) {
-                        pool_.z[idx] = terr_z + clearance;
-                    }
-                    sync_entity_poses(idx);
-                    pool_.dominance_score[idx] = compute_entity_dominance(idx);
-
-                    const Genome child_g = extract_genome(idx);
-                    const uint32_t assigned_sid = phylogeny_.classify_offspring(
-                        pb.parent_species_id,
-                        child_g,
-                        pool_.id[idx],
-                        tick_,
-                        config_.speciation_threshold
-                    );
-                    pool_.species_id[idx] = assigned_sid;
-                    phylogeny_.on_entity_spawned(assigned_sid, pool_.generation[idx], tick_);
-                }
-                if (pb.kind == BirthKind::Spore) {
-                    ++total_spores_launched_;
-                } else if (pb.kind == BirthKind::Asexual) {
-                    ++total_asexual_births_;
-                } else {
-                    ++total_sexual_births_;
-                }
-            } else if (pb.desc.biomass > 0.0f) {
-                (void)fields_.deposit_detritus(pb.desc.x, pb.desc.y, pb.desc.biomass);
-            }
+    // Step 2F: Commit merged TLS pending births + hatched eggs in canonical order.
+    for (auto& tvec : tls_pending_births_) {
+        for (PendingBirth& pb : tvec) {
+            commit_pending_birth(pb);
         }
+    }
+    for (PendingBirth& pb : pending_births_) {
+        commit_pending_birth(pb);
+    }
+
+    if (config_.enable_world_objects) {
+        world_objects_.rebuild_spatial_grid(config_);
     }
 
     if (config_.enable_micro_fauna) {
@@ -8068,6 +8355,562 @@ void Simulation::commit_world_effects_and_triggers(float dt, float sea_z) noexce
     }
 
     world_effects_.rebuild_ink_index();
+}
+
+void Simulation::release_carried_object(uint32_t i) noexcept {
+    if (i >= pool_.count()) {
+        return;
+    }
+    const WorldObjectHandle oh = pool_.carried_object_handle[i];
+    if (oh.is_valid()) {
+        const uint32_t od = world_objects_.resolve_dense(oh);
+        if (od != WorldObjectHandle::kInvalidSlot) {
+            world_objects_.carrier_handle[od] = kInvalidHandle;
+            world_objects_.flags[od] = static_cast<uint8_t>(world_objects_.flags[od] & ~kWorldObjectFlagCarried);
+            world_objects_.vx[od] = pool_.vx[i] * 0.45f;
+            world_objects_.vy[od] = pool_.vy[i] * 0.45f;
+            world_objects_.vz[od] = 0.0f;
+        }
+    }
+    if (pool_.latch_type[i] == LatchType::CarryObject) {
+        pool_.latch_type[i] = LatchType::None;
+    }
+    pool_.carried_object_handle[i] = kInvalidObjectHandle;
+}
+
+void Simulation::spawn_carcass_or_detritus(
+    float px,
+    float py,
+    float pz,
+    float bio,
+    float r,
+    float g,
+    float b,
+    uint32_t species_id,
+    bool allow_carcass
+) noexcept {
+    if (!std::isfinite(bio) || bio <= 0.0f) {
+        return;
+    }
+    if (allow_carcass && !world_objects_.full()) {
+        const float wx = apply_topology_coord(px, config_.world_width, config_.topology);
+        const float wy = apply_topology_coord(py, config_.world_height, config_.topology);
+        const float terr_z = fields_.sample_height(wx, wy);
+        const float rad = std::clamp(1.6f + std::sqrt(bio) * 1.45f, 1.5f, 7.5f);
+        WorldObjectDesc od{};
+        od.kind = ObjectKind::Carcass;
+        od.x = wx;
+        od.y = wy;
+        od.z = std::max(terr_z + rad * 0.55f, pz);
+        od.radius = rad;
+        od.biomass = bio;
+        od.energy = bio * config_.energy_per_detritus * 1.45f;
+        // Slightly desaturated meat/bone tint blended with deceased species color
+        od.color_r = std::clamp(0.45f * r + 0.34f, 0.0f, 1.0f);
+        od.color_g = std::clamp(0.45f * g + 0.22f, 0.0f, 1.0f);
+        od.color_b = std::clamp(0.45f * b + 0.16f, 0.0f, 1.0f);
+        od.species_id = species_id;
+        od.max_age_ticks = 4800U;
+        if (world_objects_.spawn(od, nullptr).is_valid()) {
+            ++total_carcasses_spawned_;
+            return;
+        }
+    }
+    (void)fields_.deposit_detritus(px, py, bio);
+}
+
+void Simulation::commit_pending_birth(PendingBirth& pb) noexcept {
+    const float world_w = config_.world_width;
+    const float world_h = config_.world_height;
+    const Topology topo = config_.topology;
+
+    pb.desc.x = apply_topology_coord(pb.desc.x, world_w, topo);
+    pb.desc.y = apply_topology_coord(pb.desc.y, world_h, topo);
+
+    // Oviparous egg-laying path (strictly matter-conserving: holds exact zygote biomass + Genome).
+    if (pb.lay_as_egg && pb.kind != BirthKind::Spore && config_.enable_world_objects && !world_objects_.full()) {
+        Genome egg_g{};
+        egg_g.blueprint = pb.desc.blueprint;
+        egg_g.traits = pb.desc.traits;
+        egg_g.brain = pb.desc.brain;
+        sanitize_genome(egg_g);
+
+        const float terr_z = fields_.sample_height(pb.desc.x, pb.desc.y);
+        const float egg_rad = std::clamp(1.6f + std::sqrt(std::max(0.1f, pb.desc.biomass)) * 1.15f, 1.6f, 3.6f);
+        WorldObjectDesc ed{};
+        ed.kind = ObjectKind::Egg;
+        ed.x = pb.desc.x;
+        ed.y = pb.desc.y;
+        ed.z = std::max(terr_z + egg_rad * 0.65f, pb.desc.z);
+        ed.radius = egg_rad;
+        ed.biomass = pb.desc.biomass;
+        ed.energy = pb.desc.energy;
+        ed.color_r = std::clamp(0.65f * egg_g.traits.base_r + 0.30f, 0.0f, 1.0f);
+        ed.color_g = std::clamp(0.65f * egg_g.traits.base_g + 0.28f, 0.0f, 1.0f);
+        ed.color_b = std::clamp(0.65f * egg_g.traits.base_b + 0.24f, 0.0f, 1.0f);
+        ed.species_id = pb.parent_species_id;
+        ed.family_id = pb.desc.family_id;
+        ed.group_id = pb.desc.group_id;
+        ed.generation = pb.desc.generation;
+        ed.parent_id = pb.desc.parent_id;
+        ed.parent_handle = pb.desc.family_parent;
+        ed.max_age_ticks = std::max<uint32_t>(config_.egg_incubation_ticks * 5U, 900U);
+        ed.birth_kind = static_cast<uint8_t>(pb.kind);
+        ed.sex = static_cast<uint8_t>(pb.desc.sex);
+        ed.mutation_events = pb.mutation_events;
+        if (world_objects_.spawn(ed, &egg_g).is_valid()) {
+            ++total_eggs_laid_;
+            return;
+        }
+    }
+
+    const EntityHandle sh = pool_.spawn(pb.desc);
+    if (sh.is_valid()) {
+        ++total_spawns_;
+        total_mutations_ += pb.mutation_events;
+        if (pb.from_egg) {
+            ++total_eggs_hatched_;
+        }
+        const uint32_t idx = pool_.resolve_dense(sh);
+        if (idx != EntityHandle::kInvalidSlot) {
+            // All newborn zygotes/spores start at 50% Core HP so offspring tissue energy strictly
+            // obeys thermodynamic conservation against biting (mouth_bite_energy_gain < cell_regen_energy_cost).
+            // Oviparous hatchlings may mature embryonic Core HP during incubation ONLY by paying the
+            // full `cell_regen_energy_cost` out of surplus parent-invested yolk energy above the
+            // early-juvenile segment-budding reserve (50% max_energy) so hatchlings emerge ready to grow!
+            const float core_full_hp = pool_.body[idx].segment_hp[0];
+            float start_hp = core_full_hp * 0.50f;
+            if (pb.from_egg && config_.cell_regen_energy_cost > 0.0f) {
+                const float reserve_e = std::max(12.0f, pool_.max_energy[idx] * 0.50f);
+                const float avail_yolk = std::max(0.0f, pool_.energy[idx] - reserve_e);
+                const float max_heal = core_full_hp - start_hp;
+                const float paid_heal = std::min(max_heal, avail_yolk / config_.cell_regen_energy_cost);
+                if (paid_heal > 0.0f) {
+                    start_hp += paid_heal;
+                    pool_.energy[idx] = std::max(2.0f, pool_.energy[idx] - paid_heal * config_.cell_regen_energy_cost);
+                }
+            }
+            pool_.body[idx].segment_hp[0] = start_hp;
+            pool_.body[idx].total_hp = pool_.body[idx].segment_hp[0];
+            pool_.hp[idx] = pool_.body[idx].total_hp;
+            pool_.brain_state[idx].prev_hp_frac = pool_.hp[idx] / std::max(pool_.max_hp[idx], 1e-4f);
+
+            const float terr_z = fields_.sample_height(pool_.x[idx], pool_.y[idx]);
+            const float clearance = compute_standing_clearance(pool_.blueprint[idx], pool_.body[idx]);
+            if (pool_.z[idx] < terr_z + clearance) {
+                pool_.z[idx] = terr_z + clearance;
+            }
+            sync_entity_poses(idx);
+            pool_.dominance_score[idx] = compute_entity_dominance(idx);
+
+            const Genome child_g = extract_genome(idx);
+            const uint32_t assigned_sid = phylogeny_.classify_offspring(
+                pb.parent_species_id,
+                child_g,
+                pool_.id[idx],
+                tick_,
+                config_.speciation_threshold
+            );
+            pool_.species_id[idx] = assigned_sid;
+            phylogeny_.on_entity_spawned(assigned_sid, pool_.generation[idx], tick_);
+        }
+        if (pb.kind == BirthKind::Spore) {
+            ++total_spores_launched_;
+        } else if (pb.kind == BirthKind::Asexual) {
+            ++total_asexual_births_;
+        } else {
+            ++total_sexual_births_;
+        }
+    } else if (pb.desc.biomass > 0.0f) {
+        (void)fields_.deposit_detritus(pb.desc.x, pb.desc.y, pb.desc.biomass);
+    }
+}
+
+void Simulation::commit_world_objects_and_carrying(
+    float dt,
+    float sea_z,
+    uint32_t active_entity_count
+) noexcept {
+    const float world_w = config_.world_width;
+    const float world_h = config_.world_height;
+    const Topology topo = config_.topology;
+    const bool bounded = (topo == Topology::Bounded);
+
+    // 1. Validate active CarryObject latches, move carried objects to Grip tip, handle Grip pickups & FoodCache hoarding.
+    for (uint32_t i = 0; i < active_entity_count; ++i) {
+        const bool is_dead = (pool_.flags[i] & kEntityFlagPendingDeath) != 0U;
+        const bool is_spore = (pool_.flags[i] & kEntityFlagSpore) != 0U;
+        const bool is_dormant = (pool_.flags[i] & kEntityFlagDormant) != 0U;
+        const ActuatorState& act = pool_.actuators[i];
+        const float carry_cmd = clamp_finite(act.carry, 0.0f, 1.0f);
+
+        if (pool_.latch_type[i] == LatchType::CarryObject) {
+            const uint8_t lcell = pool_.latch_local_cell[i];
+            const uint32_t od = world_objects_.resolve_dense(pool_.carried_object_handle[i]);
+            const bool valid = !is_dead && !is_spore && !is_dormant && pool_.stun_ticks[i] == 0U &&
+                               carry_cmd > 0.40f &&
+                               od != WorldObjectHandle::kInvalidSlot &&
+                               world_objects_.biomass[od] > 1e-5f &&
+                               pool_.body[i].is_segment_grown(lcell) &&
+                               pool_.blueprint[i].segments[lcell].type == OrganType::Grip;
+            if (!valid) {
+                release_carried_object(i);
+            } else {
+                const Quat q_c = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
+                const Vec3 tip_off = q_c.rotate_vec(pool_.body[i].poses[lcell].local_tip);
+                float ox = apply_topology_coord(pool_.x[i] + tip_off.x, world_w, topo);
+                float oy = apply_topology_coord(pool_.y[i] + tip_off.y, world_h, topo);
+                float otz = fields_.sample_height(ox, oy);
+                const float orad = std::max(0.5f, world_objects_.radius[od]);
+                if (fields_.is_rock_at(ox, oy) &&
+                    (pool_.z[i] + tip_off.z - orad) <= (otz + kRockBarrierHeight) &&
+                    !fields_.is_rock_at(pool_.x[i], pool_.y[i])) {
+                    ox = pool_.x[i];
+                    oy = pool_.y[i];
+                    otz = fields_.sample_height(ox, oy);
+                }
+                const float oz = std::max(otz + orad * 0.5f, pool_.z[i] + tip_off.z);
+                world_objects_.x[od] = ox;
+                world_objects_.y[od] = oy;
+                world_objects_.z[od] = oz;
+                world_objects_.vx[od] = pool_.vx[i];
+                world_objects_.vy[od] = pool_.vy[i];
+                world_objects_.vz[od] = pool_.vz[i];
+                world_objects_.carrier_handle[od] = pool_.handle_at(i);
+                world_objects_.flags[od] = static_cast<uint8_t>(world_objects_.flags[od] | kWorldObjectFlagCarried);
+                pool_.latch_anchor_x[i] = ox;
+                pool_.latch_anchor_y[i] = oy;
+                pool_.latch_anchor_z[i] = oz;
+                if (config_.enable_ecology) {
+                    const float carry_cost = 0.08f * world_objects_.biomass[od] * dt;
+                    pool_.energy[i] = std::max(0.0f, pool_.energy[i] - carry_cost);
+                }
+            }
+            continue;
+        }
+
+        if (is_dead || is_spore || is_dormant || pool_.stun_ticks[i] > 0U) {
+            continue;
+        }
+
+        // 1B. Grip pickup of nearby uncarried WorldObject when O_CARRY > 0.5.
+        if (pool_.latch_type[i] == LatchType::None && carry_cmd > 0.50f &&
+            !world_objects_.empty() &&
+            EntityPool::mask_has_organ(pool_.organ_mask[i], OrganType::Grip)) {
+            const BodyBlueprint& bp = pool_.blueprint[i];
+            const BodyState& b = pool_.body[i];
+            uint32_t grip_k = kMaxBodySegments;
+            for (uint32_t k = 0; k < bp.count; ++k) {
+                if (b.is_segment_grown(k) && bp.segments[k].type == OrganType::Grip) {
+                    grip_k = k;
+                    break;
+                }
+            }
+            if (grip_k < kMaxBodySegments) {
+                const Quat q_c = Quat::from_euler_yxz(pool_.yaw[i], pool_.pitch[i], pool_.roll[i]);
+                const Vec3 tip_w = Vec3{pool_.x[i], pool_.y[i], pool_.z[i]} + q_c.rotate_vec(b.poses[grip_k].local_tip);
+                const float seg_r = segment_bounding_radius(bp.segments[grip_k]);
+                const float max_haul = pool_.mass[i] * 0.85f + 0.60f;
+                const uint8_t all_kinds = (1U << 0) | (1U << 1) | (1U << 2);
+                const WorldObjectQueryResult nq = world_objects_.find_nearest(
+                    tip_w.x, tip_w.y, tip_w.z, pool_.yaw[i],
+                    seg_r + 10.0f, all_kinds, true, config_
+                );
+                if (nq.index < world_objects_.count() &&
+                    (world_objects_.flags[nq.index] & kWorldObjectFlagCarried) == 0U &&
+                    world_objects_.biomass[nq.index] <= max_haul) {
+                    const float reach = seg_r + world_objects_.radius[nq.index] + 6.0f;
+                    if (nq.distance <= reach) {
+                        const WorldObjectHandle oh = world_objects_.handle_at(nq.index);
+                        pool_.latch_type[i] = LatchType::CarryObject;
+                        pool_.latch_local_cell[i] = static_cast<uint8_t>(grip_k);
+                        pool_.carried_object_handle[i] = oh;
+                        pool_.latch_anchor_x[i] = world_objects_.x[nq.index];
+                        pool_.latch_anchor_y[i] = world_objects_.y[nq.index];
+                        pool_.latch_anchor_z[i] = world_objects_.z[nq.index];
+                        world_objects_.carrier_handle[nq.index] = pool_.handle_at(i);
+                        world_objects_.flags[nq.index] = static_cast<uint8_t>(
+                            world_objects_.flags[nq.index] | kWorldObjectFlagCarried
+                        );
+                    }
+                }
+            }
+        }
+
+        // 1C. Strictly matter-conserving FoodCache hoarding near shelter/nests.
+        const PhysiologyTraits& tr = pool_.traits[i];
+        const bool want_cache = config_.enable_ecology &&
+            ((act.share_care > 0.55f && carry_cmd > 0.45f) ||
+             (tr.parental_care >= 0.45f && pool_.sensed_shelter[i] >= 0.30f &&
+              pool_.energy[i] > 0.78f * pool_.max_energy[i])) &&
+            ((tick_ + pool_.id[i]) % 90ULL == 0ULL);
+        if (want_cache) {
+            const float surplus_b = pool_.biomass[i] - pool_.body[i].living_biomass;
+            if (surplus_b >= 0.45f) {
+                const float drop_b = 0.20f;
+                const uint8_t cache_mask = static_cast<uint8_t>(1U << static_cast<uint8_t>(ObjectKind::FoodCache));
+                const WorldObjectQueryResult cq = world_objects_.find_nearest(
+                    pool_.x[i], pool_.y[i], pool_.z[i], pool_.yaw[i], 20.0f, cache_mask, true, config_
+                );
+                if (cq.index < world_objects_.count() && world_objects_.biomass[cq.index] < 2.0f) {
+                    pool_.biomass[i] -= drop_b;
+                    world_objects_.biomass[cq.index] += drop_b;
+                    world_objects_.energy[cq.index] += drop_b * config_.energy_per_plant * 1.25f;
+                    world_objects_.radius[cq.index] = std::clamp(
+                        1.4f + std::sqrt(world_objects_.biomass[cq.index]) * 1.2f, 1.4f, 4.5f
+                    );
+                    world_objects_.age_ticks[cq.index] = 0U;
+                } else if (!world_objects_.full()) {
+                    const float tz = fields_.sample_height(pool_.x[i], pool_.y[i]);
+                    WorldObjectDesc cd{};
+                    cd.kind = ObjectKind::FoodCache;
+                    cd.x = pool_.x[i];
+                    cd.y = pool_.y[i];
+                    cd.z = std::max(tz + 1.0f, pool_.z[i]);
+                    cd.radius = std::clamp(1.4f + std::sqrt(drop_b) * 1.2f, 1.4f, 4.5f);
+                    cd.biomass = drop_b;
+                    cd.energy = drop_b * config_.energy_per_plant * 1.25f;
+                    cd.color_r = 0.62f;
+                    cd.color_g = 0.54f;
+                    cd.color_b = 0.24f;
+                    cd.species_id = pool_.species_id[i];
+                    cd.family_id = pool_.family_id[i];
+                    cd.group_id = pool_.group_id[i];
+                    cd.max_age_ticks = 9600U;
+                    if (world_objects_.spawn(cd, nullptr).is_valid()) {
+                        pool_.biomass[i] -= drop_b;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Step all WorldObjects in reverse dense order (drift, decay, egg incubation/brooding/hatching).
+    const uint32_t obj_count = world_objects_.count();
+    const float inv_egg_ticks = 1.0f / static_cast<float>(std::max(1U, config_.egg_incubation_ticks));
+    const float ground_damp = std::exp(-4.0f * dt);
+    const float water_damp = std::exp(-1.8f * dt);
+
+    for (uint32_t rev = obj_count; rev > 0U; --rev) {
+        const uint32_t o = rev - 1U;
+        ++world_objects_.age_ticks[o];
+
+        // Validate carrier link defensively.
+        if ((world_objects_.flags[o] & kWorldObjectFlagCarried) != 0U) {
+            const uint32_t cd = pool_.resolve_dense(world_objects_.carrier_handle[o]);
+            if (cd == EntityHandle::kInvalidSlot || cd >= active_entity_count ||
+                pool_.latch_type[cd] != LatchType::CarryObject ||
+                pool_.carried_object_handle[cd] != world_objects_.handle_at(o)) {
+                world_objects_.carrier_handle[o] = kInvalidHandle;
+                world_objects_.flags[o] = static_cast<uint8_t>(world_objects_.flags[o] & ~kWorldObjectFlagCarried);
+            }
+        }
+
+        const bool is_carried = (world_objects_.flags[o] & kWorldObjectFlagCarried) != 0U;
+        const ObjectKind okind = static_cast<ObjectKind>(world_objects_.kind[o]);
+
+        // Uncarried object drift & settling physics.
+        if (!is_carried) {
+            float ox = world_objects_.x[o];
+            float oy = world_objects_.y[o];
+            float oz = world_objects_.z[o];
+            float ovx = world_objects_.vx[o];
+            float ovy = world_objects_.vy[o];
+            float ovz = world_objects_.vz[o];
+            const float orad = world_objects_.radius[o];
+
+            const float terr_z = fields_.sample_height(ox, oy);
+            const float rest_z = terr_z + orad * 0.55f;
+            const bool underwater = (oz < sea_z);
+
+            if (underwater) {
+                const Vec2 flow = fields_.sample_flow(ox, oy);
+                const float flow_c = (okind == ObjectKind::Carcass) ? 0.45f : 0.14f;
+                ovx += (flow.x * flow_c - ovx) * std::min(1.0f, 1.5f * dt);
+                ovy += (flow.y * flow_c - ovy) * std::min(1.0f, 1.5f * dt);
+                if (oz > rest_z) {
+                    ovz -= 8.0f * dt;
+                }
+                ovx *= water_damp;
+                ovy *= water_damp;
+                ovz *= water_damp;
+            } else {
+                ovx *= ground_damp;
+                ovy *= ground_damp;
+                if (oz > rest_z) {
+                    ovz -= config_.gravity * 0.5f * dt;
+                }
+            }
+
+            const float nx_raw = ox + ovx * dt;
+            const float ny_raw = oy + ovy * dt;
+            float nx = apply_topology_coord(nx_raw, world_w, topo);
+            float ny = apply_topology_coord(ny_raw, world_h, topo);
+            if (bounded) {
+                nx = std::clamp(nx, orad, std::max(orad, world_w - orad));
+                ny = std::clamp(ny, orad, std::max(orad, world_h - orad));
+            }
+            if (fields_.is_rock_at(nx, ny)) {
+                nx = ox;
+                ny = oy;
+                ovx = 0.0f;
+                ovy = 0.0f;
+            }
+            const float new_terr_z = fields_.sample_height(nx, ny);
+            const float new_rest_z = new_terr_z + orad * 0.55f;
+            float nz = oz + ovz * dt;
+            if (nz <= new_rest_z) {
+                nz = new_rest_z;
+                ovz = 0.0f;
+            }
+            world_objects_.x[o] = nx;
+            world_objects_.y[o] = ny;
+            world_objects_.z[o] = nz;
+            world_objects_.vx[o] = ovx;
+            world_objects_.vy[o] = ovy;
+            world_objects_.vz[o] = ovz;
+        }
+
+        const float ox = world_objects_.x[o];
+        const float oy = world_objects_.y[o];
+        const float shelter = fields_.sample_shelter(ox, oy);
+        if (shelter >= 0.25f) {
+            world_objects_.flags[o] = static_cast<uint8_t>(world_objects_.flags[o] | kWorldObjectFlagSheltered);
+        } else {
+            world_objects_.flags[o] = static_cast<uint8_t>(world_objects_.flags[o] & ~kWorldObjectFlagSheltered);
+        }
+
+        auto release_if_carried = [&]() noexcept {
+            if ((world_objects_.flags[o] & kWorldObjectFlagCarried) != 0U) {
+                const uint32_t cd = pool_.resolve_dense(world_objects_.carrier_handle[o]);
+                if (cd != EntityHandle::kInvalidSlot && cd < active_entity_count) {
+                    pool_.latch_type[cd] = LatchType::None;
+                    pool_.carried_object_handle[cd] = kInvalidObjectHandle;
+                }
+                world_objects_.carrier_handle[o] = kInvalidHandle;
+                world_objects_.flags[o] = static_cast<uint8_t>(world_objects_.flags[o] & ~kWorldObjectFlagCarried);
+            }
+        };
+
+        if (okind == ObjectKind::Carcass || okind == ObjectKind::FoodCache) {
+            if (config_.enable_ecology && config_.carcass_decay_rate > 0.0f && world_objects_.biomass[o] > 0.0f) {
+                const float temp = fields_.sample_temperature(ox, oy);
+                const float warmth = std::clamp(0.65f + 0.025f * (temp - 10.0f), 0.35f, 1.50f);
+                const float base_r = (okind == ObjectKind::Carcass)
+                    ? (config_.carcass_decay_rate * warmth)
+                    : (config_.carcass_decay_rate * 0.22f * warmth);
+                const float decayed = std::min(world_objects_.biomass[o], world_objects_.biomass[o] * base_r * dt);
+                if (decayed > 0.0f) {
+                    world_objects_.biomass[o] = std::max(0.0f, world_objects_.biomass[o] - decayed);
+                    const float to_detr = decayed * 0.70f;
+                    const float to_nutr = decayed - to_detr;
+                    (void)fields_.deposit_detritus(ox, oy, to_detr);
+                    (void)fields_.deposit_nutrient(ox, oy, to_nutr);
+                }
+            }
+            const float rem_b = world_objects_.biomass[o];
+            world_objects_.radius[o] = (okind == ObjectKind::Carcass)
+                ? std::clamp(1.2f + std::sqrt(std::max(0.0f, rem_b)) * 1.45f, 1.2f, 7.5f)
+                : std::clamp(1.2f + std::sqrt(std::max(0.0f, rem_b)) * 1.20f, 1.2f, 4.5f);
+
+            if (rem_b <= 0.01f || world_objects_.age_ticks[o] >= world_objects_.max_age_ticks[o]) {
+                release_if_carried();
+                if (rem_b > 0.0f) {
+                    (void)fields_.deposit_detritus(ox, oy, rem_b);
+                    world_objects_.biomass[o] = 0.0f;
+                }
+                world_objects_.despawn_dense(o);
+            }
+        } else if (okind == ObjectKind::Egg) {
+            const float rem_b = world_objects_.biomass[o];
+            if (rem_b < 0.12f || world_objects_.age_ticks[o] >= world_objects_.max_age_ticks[o] ||
+                (world_objects_.flags[o] & kWorldObjectFlagHasGenome) == 0U) {
+                release_if_carried();
+                if (rem_b > 0.0f) {
+                    (void)fields_.deposit_detritus(ox, oy, rem_b);
+                    world_objects_.biomass[o] = 0.0f;
+                }
+                world_objects_.despawn_dense(o);
+                continue;
+            }
+
+            // Check brooding by living parent (or caring kin carrier).
+            bool brooded = false;
+            const uint32_t pd = pool_.resolve_dense(world_objects_.parent_handle[o]);
+            if (pd != EntityHandle::kInvalidSlot && pd < active_entity_count &&
+                (pool_.flags[pd] & (kEntityFlagPendingDeath | kEntityFlagDormant)) == 0U) {
+                const float bdx = shortest_delta(ox, pool_.x[pd], world_w, topo);
+                const float bdy = shortest_delta(oy, pool_.y[pd], world_h, topo);
+                const float bdz = pool_.z[pd] - world_objects_.z[o];
+                const float brood_r = pool_.radius[pd] + world_objects_.radius[o] + 22.0f;
+                if (bdx * bdx + bdy * bdy + bdz * bdz <= brood_r * brood_r) {
+                    brooded = true;
+                }
+            }
+            if (!brooded && is_carried) {
+                const uint32_t cd = pool_.resolve_dense(world_objects_.carrier_handle[o]);
+                if (cd != EntityHandle::kInvalidSlot && cd < active_entity_count &&
+                    pool_.species_id[cd] == world_objects_.species_id[o]) {
+                    brooded = true;
+                }
+            }
+            if (brooded) {
+                world_objects_.flags[o] = static_cast<uint8_t>(world_objects_.flags[o] | kWorldObjectFlagBrooded);
+            } else {
+                world_objects_.flags[o] = static_cast<uint8_t>(world_objects_.flags[o] & ~kWorldObjectFlagBrooded);
+            }
+
+            const float temp = fields_.sample_temperature(ox, oy);
+            const float pref_t = world_objects_.egg_genome[o].traits.temp_preference;
+            const float warmth = 0.65f + 0.55f * std::clamp(1.0f - std::abs(temp - pref_t) / 25.0f, 0.0f, 1.0f);
+            const float shelter_boost = 1.0f + 0.35f * shelter;
+            const float brood_boost = brooded ? 1.85f : 1.0f;
+            world_objects_.incubation_progress[o] += inv_egg_ticks * warmth * shelter_boost * brood_boost;
+
+            if (world_objects_.incubation_progress[o] >= 1.0f) {
+                release_if_carried();
+                const Genome& eg = world_objects_.egg_genome[o];
+                PendingBirth pb{};
+                pb.kind = static_cast<BirthKind>(world_objects_.birth_kind[o]);
+                pb.parent_species_id = world_objects_.species_id[o];
+                pb.mutation_events = world_objects_.mutation_events[o];
+                pb.lay_as_egg = false;
+                pb.from_egg = true;
+                pb.desc.x = ox;
+                pb.desc.y = oy;
+                pb.desc.z = world_objects_.z[o];
+                pb.desc.yaw = wrap_angle(static_cast<float>(world_objects_.id[o] & 0xFFU) * 0.02454369f - kPi);
+                pb.desc.species_id = world_objects_.species_id[o];
+                pb.desc.flags = kEntityFlagAlive;
+                pb.desc.use_blueprint = true;
+                pb.desc.blueprint = eg.blueprint;
+                pb.desc.use_brain = true;
+                pb.desc.brain = eg.brain;
+                pb.desc.generation = world_objects_.generation[o];
+                pb.desc.initial_grown_segments = 1U;
+                pb.desc.drag_scale = config_.linear_drag;
+                pb.desc.traits = eg.traits;
+                pb.desc.use_traits_color = true;
+                pb.desc.parent_id = world_objects_.parent_id[o];
+                pb.desc.sex = static_cast<BiologicalSex>(world_objects_.sex[o]);
+                pb.desc.energy = std::max(2.0f, world_objects_.energy[o]);
+                pb.desc.biomass = rem_b;
+                if (config_.enable_social && world_objects_.family_id[o] != 0U) {
+                    pb.desc.family_id = world_objects_.family_id[o];
+                    pb.desc.group_id = world_objects_.group_id[o];
+                    const uint32_t ph_d = pool_.resolve_dense(world_objects_.parent_handle[o]);
+                    if (ph_d != EntityHandle::kInvalidSlot && ph_d < active_entity_count &&
+                        (pool_.flags[ph_d] & kEntityFlagPendingDeath) == 0U) {
+                        pb.desc.family_parent = world_objects_.parent_handle[o];
+                        pb.desc.social_role = SocialRole::Juvenile;
+                    }
+                }
+                pending_births_.push_back(pb);
+                world_objects_.biomass[o] = 0.0f;
+                world_objects_.despawn_dense(o);
+            }
+        }
+    }
 }
 
 void Simulation::update_social_groups() noexcept {
@@ -8492,7 +9335,7 @@ void Simulation::run_abiogenesis_floor() {
             continue;
         }
 
-        const float wdepth_abio = fields_.sample_water_depth(px, py);
+        const float wdepth_abio = fields_.sample_effective_water_depth(px, py);
         PhysiologyTraits tr{};
         tr.diet = make_auto ? 0.0f : 0.12f;
         tr.toxin_resistance = abio_rng.uniform_f32(0.05f, 0.25f);
@@ -8689,8 +9532,20 @@ SimStats Simulation::compute_stats() const noexcept {
     stats.micro_plankton = msum.plankton;
     stats.micro_fauna_biomass = msum.biomass;
 
+    const WorldObjectSummary osum = world_objects_.compute_summary();
+    stats.world_objects_count = osum.total;
+    stats.carcass_count = osum.carcasses;
+    stats.egg_count = osum.eggs;
+    stats.food_cache_count = osum.food_caches;
+    stats.world_objects_biomass = osum.total_biomass;
+    stats.total_eggs_laid = total_eggs_laid_;
+    stats.total_eggs_hatched = total_eggs_hatched_;
+    stats.total_eggs_eaten = total_eggs_eaten_;
+    stats.total_carcasses_spawned = total_carcasses_spawned_;
+    stats.effective_sea_level_z = fields_.effective_sea_level_z();
+
     stats.entity_biomass = entity_bio;
-    stats.total_matter = matter.total() + entity_bio + msum.biomass;
+    stats.total_matter = matter.total() + entity_bio + msum.biomass + osum.total_biomass;
     if (!seen_groups.empty()) {
         std::sort(seen_groups.begin(), seen_groups.end());
         seen_groups.erase(std::unique(seen_groups.begin(), seen_groups.end()), seen_groups.end());
@@ -8957,6 +9812,34 @@ uint32_t Simulation::apply_terrain_sculpt_brush(float wx, float wy, float radius
     const float brush_infl_r_sq = brush_infl_r * brush_infl_r;
     bool any_moved = false;
 
+    auto find_nearest_open_cell = [&](float px, float py, float& out_x, float& out_y) -> bool {
+        int gx = 0;
+        int gy = 0;
+        fields_.world_to_grid(px, py, gx, gy);
+        for (int r = 1; r <= max_ring; ++r) {
+            for (int dy = -r; dy <= r; ++dy) {
+                const int step_x = (std::abs(dy) == r) ? 1 : (2 * r);
+                for (int dx = -r; dx <= r; dx += step_x) {
+                    const int tx = gx + dx;
+                    const int ty = gy + dy;
+                    if (config_.topology == Topology::Bounded &&
+                        (tx < 0 || tx >= static_cast<int>(gw) || ty < 0 || ty >= static_cast<int>(gh))) {
+                        continue;
+                    }
+                    const uint32_t idx = fields_.index_of(tx, ty);
+                    if (rocks[idx] == 0U) {
+                        const uint32_t fx = idx % gw;
+                        const uint32_t fy = idx / gw;
+                        out_x = (static_cast<float>(fx) + 0.5f) * cw;
+                        out_y = (static_cast<float>(fy) + 0.5f) * ch;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
     const uint32_t n = pool_.count();
     for (uint32_t i = 0; i < n; ++i) {
         bool pose_dirty = false;
@@ -8981,38 +9864,34 @@ uint32_t Simulation::apply_terrain_sculpt_brush(float wx, float wy, float radius
                 }
             }
             if (overlapping) {
-                int gx = 0;
-                int gy = 0;
-                fields_.world_to_grid(pool_.x[i], pool_.y[i], gx, gy);
-                bool found = false;
-                for (int r = 1; r <= max_ring && !found; ++r) {
-                    for (int dy = -r; dy <= r && !found; ++dy) {
-                        const int step_x = (std::abs(dy) == r) ? 1 : (2 * r);
-                        for (int dx = -r; dx <= r; dx += step_x) {
-                            const int tx = gx + dx;
-                            const int ty = gy + dy;
-                            if (config_.topology == Topology::Bounded &&
-                                (tx < 0 || tx >= static_cast<int>(gw) || ty < 0 || ty >= static_cast<int>(gh))) {
-                                continue;
-                            }
-                            const uint32_t idx = fields_.index_of(tx, ty);
-                            if (rocks[idx] == 0U) {
-                                const uint32_t fx = idx % gw;
-                                const uint32_t fy = idx / gw;
-                                pool_.x[i] = (static_cast<float>(fx) + 0.5f) * cw;
-                                pool_.y[i] = (static_cast<float>(fy) + 0.5f) * ch;
-                                pool_.vx[i] = 0.0f;
-                                pool_.vy[i] = 0.0f;
-                                pool_.vz[i] = 0.0f;
-                                pool_.omega_yaw[i] = 0.0f;
-                                pool_.latch_type[i] = LatchType::None;
-                                pool_.latch_target[i] = kInvalidHandle;
-                                any_moved = true;
-                                pose_dirty = true;
-                                found = true;
-                                break;
-                            }
-                        }
+                float nx = 0.0f;
+                float ny = 0.0f;
+                if (find_nearest_open_cell(pool_.x[i], pool_.y[i], nx, ny)) {
+                    pool_.x[i] = nx;
+                    pool_.y[i] = ny;
+                    pool_.vx[i] = 0.0f;
+                    pool_.vy[i] = 0.0f;
+                    pool_.vz[i] = 0.0f;
+                    pool_.omega_yaw[i] = 0.0f;
+                    if (pool_.latch_type[i] == LatchType::CarryObject) {
+                        release_carried_object(i);
+                    }
+                    pool_.latch_type[i] = LatchType::None;
+                    pool_.latch_target[i] = kInvalidHandle;
+                    any_moved = true;
+                    pose_dirty = true;
+                }
+            } else if (pool_.latch_type[i] == LatchType::CarryObject) {
+                // If rock was sculpted onto the carried object itself (and it is not safely
+                // overflying the rock barrier), release it so the WorldObject pass relocates it.
+                const uint32_t od = world_objects_.resolve_dense(pool_.carried_object_handle[i]);
+                if (od != WorldObjectHandle::kInvalidSlot &&
+                    fields_.is_rock_at(world_objects_.x[od], world_objects_.y[od])) {
+                    const float orad = std::max(0.5f, world_objects_.radius[od]);
+                    const float obj_terr = fields_.sample_height(world_objects_.x[od], world_objects_.y[od]);
+                    const bool obj_overflying = (world_objects_.z[od] - orad) > (obj_terr + kRockBarrierHeight);
+                    if (!obj_overflying) {
+                        release_carried_object(i);
                     }
                 }
             }
@@ -9040,7 +9919,7 @@ uint32_t Simulation::apply_terrain_sculpt_brush(float wx, float wy, float radius
                         const float h_anc = fields_.sample_height(ax, ay);
                         const bool near_substrate = (pool_.latch_anchor_z[i] <= h_anc + pool_.radius[i] + 2.0f);
                         const bool cliff_ok = fields_.sample_slope(ax, ay) >= 0.38f;
-                        const bool seafloor_ok = fields_.sample_water_depth(ax, ay) > 0.5f;
+                        const bool seafloor_ok = fields_.sample_effective_water_depth(ax, ay) > 0.5f;
                         if (near_substrate && (cliff_ok || seafloor_ok)) {
                             anchor_supported = true;
                         }
@@ -9064,8 +9943,42 @@ uint32_t Simulation::apply_terrain_sculpt_brush(float wx, float wy, float radius
         }
     }
 
+    // Relocate uncarried WorldObjects (including any just released above) out of newly sculpted
+    // rock cells and lift all WorldObjects safely above raised terrain.
+    bool any_obj_moved = false;
+    const uint32_t obj_count = world_objects_.count();
+    for (uint32_t o = 0; o < obj_count; ++o) {
+        const bool is_carried = (world_objects_.flags[o] & kWorldObjectFlagCarried) != 0U;
+        const float orad = std::max(0.5f, world_objects_.radius[o]);
+        if (!is_carried && raising && fields_.is_rock_at(world_objects_.x[o], world_objects_.y[o])) {
+            float nx = 0.0f;
+            float ny = 0.0f;
+            if (find_nearest_open_cell(world_objects_.x[o], world_objects_.y[o], nx, ny)) {
+                world_objects_.x[o] = nx;
+                world_objects_.y[o] = ny;
+                world_objects_.vx[o] = 0.0f;
+                world_objects_.vy[o] = 0.0f;
+                world_objects_.vz[o] = 0.0f;
+                any_obj_moved = true;
+            }
+        }
+        const float min_obj_z = fields_.sample_height(world_objects_.x[o], world_objects_.y[o]) + orad * 0.55f;
+        if (world_objects_.z[o] < min_obj_z) {
+            world_objects_.z[o] = min_obj_z;
+            if (is_carried) {
+                const uint32_t cd = pool_.resolve_dense(world_objects_.carrier_handle[o]);
+                if (cd != EntityHandle::kInvalidSlot && pool_.latch_type[cd] == LatchType::CarryObject) {
+                    pool_.latch_anchor_z[cd] = min_obj_z;
+                }
+            }
+        }
+    }
+
     if (any_moved) {
         spatial_hash_.rebuild(pool_.x.data(), pool_.y.data(), pool_.radius.data(), pool_.count());
+    }
+    if (any_obj_moved) {
+        world_objects_.rebuild_spatial_grid(config_);
     }
     return modified;
 }
@@ -9092,6 +10005,9 @@ uint32_t Simulation::cull_in_radius(float wx, float wy, float radius) {
             config_.world_width, config_.world_height, config_.topology
         );
         if (d.length_sq() <= r_sq) {
+            if (pool_.latch_type[i] == LatchType::CarryObject) {
+                release_carried_object(i);
+            }
             const float bio = pool_.biomass[i];
             const float px = pool_.x[i];
             const float py = pool_.y[i];
@@ -9143,6 +10059,9 @@ uint32_t Simulation::cull_fraction(float fraction, uint64_t seed_salt) {
     for (uint64_t eid : to_kill) {
         const uint32_t idx = find_dense_by_id(eid);
         if (idx != EntityHandle::kInvalidSlot) {
+            if (pool_.latch_type[idx] == LatchType::CarryObject) {
+                release_carried_object(idx);
+            }
             const float bio = pool_.biomass[idx];
             const float px = pool_.x[idx];
             const float py = pool_.y[idx];
@@ -9165,6 +10084,9 @@ bool Simulation::kill_entity_by_id(uint64_t entity_id) {
     const uint32_t idx = find_dense_by_id(entity_id);
     if (idx == EntityHandle::kInvalidSlot) {
         return false;
+    }
+    if (pool_.latch_type[idx] == LatchType::CarryObject) {
+        release_carried_object(idx);
     }
     const float bio = pool_.biomass[idx];
     const float px = pool_.x[idx];
@@ -9197,6 +10119,9 @@ void Simulation::apply_mutated_genome(uint32_t i, const Genome& g) noexcept {
     // Re-sync grown body to new blueprint count without losing grown progress.
     const uint32_t keep_grown = std::clamp<uint32_t>(pool_.body[i].grown_count, 1U, g.blueprint.count);
     init_body_state(pool_.body[i], g.blueprint, keep_grown, config_.linear_drag);
+    if (pool_.latch_type[i] == LatchType::CarryObject) {
+        release_carried_object(i);
+    }
     pool_.latch_type[i] = LatchType::None;
     pool_.latch_target[i] = kInvalidHandle;
     // Detach any incoming Host latches targeting this entity whose segment layout just changed.
@@ -9288,7 +10213,7 @@ EntityHandle Simulation::spawn_archetype_at(uint32_t archetype_idx, float wx, fl
     desc.x = px;
     desc.y = py;
     const float terr_z = fields_.sample_height(px, py);
-    const float sea_z = fields_.sea_level_z();
+    const float sea_z = fields_.effective_sea_level_z();
     const bool is_winged = blueprint_has_wings(g.blueprint);
     desc.yaw = rng.uniform_f32(-kPi, kPi);
     if (is_winged) {
@@ -9347,7 +10272,7 @@ EntityHandle Simulation::spawn_genome_at(
     desc.x = px;
     desc.y = py;
     const float terr_z = fields_.sample_height(px, py);
-    const float sea_z = fields_.sea_level_z();
+    const float sea_z = fields_.effective_sea_level_z();
     if (blueprint_has_wings(g.blueprint)) {
         desc.z = std::max(terr_z, sea_z) + 22.0f;
         desc.vx = 18.0f;
@@ -9394,6 +10319,10 @@ uint64_t Simulation::compute_state_hash() const noexcept {
     hasher.mix_u64(total_dominance_contests_);
     hasher.mix_u64(total_pack_kills_);
     hasher.mix_u64(total_parental_feeds_);
+    hasher.mix_u64(total_eggs_laid_);
+    hasher.mix_u64(total_eggs_hatched_);
+    hasher.mix_u64(total_eggs_eaten_);
+    hasher.mix_u64(total_carcasses_spawned_);
     hasher.mix_u32(pool_.count());
 
     for (uint32_t i = 0; i < pool_.count(); ++i) {
@@ -9408,6 +10337,8 @@ uint64_t Simulation::compute_state_hash() const noexcept {
         hasher.mix_u8(pool_.touched_rock[i]);
         hasher.mix_u8(pool_.touched_entity[i]);
         hasher.mix_u8(static_cast<uint8_t>(pool_.latch_type[i]));
+        hasher.mix_u32(pool_.carried_object_handle[i].slot);
+        hasher.mix_u32(pool_.carried_object_handle[i].generation);
         hasher.mix_u8(pool_.latch_local_cell[i]);
         hasher.mix_u8(pool_.latch_host_cell[i]);
         hasher.mix_f32(pool_.latch_anchor_x[i]);
@@ -9489,6 +10420,7 @@ uint64_t Simulation::compute_state_hash() const noexcept {
     micro_pool_.hash_state(hasher);
     acoustics_.hash_state(hasher);
     world_effects_.hash_state(hasher);
+    world_objects_.hash_state(hasher);
     return hasher.finish();
 }
 

@@ -106,6 +106,7 @@ void EntityPool::init(uint32_t capacity) {
     vision.assign(capacity, MultiVisionReading{});
     latch_type.assign(capacity, LatchType::None);
     latch_target.assign(capacity, kInvalidHandle);
+    carried_object_handle.assign(capacity, kInvalidObjectHandle);
     latch_local_cell.assign(capacity, 0U);
     latch_host_cell.assign(capacity, 0U);
     latch_anchor_x.assign(capacity, 0.0f);
@@ -174,6 +175,7 @@ void EntityPool::init(uint32_t capacity) {
     sensed_sound_ang.assign(capacity, 0.0f);
     sensed_sound_pitch.assign(capacity, 0.0f);
     sensed_sound_is_kin.assign(capacity, 0.0f);
+    sensed_shelter.assign(capacity, 0.0f);
 
     dense_to_slot_.assign(capacity, EntityHandle::kInvalidSlot);
     slot_to_dense_.assign(capacity, EntityHandle::kInvalidSlot);
@@ -518,6 +520,7 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     vision[idx] = MultiVisionReading{};
     latch_type[idx] = LatchType::None;
     latch_target[idx] = kInvalidHandle;
+    carried_object_handle[idx] = kInvalidObjectHandle;
     latch_local_cell[idx] = 0U;
     latch_host_cell[idx] = 0U;
     latch_anchor_x[idx] = 0.0f;
@@ -599,6 +602,7 @@ EntityHandle EntityPool::spawn(const EntitySpawnDesc& desc) noexcept {
     sensed_sound_ang[idx] = 0.0f;
     sensed_sound_pitch[idx] = 0.0f;
     sensed_sound_is_kin[idx] = 0.0f;
+    sensed_shelter[idx] = 0.0f;
 
     return EntityHandle{slot, slot_generation_[slot]};
 }
@@ -741,6 +745,7 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     vision[dst] = vision[src];
     latch_type[dst] = latch_type[src];
     latch_target[dst] = latch_target[src];
+    carried_object_handle[dst] = carried_object_handle[src];
     latch_local_cell[dst] = latch_local_cell[src];
     latch_host_cell[dst] = latch_host_cell[src];
     latch_anchor_x[dst] = latch_anchor_x[src];
@@ -809,6 +814,7 @@ void EntityPool::copy_dense_entry(uint32_t dst, uint32_t src) noexcept {
     sensed_sound_ang[dst] = sensed_sound_ang[src];
     sensed_sound_pitch[dst] = sensed_sound_pitch[src];
     sensed_sound_is_kin[dst] = sensed_sound_is_kin[src];
+    sensed_shelter[dst] = sensed_shelter[src];
 }
 
 } // namespace cc

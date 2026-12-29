@@ -678,6 +678,7 @@ PhysiologyTraits sanitize_traits(const PhysiologyTraits& raw) noexcept {
     t.pattern_type = static_cast<uint8_t>(raw.pattern_type % kSkinPatternTypeCount);
     t.pattern_scale = sanitize_clamp(raw.pattern_scale, 0.15f, 1.0f, 0.50f);
     t.pattern_contrast = sanitize_clamp(raw.pattern_contrast, 0.0f, 1.0f, 0.35f);
+    t.oviparity = sanitize_clamp(raw.oviparity, 0.0f, 1.0f, 0.25f);
     return t;
 }
 
@@ -1189,6 +1190,7 @@ PhysiologyTraits make_aquatic_grazer_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
     t.pattern_scale = 0.45f;
     t.pattern_contrast = 0.48f;
+    t.oviparity = 0.25f;
     return sanitize_traits(t);
 }
 
@@ -1241,6 +1243,7 @@ PhysiologyTraits make_aquatic_hunter_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
     t.pattern_scale = 0.50f;
     t.pattern_contrast = 0.55f;
+    t.oviparity = 0.62f;
     return sanitize_traits(t);
 }
 
@@ -1290,6 +1293,7 @@ PhysiologyTraits make_kelp_autotroph_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
     t.pattern_scale = 0.45f;
     t.pattern_contrast = 0.35f;
+    t.oviparity = 0.10f;
     return sanitize_traits(t);
 }
 
@@ -1351,6 +1355,7 @@ PhysiologyTraits make_amphibious_crawler_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
     t.pattern_scale = 0.58f;
     t.pattern_contrast = 0.55f;
+    t.oviparity = 0.85f;
     return sanitize_traits(t);
 }
 
@@ -1397,6 +1402,7 @@ PhysiologyTraits make_coastal_parasite_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::WarningStripes);
     t.pattern_scale = 0.65f;
     t.pattern_contrast = 0.70f;
+    t.oviparity = 0.20f;
     return sanitize_traits(t);
 }
 
@@ -1457,6 +1463,7 @@ PhysiologyTraits make_quadruped_grazer_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
     t.pattern_scale = 0.45f;
     t.pattern_contrast = 0.45f;
+    t.oviparity = 0.15f;
     return sanitize_traits(t);
 }
 
@@ -1516,6 +1523,7 @@ PhysiologyTraits make_raptorial_predator_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::WarningStripes);
     t.pattern_scale = 0.60f;
     t.pattern_contrast = 0.78f;
+    t.oviparity = 0.82f;
     return sanitize_traits(t);
 }
 
@@ -1569,6 +1577,7 @@ PhysiologyTraits make_armored_scavenger_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
     t.pattern_scale = 0.48f;
     t.pattern_contrast = 0.45f;
+    t.oviparity = 0.78f;
     return sanitize_traits(t);
 }
 
@@ -1622,6 +1631,7 @@ PhysiologyTraits make_sky_glider_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
     t.pattern_scale = 0.40f;
     t.pattern_contrast = 0.42f;
+    t.oviparity = 0.88f;
     return sanitize_traits(t);
 }
 
@@ -1681,6 +1691,7 @@ PhysiologyTraits make_aerial_raptor_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::Countershaded);
     t.pattern_scale = 0.55f;
     t.pattern_contrast = 0.60f;
+    t.oviparity = 0.92f;
     return sanitize_traits(t);
 }
 
@@ -1730,6 +1741,7 @@ PhysiologyTraits make_hover_insect_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::WarningStripes);
     t.pattern_scale = 0.78f;
     t.pattern_contrast = 0.85f;
+    t.oviparity = 0.86f;
     return sanitize_traits(t);
 }
 
@@ -1796,6 +1808,7 @@ PhysiologyTraits make_abyssal_serpent_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::BiolumBands);
     t.pattern_scale = 0.55f;
     t.pattern_contrast = 0.88f;
+    t.oviparity = 0.72f;
     return sanitize_traits(t);
 }
 
@@ -1848,6 +1861,7 @@ PhysiologyTraits make_saltatorial_hopper_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
     t.pattern_scale = 0.55f;
     t.pattern_contrast = 0.62f;
+    t.oviparity = 0.25f;
     return sanitize_traits(t);
 }
 
@@ -1897,6 +1911,7 @@ PhysiologyTraits make_canopy_flora_traits() noexcept {
     t.pattern_type = static_cast<uint8_t>(SkinPatternType::CamoSpots);
     t.pattern_scale = 0.45f;
     t.pattern_contrast = 0.35f;
+    t.oviparity = 0.10f;
     return sanitize_traits(t);
 }
 
@@ -1928,6 +1943,7 @@ PhysiologyTraits make_aquatic_origin_seed_traits() noexcept {
     t.parental_care = 0.15f;
     t.pack_coordination = 0.15f;
     t.sexual_dimorphism = 0.10f;
+    t.oviparity = 0.20f;
     return sanitize_traits(t);
 }
 

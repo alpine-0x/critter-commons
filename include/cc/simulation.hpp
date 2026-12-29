@@ -12,6 +12,7 @@
 #include "cc/thread_pool.hpp"
 #include "cc/types.hpp"
 #include "cc/world_effects.hpp"
+#include "cc/world_objects.hpp"
 
 #include <array>
 #include <atomic>
@@ -70,6 +71,16 @@ struct SimStats {
     uint32_t micro_beetles = 0;
     uint32_t micro_plankton = 0;
     double micro_fauna_biomass = 0.0;
+    uint32_t world_objects_count = 0;
+    uint32_t carcass_count = 0;
+    uint32_t egg_count = 0;
+    uint32_t food_cache_count = 0;
+    double world_objects_biomass = 0.0;
+    uint64_t total_eggs_laid = 0;
+    uint64_t total_eggs_hatched = 0;
+    uint64_t total_eggs_eaten = 0;
+    uint64_t total_carcasses_spawned = 0;
+    float effective_sea_level_z = 0.0f;
     double mean_oxygen = 0.0;
     double mean_hydration = 0.0;
     double mean_aquatic_terrestrial = 0.0;
@@ -147,6 +158,8 @@ struct PendingBirth {
     uint32_t parent_species_id = 0;
     BirthKind kind = BirthKind::Asexual;
     uint32_t mutation_events = 0;
+    bool lay_as_egg = false;
+    bool from_egg = false;
 };
 
 // Deterministic multi-threaded simulation core using a two-phase step:
@@ -225,6 +238,8 @@ public:
     [[nodiscard]] AcousticField& acoustics_mut() noexcept { return acoustics_; }
     [[nodiscard]] const WorldEffectPool& world_effects() const noexcept { return world_effects_; }
     [[nodiscard]] WorldEffectPool& world_effects_mut() noexcept { return world_effects_; }
+    [[nodiscard]] const WorldObjectPool& world_objects() const noexcept { return world_objects_; }
+    [[nodiscard]] WorldObjectPool& world_objects_mut() noexcept { return world_objects_; }
     [[nodiscard]] const SpatialHashGrid& spatial_hash() const noexcept { return spatial_hash_; }
     [[nodiscard]] const PhylogenyTracker& phylogeny() const noexcept { return phylogeny_; }
 
@@ -280,6 +295,20 @@ private:
     void phase2_ordered_commit();
     void phase2_fast_parallel_commit();
     void commit_world_effects_and_triggers(float dt, float sea_z) noexcept;
+    void commit_world_objects_and_carrying(float dt, float sea_z, uint32_t active_entity_count) noexcept;
+    void commit_pending_birth(PendingBirth& pb) noexcept;
+    void release_carried_object(uint32_t entity_dense) noexcept;
+    void spawn_carcass_or_detritus(
+        float px,
+        float py,
+        float pz,
+        float bio,
+        float r,
+        float g,
+        float b,
+        uint32_t species_id,
+        bool allow_carcass
+    ) noexcept;
     void resolve_contact_pair_fast(
         uint32_t i,
         const CellContact* slots,
@@ -335,6 +364,7 @@ private:
     MicroFaunaPool micro_pool_;
     AcousticField acoustics_;
     WorldEffectPool world_effects_;
+    WorldObjectPool world_objects_;
     PhylogenyTracker phylogeny_;
 
     enum class OrganTriggerKind : uint8_t {
@@ -352,10 +382,16 @@ private:
         Vec3 dir{1.0f, 0.0f, 0.0f};
     };
 
+    struct EggRaidAlert {
+        EntityHandle parent = kInvalidHandle;
+        EntityHandle raider = kInvalidHandle;
+    };
+
     std::array<MicroLure, 64> crest_lures_{};
     uint32_t crest_lure_count_ = 0U;
     std::vector<PendingEffectTrigger> pending_effect_triggers_;
     std::vector<std::vector<PendingEffectTrigger>> tls_effect_triggers_;
+    std::vector<std::vector<EggRaidAlert>> tls_egg_raid_alerts_;
 
     // Pre-allocated Phase 1 -> Phase 2 scratch buffers (zero per-tick heap allocations).
     std::vector<CellContact> contacts_;
@@ -405,6 +441,10 @@ private:
     uint64_t total_dominance_contests_ = 0;
     uint64_t total_pack_kills_ = 0;
     uint64_t total_parental_feeds_ = 0;
+    uint64_t total_eggs_laid_ = 0;
+    uint64_t total_eggs_hatched_ = 0;
+    uint64_t total_eggs_eaten_ = 0;
+    uint64_t total_carcasses_spawned_ = 0;
 };
 
 } // namespace cc

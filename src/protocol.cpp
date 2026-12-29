@@ -158,7 +158,7 @@ FrameSnapshot capture_frame_snapshot(
     snap.measured_tps = measured_tps;
 
     const WorldConfig& cfg = sim.config();
-    const float sea_z = sim.fields().sea_level_z();
+    const float sea_z = sim.fields().effective_sea_level_z();
     const float max_z_wire = std::max(sea_z, cfg.terrain_height_scale) +
                              std::max(64.0f, 0.75f * cfg.terrain_height_scale);
 
@@ -167,6 +167,7 @@ FrameSnapshot capture_frame_snapshot(
     snap.global_temp_offset = cyc.global_temp_offset;
     snap.day_phase = cyc.day_phase;
     snap.season_phase = cyc.season_phase;
+    snap.sea_level_z = sea_z;
     snap.world_width = cfg.world_width;
     snap.world_height = cfg.world_height;
     snap.max_z_wire = max_z_wire;
@@ -411,6 +412,15 @@ FrameSnapshot capture_frame_snapshot(
                         b_pos += hq.rotate_vec(pool.body[host_idx].poses[hcell].local_mid());
                     }
                 }
+            } else if (pool.latch_type[i] == LatchType::CarryObject) {
+                const uint32_t od = sim.world_objects().resolve_dense(pool.carried_object_handle[i]);
+                if (od != WorldObjectHandle::kInvalidSlot) {
+                    b_pos = {
+                        sim.world_objects().x[od],
+                        sim.world_objects().y[od],
+                        sim.world_objects().z[od]
+                    };
+                }
             }
             snap.latches.push_back(SnapshotLatch{
                 pool.id[i], a_pos.x, a_pos.y, a_pos.z, b_pos.x, b_pos.y, b_pos.z,
@@ -509,6 +519,40 @@ FrameSnapshot capture_frame_snapshot(
                 we.x[i], we.y[i], we.z[i],
                 we.vx[i], we.vy[i], we.vz[i],
                 we.radius[i]
+            };
+        }
+    }
+
+    // Section H: Interactive World Objects (32 bytes each on wire: Carcasses, Eggs, FoodCaches).
+    const WorldObjectPool& wo = sim.world_objects();
+    const uint32_t wo_cnt = wo.count();
+    if (wo_cnt > 0U) {
+        snap.world_objects.resize(wo_cnt);
+        for (uint32_t i = 0; i < wo_cnt; ++i) {
+            const ObjectKind ok = static_cast<ObjectKind>(wo.kind[i]);
+            float prog = 0.0f;
+            if (ok == ObjectKind::Egg) {
+                prog = std::clamp(wo.incubation_progress[i], 0.0f, 1.0f);
+            } else {
+                const float age_f = static_cast<float>(wo.age_ticks[i]) /
+                                    static_cast<float>(std::max(1U, wo.max_age_ticks[i]));
+                prog = std::clamp(1.0f - age_f, 0.0f, 1.0f);
+            }
+            const uint16_t bio_q = static_cast<uint16_t>(
+                std::clamp<int>(static_cast<int>(std::lround(wo.biomass[i] * 100.0f)), 0, 65535)
+            );
+            snap.world_objects[i] = SnapshotWorldObject{
+                static_cast<uint32_t>(wo.id[i] & 0xFFFFFFFFULL),
+                wo.kind[i],
+                static_cast<uint8_t>(wo.flags[i] & 0x07U),
+                quant_u8(prog, 0.0f, 1.0f),
+                quant_u8(wo.color_r[i], 0.0f, 1.0f),
+                quant_u8(wo.color_g[i], 0.0f, 1.0f),
+                quant_u8(wo.color_b[i], 0.0f, 1.0f),
+                bio_q,
+                wo.x[i], wo.y[i], wo.z[i],
+                wo.radius[i],
+                static_cast<float>(wo.species_id[i])
             };
         }
     }
@@ -741,7 +785,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         struct_bytes += 32U + static_cast<size_t>(snap.entities[idx].grown_count) * 24U;
     }
     const size_t total_size =
-        4U + 40U +
+        4U + 44U +
         4U + removed_slots.size() * 4U +
         4U + struct_bytes +
         4U + kin_indices.size() * 48U +
@@ -749,7 +793,8 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         4U + snap.latches.size() * 33U +
         4U + snap.social_links.size() * 33U +
         4U + static_cast<size_t>(wire_micro_cnt) * 8U +
-        4U + snap.world_effects.size() * 36U;
+        4U + snap.world_effects.size() * 36U +
+        4U + snap.world_objects.size() * 32U;
 
     ByteWriter w(total_size);
 
@@ -765,7 +810,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
     w.u8(sim_flags);
     w.u8(snap.speed_x10);
 
-    // Frame metadata (40 bytes)
+    // Frame metadata (44 bytes)
     w.u64(snap.tick);
     w.u32(seq);
     w.u32(snap.world_epoch);
@@ -775,6 +820,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
     w.f32(snap.day_phase);
     w.f32(snap.season_phase);
     w.u32(total_ents);
+    w.f32(snap.sea_level_z);
 
     // Section A: Removed Near-AOI Slots (4 bytes each)
     w.u32(static_cast<uint32_t>(removed_slots.size()));
@@ -946,6 +992,24 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         w.f32(ef.by);
         w.f32(ef.bz);
         w.f32(ef.radius);
+    }
+
+    // Section H: Interactive World Objects (32 bytes each)
+    w.u32(static_cast<uint32_t>(snap.world_objects.size()));
+    for (const SnapshotWorldObject& wo : snap.world_objects) {
+        w.u32(wo.id);
+        w.u8(wo.kind);
+        w.u8(wo.flags);
+        w.u8(wo.progress_u8);
+        w.u8(wo.r);
+        w.u8(wo.g);
+        w.u8(wo.b);
+        w.u16(wo.biomass_x100);
+        w.f32(wo.x);
+        w.f32(wo.y);
+        w.f32(wo.z);
+        w.f32(wo.radius);
+        w.f32(wo.aux);
     }
 
     return std::move(w.buf);
@@ -1191,9 +1255,17 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     BrainDebugState dbg{};
     (void)sim.evaluate_entity_brain_debug(idx, dbg);
 
-    const float water_depth = sim.fields().sample_water_depth(pool.x[idx], pool.y[idx]);
+    const float water_depth = sim.fields().sample_effective_water_depth(pool.x[idx], pool.y[idx]);
+    const float shelter_cov = sim.fields().sample_shelter(pool.x[idx], pool.y[idx]);
     const float terr_z_ins = sim.fields().sample_height(pool.x[idx], pool.y[idx]);
-    const float altitude = std::max(0.0f, pool.z[idx] - std::max(terr_z_ins, sim.fields().sea_level_z()));
+    uint64_t carried_obj_id = 0ULL;
+    if (pool.latch_type[idx] == LatchType::CarryObject) {
+        const uint32_t od = sim.world_objects().resolve_dense(pool.carried_object_handle[idx]);
+        if (od != WorldObjectHandle::kInvalidSlot) {
+            carried_obj_id = sim.world_objects().id[od];
+        }
+    }
+    const float altitude = std::max(0.0f, pool.z[idx] - std::max(terr_z_ins, sim.fields().effective_sea_level_z()));
     const float wing_area = body.total_wing_area;
     const float wing_loading = (wing_area > 0.1f) ? (pool.mass[idx] / wing_area) : 0.0f;
     const BiomeType biome = sim.fields().sample_biome(pool.x[idx], pool.y[idx]);
@@ -1242,6 +1314,7 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"gait_phase\":" << safe_num(pool.gait_phase[idx])
        << ",\"limb_contact\":" << safe_num(pool.limb_contact_frac[idx])
        << ",\"water_depth\":" << safe_num(water_depth)
+       << ",\"shelter\":" << safe_num(shelter_cov)
        << ",\"altitude\":" << safe_num(altitude)
        << ",\"wing_area\":" << safe_num(wing_area)
        << ",\"wing_loading\":" << safe_num(wing_loading)
@@ -1259,6 +1332,7 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"hydration\":" << safe_num(pool.hydration[idx])
        << ",\"flags\":" << static_cast<uint32_t>(pool.flags[idx])
        << ",\"latch_type\":" << static_cast<uint32_t>(pool.latch_type[idx])
+       << ",\"carried_object_id\":" << carried_obj_id
        << ",\"stun_ticks\":" << static_cast<uint32_t>(pool.stun_ticks[idx])
        << ",\"web_ticks\":" << static_cast<uint32_t>(pool.web_ticks[idx])
        << ",\"color\":[" << safe_num(pool.color_r[idx]) << "," << safe_num(pool.color_g[idx])
@@ -1282,6 +1356,7 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
        << ",\"pattern_type\":" << static_cast<uint32_t>(tr.pattern_type)
        << ",\"pattern_scale\":" << safe_num(tr.pattern_scale)
        << ",\"pattern_contrast\":" << safe_num(tr.pattern_contrast)
+       << ",\"oviparity\":" << safe_num(tr.oviparity)
        << ",\"bilateral\":" << (bp.bilateral_symmetry ? "true" : "false")
        << "}"
        << ",\"social\":{"
@@ -1512,6 +1587,16 @@ std::string encode_analytics_json(
        << st.micro_beetles << ","
        << st.micro_plankton << "]"
        << ",\"micro_bio\":" << safe_num(st.micro_fauna_biomass)
+       << ",\"world_objects\":" << st.world_objects_count
+       << ",\"carcasses\":" << st.carcass_count
+       << ",\"eggs\":" << st.egg_count
+       << ",\"food_caches\":" << st.food_cache_count
+       << ",\"world_objects_bio\":" << safe_num(st.world_objects_biomass)
+       << ",\"eggs_laid\":" << st.total_eggs_laid
+       << ",\"eggs_hatched\":" << st.total_eggs_hatched
+       << ",\"eggs_eaten\":" << st.total_eggs_eaten
+       << ",\"carcasses_spawned\":" << st.total_carcasses_spawned
+       << ",\"sea_z\":" << safe_num(st.effective_sea_level_z)
        << ",\"trophic\":["
        << st.trophic_autotrophs << ","
        << st.trophic_herbivores << ","

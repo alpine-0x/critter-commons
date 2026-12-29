@@ -1134,6 +1134,141 @@ void test_anisotropic_grid_rivers_and_moisture() {
     CC_CHECK_NEAR(boost_tall_cells, boost_wide_cells, 1e-5f);
 }
 
+void test_milestone_c_tides_and_shelter_cover() {
+    // 1. Dynamic Intertidal Tidal Cycle (high tide floods beach, low tide exposes reef, dry world stays 0).
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.map_preset = cc::MapPreset::Archipelago;
+        cfg.seed = 202601ULL;
+        cfg.sea_level = 0.42f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.tide_amplitude = 3.0f;
+        cfg.tide_period_ticks = 400ULL;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::FieldGrid grid;
+        grid.init(cfg);
+
+        const float base_sea = grid.sea_level_z();
+        CC_CHECK_NEAR(base_sea, cfg.sea_level * cfg.terrain_height_scale, 1e-4f);
+        CC_CHECK_NEAR(grid.effective_sea_level_z(), base_sea, 1e-5f);
+        CC_CHECK_NEAR(grid.effective_sea_level_z(0ULL), base_sea, 1e-5f);
+
+        // Quarter period -> high tide (+tide_amplitude).
+        grid.update_cycle_only(100ULL);
+        CC_CHECK_NEAR(grid.effective_sea_level_z(), base_sea + 3.0f, 1e-3f);
+        CC_CHECK_NEAR(grid.effective_sea_level_z(100ULL), grid.effective_sea_level_z(), 1e-5f);
+        CC_CHECK_NEAR(grid.cycle_state().tide_phase, 0.25f, 1e-5f);
+        CC_CHECK_NEAR(grid.cycle_state().tide_offset_z, 3.0f, 1e-3f);
+        // Mean sea level datum stays constant.
+        CC_CHECK_NEAR(grid.sea_level_z(), base_sea, 1e-5f);
+
+        // Find a coastal cell whose elevation sits in the intertidal zone (base_sea < h < base_sea + 3.0).
+        bool found_intertidal = false;
+        for (uint32_t y = 0; y < grid.height() && !found_intertidal; ++y) {
+            for (uint32_t x = 0; x < grid.width() && !found_intertidal; ++x) {
+                const float wx = (static_cast<float>(x) + 0.5f) * grid.cell_width();
+                const float wy = (static_cast<float>(y) + 0.5f) * grid.cell_height();
+                const float h = grid.sample_height(wx, wy);
+                if (h > base_sea + 0.3f && h < base_sea + 2.7f) {
+                    found_intertidal = true;
+                    // Flooded at high tide!
+                    CC_CHECK(grid.sample_effective_water_depth(wx, wy) > 0.0f);
+                    // Dry at mean tide and low tide!
+                    CC_CHECK(grid.sample_water_depth(wx, wy) < 0.0f);
+                    grid.update_cycle_only(300ULL);
+                    CC_CHECK_NEAR(grid.effective_sea_level_z(), base_sea - 3.0f, 1e-3f);
+                    CC_CHECK(grid.sample_effective_water_depth(wx, wy) < -3.0f);
+                }
+            }
+        }
+        CC_CHECK(found_intertidal);
+
+        // Full period wraps back to base sea level.
+        grid.update_cycle_only(400ULL);
+        CC_CHECK_NEAR(grid.effective_sea_level_z(), base_sea, 1e-3f);
+
+        // Dry world guard: sea_level == 0 must NEVER flood even when tide_amplitude > 0.
+        cc::WorldConfig dry_cfg = cfg;
+        dry_cfg.sea_level = 0.0f;
+        dry_cfg.terrain_height_scale = 2.0f;
+        dry_cfg.tide_amplitude = 5.0f;
+        CC_CHECK(!dry_cfg.validate().has_value());
+        cc::FieldGrid dry_grid;
+        dry_grid.init(dry_cfg);
+        dry_grid.update_cycle_only(100ULL);
+        CC_CHECK_NEAR(dry_grid.effective_sea_level_z(), 0.0f, 1e-6f);
+        CC_CHECK_NEAR(dry_grid.cycle_state().tide_offset_z, 0.0f, 1e-6f);
+    }
+
+    // 2. Canopy & Rock Ledge Shelter Cover (`sample_shelter`).
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.map_preset = cc::MapPreset::RiverDelta;
+        cfg.seed = 314159ULL;
+        cfg.sea_level = 0.35f;
+        cfg.terrain_height_scale = 80.0f;
+
+        cc::FieldGrid grid;
+        grid.init(cfg);
+
+        float max_forest_shelter = 0.0f;
+        float min_deep_sea_shelter = 1.0f;
+        bool found_forest = false;
+        bool found_deep_sea = false;
+        for (uint32_t y = 0; y < grid.height(); ++y) {
+            for (uint32_t x = 0; x < grid.width(); ++x) {
+                const size_t idx = static_cast<size_t>(y) * grid.width() + x;
+                const float wx = (static_cast<float>(x) + 0.5f) * grid.cell_width();
+                const float wy = (static_cast<float>(y) + 0.5f) * grid.cell_height();
+                const float sh = grid.sample_shelter(wx, wy);
+                CC_CHECK(std::isfinite(sh) && sh >= 0.0f && sh <= 1.0f);
+                const auto b = static_cast<cc::BiomeType>(grid.biome()[idx]);
+                if (b == cc::BiomeType::Forest) {
+                    found_forest = true;
+                    max_forest_shelter = std::max(max_forest_shelter, sh);
+                } else if (b == cc::BiomeType::DeepSea && grid.rock_mask()[idx] == 0U) {
+                    found_deep_sea = true;
+                    min_deep_sea_shelter = std::min(min_deep_sea_shelter, sh);
+                }
+            }
+        }
+        CC_CHECK(found_forest);
+        CC_CHECK(found_deep_sea);
+        CC_CHECK(max_forest_shelter >= 0.45f);
+        CC_CHECK(min_deep_sea_shelter <= 0.15f);
+
+        // Sculpt a sheer rock/cliff wall on a flat dry arena and verify adjacent rock-ledge shelter rises.
+        cc::WorldConfig flat{};
+        flat.world_width = 256.0f;
+        flat.world_height = 256.0f;
+        flat.grid_width = 16;
+        flat.grid_height = 16;
+        flat.topology = cc::Topology::Bounded;
+        flat.sea_level = 0.0f;
+        flat.terrain_height_scale = 80.0f;
+        flat.erosion_droplets = 0;
+        flat.rock_threshold = 2.0f;
+        flat.initial_plant_biomass = 0.0f;
+        cc::FieldGrid fgrid;
+        fgrid.init(flat);
+
+        const float open_sh = fgrid.sample_shelter(120.0f, 120.0f);
+        // Raise a steep cliff peak immediately adjacent to (120, 120).
+        fgrid.apply_terrain_sculpt_brush(136.0f, 120.0f, 12.0f, 70.0f);
+        const float cliff_sh = fgrid.sample_shelter(120.0f, 120.0f);
+        CC_CHECK(cliff_sh > open_sh + 0.10f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1143,5 +1278,6 @@ int main() {
     CC_RUN_TEST(test_live_terrain_sculpt_brush);
     CC_RUN_TEST(test_cycles_open_ocean_curl_and_pheromones);
     CC_RUN_TEST(test_anisotropic_grid_rivers_and_moisture);
+    CC_RUN_TEST(test_milestone_c_tides_and_shelter_cover);
     return cc_test::summary("test_field_grid");
 }

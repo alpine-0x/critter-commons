@@ -110,7 +110,7 @@ void MicroFaunaPool::seed_initial(const FieldGrid& fields, const WorldConfig& co
         return;
     }
 
-    const float sea_z = fields.sea_level_z();
+    const float sea_z = fields.effective_sea_level_z();
     const float margin = std::min(12.0f, 0.05f * std::min(config.world_width, config.world_height));
     const float x_lo = margin;
     const float x_hi = std::max(x_lo + 1.0f, config.world_width - margin);
@@ -300,7 +300,7 @@ void MicroFaunaPool::phase1_parallel_compute(
     if (count_ == 0U || !config.enable_micro_fauna) {
         return;
     }
-    const float sea_z = fields.sea_level_z();
+    const float sea_z = fields.effective_sea_level_z();
     const float dt = config.dt;
     const float sun = fields.cycle_state().global_sunlight;
     const float cw = fields.cell_width();
@@ -595,7 +595,7 @@ void MicroFaunaPool::phase2_commit(
     }
 
     const float dt = config.dt;
-    const float sea_z = fields.sea_level_z();
+    const float sea_z = fields.effective_sea_level_z();
     const float max_world_z = std::max(sea_z, fields.terrain_height_scale()) +
                               std::max(64.0f, 0.75f * fields.terrain_height_scale());
     const float margin = 2.0f;
@@ -681,16 +681,21 @@ void MicroFaunaPool::phase2_commit(
                         nz = final_terr + 0.6f;
                     }
                 } else {
-                    if (wd < 1.5f) {
+                    const float safe_sea_z = std::min(sea_z, fields.sea_level_z());
+                    const float plankton_ceil = safe_sea_z - 0.8f;
+                    const float safe_wd = safe_sea_z - final_terr;
+                    if (safe_wd < 1.7f) {
                         nx = x[i];
                         ny = y[i];
                         vx[i] = -vx[i];
                         vy[i] = -vy[i];
                         yaw[i] = wrap_angle(yaw[i] + kPi * 0.7f);
                         const float cur_terr = fields.sample_height(nx, ny);
-                        nz = std::clamp(z[i], cur_terr + 0.8f, std::max(cur_terr + 1.0f, sea_z - 0.8f));
+                        const float lo_z = std::min(cur_terr + 0.8f, plankton_ceil);
+                        nz = std::clamp(z[i], lo_z, plankton_ceil);
                     } else {
-                        nz = std::clamp(nz, final_terr + 0.8f, std::max(final_terr + 1.0f, sea_z - 0.8f));
+                        const float lo_z = std::min(final_terr + 0.8f, plankton_ceil);
+                        nz = std::clamp(nz, lo_z, plankton_ceil);
                     }
                 }
 
@@ -865,17 +870,22 @@ void MicroFaunaPool::phase2_commit(
                 nz = final_terr + 0.6f;
             }
         } else {
-            // Zooplankton must remain underwater
-            if (wd < 1.5f) {
+            // Zooplankton must remain underwater below both live tidal surface and mean sea level.
+            const float safe_sea_z = std::min(sea_z, fields.sea_level_z());
+            const float plankton_ceil = safe_sea_z - 0.8f;
+            const float safe_wd = safe_sea_z - final_terr;
+            if (safe_wd < 1.7f) {
                 nx = x[i];
                 ny = y[i];
                 vx[i] = -vx[i];
                 vy[i] = -vy[i];
                 yaw[i] = wrap_angle(yaw[i] + kPi * 0.7f);
                 const float cur_terr = fields.sample_height(nx, ny);
-                nz = std::clamp(z[i], cur_terr + 0.8f, std::max(cur_terr + 1.0f, sea_z - 0.8f));
+                const float lo_z = std::min(cur_terr + 0.8f, plankton_ceil);
+                nz = std::clamp(z[i], lo_z, plankton_ceil);
             } else {
-                nz = std::clamp(nz, final_terr + 0.8f, std::max(final_terr + 1.0f, sea_z - 0.8f));
+                const float lo_z = std::min(final_terr + 0.8f, plankton_ceil);
+                nz = std::clamp(nz, lo_z, plankton_ceil);
             }
         }
 

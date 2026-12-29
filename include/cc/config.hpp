@@ -153,6 +153,14 @@ struct WorldConfig {
     uint32_t initial_micro_fauna = 900;           // Initial micro-fauna seeded across air/land/water
     float micro_eat_energy_scale = 22.0f;         // ATP energy gained per unit micro-fauna biomass eaten
 
+    // Milestone C: Interactive world objects (carcasses, eggs, food caches), tides & shelter cover
+    bool enable_world_objects = true;             // Interactive carcasses, eggs/nests & food caches
+    uint32_t max_world_objects = 2048;            // Pre-allocated WorldObjectPool capacity
+    float carcass_decay_rate = 0.045f;            // Fraction/sec carcass decays into detritus/nutrient
+    uint32_t egg_incubation_ticks = 120;          // Base ticks for an egg to hatch at optimal warmth
+    float tide_amplitude = 2.2f;                  // Intertidal sea-level oscillation amplitude (world Z)
+    uint64_t tide_period_ticks = 3600;            // Ticks per full sinusoidal tidal cycle (60s at 60Hz)
+
     [[nodiscard]] std::optional<std::string> validate() const {
         auto is_pos = [](float v) noexcept { return std::isfinite(v) && v > 0.0f; };
         auto is_nonneg = [](float v) noexcept { return std::isfinite(v) && v >= 0.0f; };
@@ -287,6 +295,13 @@ struct WorldConfig {
             max_micro_fauna > 524288U ||
             initial_micro_fauna > max_micro_fauna) {
             return "aerodynamics and micro-fauna parameters must be finite and valid";
+        }
+        if (max_world_objects > 16384U ||
+            !is_nonneg(carcass_decay_rate) ||
+            egg_incubation_ticks == 0U ||
+            !is_nonneg(tide_amplitude) || tide_amplitude > 200.0f ||
+            tide_period_ticks == 0ULL) {
+            return "world objects and tidal cycle parameters must be finite and valid";
         }
         return std::nullopt;
     }

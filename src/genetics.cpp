@@ -349,6 +349,7 @@ void hash_genome(const Genome& genome, StateHasher& hasher) noexcept {
     hasher.mix_u8(t.pattern_type);
     hasher.mix_f32(t.pattern_scale);
     hasher.mix_f32(t.pattern_contrast);
+    hasher.mix_f32(t.oviparity);
 
     hash_brain(genome.brain, hasher);
 }
@@ -637,6 +638,7 @@ uint32_t mutate_traits(PhysiologyTraits& tr, Rng& rng, float rate) noexcept {
     perturb(tr.sexual_dimorphism, 0.07f);
     perturb(tr.pattern_scale, 0.08f);
     perturb(tr.pattern_contrast, 0.09f);
+    perturb(tr.oviparity, 0.07f);
     if (rng.chance(std::min(0.65f, r * 0.55f))) {
         tr.pattern_type = static_cast<uint8_t>(rng.range_u32(kSkinPatternTypeCount));
         ++mutations;
@@ -942,6 +944,7 @@ PhysiologyTraits crossover_traits(const PhysiologyTraits& a, const PhysiologyTra
     c.pattern_type = rng.chance(0.5f) ? sa.pattern_type : sb.pattern_type;
     c.pattern_scale = mix(sa.pattern_scale, sb.pattern_scale);
     c.pattern_contrast = mix(sa.pattern_contrast, sb.pattern_contrast);
+    c.oviparity = mix(sa.oviparity, sb.oviparity);
     return sanitize_traits(c);
 }
 
@@ -1157,6 +1160,7 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
     const float d_pat = (a.pattern_type != b.pattern_type ? 0.55f : 0.0f) +
                         0.25f * std::abs(a.pattern_contrast - b.pattern_contrast) +
                         0.20f * std::abs(a.pattern_scale - b.pattern_scale);
+    const float d_ovi = std::abs(a.oviparity - b.oviparity);
 
     const float weighted =
         0.16f * d_diet +
@@ -1173,6 +1177,7 @@ float compute_traits_distance(const PhysiologyTraits& a, const PhysiologyTraits&
         0.04f * d_dom +
         0.03f * d_care +
         0.03f * d_pack +
+        0.02f * d_ovi +
         0.03f * d_dim +
         0.03f * d_pat;
     return std::clamp(weighted, 0.0f, 1.5f);

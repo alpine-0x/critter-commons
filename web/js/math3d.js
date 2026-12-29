@@ -315,7 +315,7 @@ export function raycastHeightfield(rayOrigin, rayDir, world, fields) {
   const wh = world.worldHeight;
   const maxZ = world.terrainHeightScale * 1.05;
   const minZ = -10.0;
-  const seaZ = world.seaLevel * world.terrainHeightScale;
+  const seaZ = Number.isFinite(world.seaZ) ? world.seaZ : (world.seaLevel * world.terrainHeightScale);
 
   // Clip ray interval to Z slab [minZ, maxZ] and, for bounded worlds, XY world box [0, ww] x [0, wh]
   const maxRayDist = Math.max(8000.0, Math.hypot(ww, wh) * 2.5 + maxZ * 2.0);

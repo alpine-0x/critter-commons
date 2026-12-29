@@ -345,6 +345,7 @@ void write_traits(BinaryWriter& w, const PhysiologyTraits& t) {
     w.write_u8(t.pattern_type);
     w.write_f32(t.pattern_scale);
     w.write_f32(t.pattern_contrast);
+    w.write_f32(t.oviparity);
 }
 
 bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
@@ -369,7 +370,8 @@ bool read_traits(BinaryReader& r, PhysiologyTraits& t) {
            r.read_finite_f32(t.sexual_dimorphism) &&
            r.read_u8(t.pattern_type) && t.pattern_type < kSkinPatternTypeCount &&
            r.read_finite_f32(t.pattern_scale) &&
-           r.read_finite_f32(t.pattern_contrast);
+           r.read_finite_f32(t.pattern_contrast) &&
+           r.read_finite_f32(t.oviparity);
 }
 
 void write_brain(BinaryWriter& w, const BrainGenome& b) {
@@ -620,6 +622,13 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
     w.write_u32(c.max_micro_fauna);
     w.write_u32(c.initial_micro_fauna);
     w.write_f32(c.micro_eat_energy_scale);
+
+    w.write_bool(c.enable_world_objects);
+    w.write_u32(c.max_world_objects);
+    w.write_f32(c.carcass_decay_rate);
+    w.write_u32(c.egg_incubation_ticks);
+    w.write_f32(c.tide_amplitude);
+    w.write_u64(c.tide_period_ticks);
 }
 
 bool read_config(BinaryReader& r, WorldConfig& c) {
@@ -757,7 +766,13 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_bool(c.enable_micro_fauna) &&
         r.read_u32(c.max_micro_fauna) &&
         r.read_u32(c.initial_micro_fauna) &&
-        r.read_finite_f32(c.micro_eat_energy_scale);
+        r.read_finite_f32(c.micro_eat_energy_scale) &&
+        r.read_bool(c.enable_world_objects) &&
+        r.read_u32(c.max_world_objects) &&
+        r.read_finite_f32(c.carcass_decay_rate) &&
+        r.read_u32(c.egg_incubation_ticks) &&
+        r.read_finite_f32(c.tide_amplitude) &&
+        r.read_u64(c.tide_period_ticks);
     if (!ok) return false;
     if (c.max_entities > kMaxSerializedEntities) return false;
     return !c.validate().has_value();
@@ -923,7 +938,8 @@ bool validate_entity_traits(const PhysiologyTraits& t) noexcept {
            in_range(t.sexual_dimorphism, 0.0f, 1.0f) &&
            t.pattern_type < kSkinPatternTypeCount &&
            in_range(t.pattern_scale, 0.15f, 1.0f) &&
-           in_range(t.pattern_contrast, 0.0f, 1.0f);
+           in_range(t.pattern_contrast, 0.0f, 1.0f) &&
+           in_range(t.oviparity, 0.0f, 1.0f);
 }
 
 bool read_body_state(BinaryReader& r, BodyState& b, uint8_t bp_count) {
@@ -1026,6 +1042,10 @@ struct WorldPersistenceAccess {
         w.write_u64(sim.total_dominance_contests_);
         w.write_u64(sim.total_pack_kills_);
         w.write_u64(sim.total_parental_feeds_);
+        w.write_u64(sim.total_eggs_laid_);
+        w.write_u64(sim.total_eggs_hatched_);
+        w.write_u64(sim.total_eggs_eaten_);
+        w.write_u64(sim.total_carcasses_spawned_);
 
         // 3. EntityPool state (preserving exact generational handle tables & dense layout)
         const EntityPool& p = sim.pool_;
@@ -1132,6 +1152,8 @@ struct WorldPersistenceAccess {
             w.write_u16(p.vocal_cooldown[i]);
             w.write_u16(p.launch_cooldown[i]);
             w.write_u16(p.shock_cooldown[i]);
+            w.write_u32(p.carried_object_handle[i].slot);
+            w.write_u32(p.carried_object_handle[i].generation);
         }
 
         // 4. FieldGrid 3D state
@@ -1143,6 +1165,8 @@ struct WorldPersistenceAccess {
         w.write_f32(fg.cycle_.season_phase);
         w.write_f32(fg.cycle_.global_sunlight);
         w.write_f32(fg.cycle_.global_temp_offset);
+        w.write_f32(fg.cycle_.tide_phase);
+        w.write_f32(fg.cycle_.tide_offset_z);
 
         w.write_bytes(fg.rock_.data(), fg.rock_.size());
         w.write_bytes(fg.biome_.data(), fg.biome_.size());
@@ -1248,6 +1272,57 @@ struct WorldPersistenceAccess {
             w.write_u8(we.flags[i]);
         }
 
+        // 9. WorldObjectPool state (preserving exact generational handles & egg genomes)
+        const WorldObjectPool& wo = sim.world_objects_;
+        w.write_u32(wo.capacity_);
+        w.write_u32(wo.count_);
+        w.write_u64(wo.next_id_);
+        w.write_u32(wo.free_top_);
+        for (uint32_t i = 0; i < wo.count_; ++i) {
+            w.write_u32(wo.dense_to_slot_[i]);
+        }
+        for (uint32_t s = 0; s < wo.capacity_; ++s) {
+            w.write_u32(wo.slot_generation_[s]);
+        }
+        for (uint32_t f = 0; f < wo.free_top_; ++f) {
+            w.write_u32(wo.free_slots_[f]);
+        }
+        for (uint32_t i = 0; i < wo.count_; ++i) {
+            w.write_u64(wo.id[i]);
+            w.write_u8(wo.kind[i]);
+            w.write_f32(wo.x[i]);
+            w.write_f32(wo.y[i]);
+            w.write_f32(wo.z[i]);
+            w.write_f32(wo.vx[i]);
+            w.write_f32(wo.vy[i]);
+            w.write_f32(wo.vz[i]);
+            w.write_f32(wo.radius[i]);
+            w.write_f32(wo.biomass[i]);
+            w.write_f32(wo.energy[i]);
+            w.write_f32(wo.color_r[i]);
+            w.write_f32(wo.color_g[i]);
+            w.write_f32(wo.color_b[i]);
+            w.write_u32(wo.species_id[i]);
+            w.write_u32(wo.family_id[i]);
+            w.write_u32(wo.group_id[i]);
+            w.write_u32(wo.generation[i]);
+            w.write_u64(wo.parent_id[i]);
+            w.write_u32(wo.parent_handle[i].slot);
+            w.write_u32(wo.parent_handle[i].generation);
+            w.write_u32(wo.carrier_handle[i].slot);
+            w.write_u32(wo.carrier_handle[i].generation);
+            w.write_f32(wo.incubation_progress[i]);
+            w.write_u32(wo.age_ticks[i]);
+            w.write_u32(wo.max_age_ticks[i]);
+            w.write_u8(wo.birth_kind[i]);
+            w.write_u8(wo.sex[i]);
+            w.write_u32(wo.mutation_events[i]);
+            w.write_u8(wo.flags[i]);
+            if ((wo.flags[i] & kWorldObjectFlagHasGenome) != 0U) {
+                write_genome(w, wo.egg_genome[i]);
+            }
+        }
+
         return wrap_with_header(kWorldMagic, kWorldFormatVersion, w.buffer());
     }
 
@@ -1284,7 +1359,9 @@ struct WorldPersistenceAccess {
         // Pre-allocation payload size guard: reject crafted small payloads claiming huge capacity/grid
         // before allocating EntityPool, scratch buffers, or FieldGrid arrays.
         const uint64_t expected_grid_cells = static_cast<uint64_t>(cfg.grid_width) * static_cast<uint64_t>(cfg.grid_height);
-        const uint64_t min_slot_bytes = static_cast<uint64_t>(cfg.max_entities) * 8ULL; // slot_generation + (dense|free)
+        const uint64_t min_slot_bytes =
+            static_cast<uint64_t>(cfg.max_entities) * 8ULL +
+            static_cast<uint64_t>(cfg.max_world_objects) * 8ULL; // slot_generation + (dense|free)
         const uint64_t min_grid_bytes = expected_grid_cells * 78ULL; // 1B rock + 1B biome + 19 * 4B float layers
         if (static_cast<uint64_t>(r.remaining()) < min_slot_bytes + min_grid_bytes) {
             return fail("Payload too small for declared WorldConfig capacity/grid dimensions");
@@ -1306,7 +1383,11 @@ struct WorldPersistenceAccess {
             !r.read_u32(sim->next_group_id_) || sim->next_group_id_ == 0U ||
             !r.read_u64(sim->total_dominance_contests_) ||
             !r.read_u64(sim->total_pack_kills_) ||
-            !r.read_u64(sim->total_parental_feeds_)) {
+            !r.read_u64(sim->total_parental_feeds_) ||
+            !r.read_u64(sim->total_eggs_laid_) ||
+            !r.read_u64(sim->total_eggs_hatched_) ||
+            !r.read_u64(sim->total_eggs_eaten_) ||
+            !r.read_u64(sim->total_carcasses_spawned_)) {
             return fail("Truncated simulation counters in .ccworld");
         }
 
@@ -1483,7 +1564,7 @@ struct WorldPersistenceAccess {
             }
 
             uint8_t lt_raw = 0;
-            if (!r.read_u8(lt_raw) || lt_raw > 2U ||
+            if (!r.read_u8(lt_raw) || lt_raw > 3U ||
                 !r.read_u32(p.latch_target[i].slot) ||
                 !r.read_u32(p.latch_target[i].generation) ||
                 !r.read_u8(p.latch_local_cell[i]) || p.latch_local_cell[i] >= kMaxBodySegments ||
@@ -1534,7 +1615,9 @@ struct WorldPersistenceAccess {
                 !r.read_finite_f32(p.web_anchor_z[i]) ||
                 !r.read_u16(p.vocal_cooldown[i]) ||
                 !r.read_u16(p.launch_cooldown[i]) ||
-                !r.read_u16(p.shock_cooldown[i])) {
+                !r.read_u16(p.shock_cooldown[i]) ||
+                !r.read_u32(p.carried_object_handle[i].slot) ||
+                !r.read_u32(p.carried_object_handle[i].generation)) {
                 return fail("Invalid entity effect status/cooldown state in .ccworld");
             }
             p.sex[i] = static_cast<BiologicalSex>(sex_raw);
@@ -1584,7 +1667,9 @@ struct WorldPersistenceAccess {
         if (!r.read_finite_f32(fg.cycle_.day_phase) ||
             !r.read_finite_f32(fg.cycle_.season_phase) ||
             !r.read_finite_f32(fg.cycle_.global_sunlight) ||
-            !r.read_finite_f32(fg.cycle_.global_temp_offset)) {
+            !r.read_finite_f32(fg.cycle_.global_temp_offset) ||
+            !r.read_finite_f32(fg.cycle_.tide_phase) || fg.cycle_.tide_phase < 0.0f || fg.cycle_.tide_phase > 1.0f ||
+            !r.read_finite_f32(fg.cycle_.tide_offset_z)) {
             return fail("Invalid FieldGrid cycle state in .ccworld");
         }
 
@@ -1800,6 +1885,127 @@ struct WorldPersistenceAccess {
             }
         }
         we.rebuild_ink_index();
+
+        // 9. WorldObjectPool state
+        WorldObjectPool& wo = sim->world_objects_;
+        uint32_t wo_cap = 0U, wo_cnt = 0U, wo_free_top = 0U;
+        uint64_t wo_next_id = 1ULL;
+        if (!r.read_u32(wo_cap) || !r.read_u32(wo_cnt) || !r.read_u64(wo_next_id) || !r.read_u32(wo_free_top)) {
+            return fail("Truncated WorldObjectPool header in .ccworld");
+        }
+        if (wo_cap != cfg.max_world_objects || wo_cnt > wo_cap || wo_free_top > wo_cap ||
+            (wo_cnt + wo_free_top) != wo_cap) {
+            return fail("Corrupt WorldObjectPool capacity/count/free_top invariants in .ccworld");
+        }
+        wo.init(cfg);
+        wo.count_ = wo_cnt;
+        wo.next_id_ = wo_next_id;
+        wo.free_top_ = wo_free_top;
+
+        std::vector<uint8_t> wo_slot_seen(wo_cap, 0U);
+        std::fill(wo.slot_to_dense_.begin(), wo.slot_to_dense_.end(), WorldObjectHandle::kInvalidSlot);
+        std::fill(wo.dense_to_slot_.begin(), wo.dense_to_slot_.end(), WorldObjectHandle::kInvalidSlot);
+        for (uint32_t i = 0; i < wo_cnt; ++i) {
+            uint32_t slot = 0U;
+            if (!r.read_u32(slot) || slot >= wo_cap || wo_slot_seen[slot] != 0U) {
+                return fail("Corrupt WorldObjectPool dense_to_slot table in .ccworld");
+            }
+            wo_slot_seen[slot] = 1U;
+            wo.dense_to_slot_[i] = slot;
+            wo.slot_to_dense_[slot] = i;
+        }
+        for (uint32_t s = 0; s < wo_cap; ++s) {
+            if (!r.read_u32(wo.slot_generation_[s]) || wo.slot_generation_[s] == 0U) {
+                return fail("Corrupt WorldObjectPool slot_generation table in .ccworld");
+            }
+        }
+        for (uint32_t f = 0; f < wo_free_top; ++f) {
+            uint32_t slot = 0U;
+            if (!r.read_u32(slot) || slot >= wo_cap || wo_slot_seen[slot] != 0U) {
+                return fail("Corrupt WorldObjectPool free_slots table in .ccworld");
+            }
+            wo_slot_seen[slot] = 1U;
+            wo.free_slots_[f] = slot;
+        }
+        std::vector<uint64_t> seen_wo_ids;
+        seen_wo_ids.reserve(wo_cnt);
+        for (uint32_t i = 0; i < wo_cnt; ++i) {
+            if (!r.read_u64(wo.id[i]) || wo.id[i] == 0ULL || wo.id[i] >= wo.next_id_ ||
+                !r.read_u8(wo.kind[i]) || wo.kind[i] >= kObjectKindCount ||
+                !r.read_finite_f32(wo.x[i]) || wo.x[i] < 0.0f || wo.x[i] > cfg.world_width ||
+                !r.read_finite_f32(wo.y[i]) || wo.y[i] < 0.0f || wo.y[i] > cfg.world_height ||
+                !r.read_finite_f32(wo.z[i]) || std::abs(wo.z[i]) > 1e6f ||
+                !r.read_finite_f32(wo.vx[i]) ||
+                !r.read_finite_f32(wo.vy[i]) ||
+                !r.read_finite_f32(wo.vz[i]) ||
+                !r.read_finite_f32(wo.radius[i]) || wo.radius[i] <= 0.0f || wo.radius[i] > 64.0f ||
+                !r.read_finite_f32(wo.biomass[i]) || wo.biomass[i] < 0.0f ||
+                !r.read_finite_f32(wo.energy[i]) || wo.energy[i] < 0.0f ||
+                !r.read_finite_f32(wo.color_r[i]) || wo.color_r[i] < 0.0f || wo.color_r[i] > 1.0f ||
+                !r.read_finite_f32(wo.color_g[i]) || wo.color_g[i] < 0.0f || wo.color_g[i] > 1.0f ||
+                !r.read_finite_f32(wo.color_b[i]) || wo.color_b[i] < 0.0f || wo.color_b[i] > 1.0f ||
+                !r.read_u32(wo.species_id[i]) ||
+                !r.read_u32(wo.family_id[i]) ||
+                !r.read_u32(wo.group_id[i]) ||
+                !r.read_u32(wo.generation[i]) ||
+                !r.read_u64(wo.parent_id[i]) ||
+                !r.read_u32(wo.parent_handle[i].slot) ||
+                !r.read_u32(wo.parent_handle[i].generation) ||
+                !r.read_u32(wo.carrier_handle[i].slot) ||
+                !r.read_u32(wo.carrier_handle[i].generation) ||
+                !r.read_finite_f32(wo.incubation_progress[i]) || wo.incubation_progress[i] < 0.0f ||
+                !r.read_u32(wo.age_ticks[i]) ||
+                !r.read_u32(wo.max_age_ticks[i]) || wo.max_age_ticks[i] == 0U ||
+                !r.read_u8(wo.birth_kind[i]) || wo.birth_kind[i] > 2U ||
+                !r.read_u8(wo.sex[i]) || wo.sex[i] >= static_cast<uint8_t>(BiologicalSex::Count) ||
+                !r.read_u32(wo.mutation_events[i]) ||
+                !r.read_u8(wo.flags[i]) || (wo.flags[i] & ~0x0FU) != 0U) {
+                return fail("Invalid WorldObject entry in .ccworld");
+            }
+            seen_wo_ids.push_back(wo.id[i]);
+            if (static_cast<ObjectKind>(wo.kind[i]) == ObjectKind::Egg &&
+                (wo.flags[i] & kWorldObjectFlagHasGenome) == 0U) {
+                return fail("Egg WorldObject missing genome flag in .ccworld");
+            }
+            if ((wo.flags[i] & kWorldObjectFlagHasGenome) != 0U) {
+                if (!read_genome(r, wo.egg_genome[i])) {
+                    return fail("Invalid Egg Genome in WorldObjectPool in .ccworld");
+                }
+            }
+        }
+        std::sort(seen_wo_ids.begin(), seen_wo_ids.end());
+        for (size_t i = 1; i < seen_wo_ids.size(); ++i) {
+            if (seen_wo_ids[i] == seen_wo_ids[i - 1]) {
+                return fail("Duplicate WorldObject ID in .ccworld");
+            }
+        }
+        // Cross-validate EntityPool <-> WorldObjectPool CarryObject handle bijections.
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (p.latch_type[i] == LatchType::CarryObject) {
+                const uint32_t od = wo.resolve_dense(p.carried_object_handle[i]);
+                if (p.latch_local_cell[i] >= p.blueprint[i].count ||
+                    od == WorldObjectHandle::kInvalidSlot ||
+                    (wo.flags[od] & kWorldObjectFlagCarried) == 0U ||
+                    wo.carrier_handle[od] != p.handle_at(i)) {
+                    return fail("Inconsistent CarryObject link on entity in .ccworld");
+                }
+            } else if (p.carried_object_handle[i].is_valid()) {
+                return fail("Dangling carried_object_handle on non-carrying entity in .ccworld");
+            }
+        }
+        for (uint32_t o = 0; o < wo_cnt; ++o) {
+            if ((wo.flags[o] & kWorldObjectFlagCarried) != 0U) {
+                const uint32_t cd = p.resolve_dense(wo.carrier_handle[o]);
+                if (cd == EntityHandle::kInvalidSlot ||
+                    p.latch_type[cd] != LatchType::CarryObject ||
+                    p.carried_object_handle[cd] != wo.handle_at(o)) {
+                    return fail("Inconsistent carried WorldObject carrier_handle in .ccworld");
+                }
+            } else if (wo.carrier_handle[o].is_valid()) {
+                return fail("Dangling carrier_handle on uncarried WorldObject in .ccworld");
+            }
+        }
+        wo.rebuild_spatial_grid(cfg);
 
         if (r.remaining() != 0U) {
             return fail("Unexpected trailing bytes in .ccworld payload");

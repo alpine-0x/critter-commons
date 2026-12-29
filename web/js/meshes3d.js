@@ -910,3 +910,158 @@ export function createEffectRingMesh(majorSegs = 24, minorSegs = 6) {
   }
   return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
 }
+
+
+// ============================================================================
+// Milestone C Interactive World Object Meshes (Egg, Carcass, FoodCache)
+// ============================================================================
+
+/**
+ * Smooth asymmetrical ovoid Egg mesh (unit radius ~1, slightly tapered toward +Z top).
+ */
+export function createEggMesh(lonSegs = 12, latSegs = 8) {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= latSegs; ++i) {
+    const v = i / latSegs;
+    const phi = v * Math.PI; // 0 = top (+Z), pi = bottom (-Z)
+    const sinP = Math.sin(phi);
+    const cosP = Math.cos(phi);
+    // Taper gently toward the top pole for an organic avian/reptilian egg profile
+    const taper = 1.0 - 0.22 * cosP;
+    const r = sinP * taper * 0.86;
+    const z = cosP * 1.18;
+    for (let j = 0; j <= lonSegs; ++j) {
+      const u = j / lonSegs;
+      const th = u * Math.PI * 2.0;
+      positions.push(Math.cos(th) * r, Math.sin(th) * r, z);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = lonSegs + 1;
+  for (let i = 0; i < latSegs; ++i) {
+    for (let j = 0; j < lonSegs; ++j) {
+      const a = i * stride + j;
+      const b = a + stride;
+      const c = b + 1;
+      const d = a + 1;
+      if (i > 0) indices.push(a, b, d);
+      if (i < latSegs - 1) indices.push(b, c, d);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, latSegs, lonSegs);
+  for (let j = 0; j <= lonSegs; ++j) {
+    const pTop = j * 3;
+    normArr[pTop] = 0; normArr[pTop + 1] = 0; normArr[pTop + 2] = 1;
+    const pBot = (latSegs * stride + j) * 3;
+    normArr[pBot] = 0; normArr[pBot + 1] = 0; normArr[pBot + 2] = -1;
+  }
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+/**
+ * Organic slumped Carcass mesh (elongated ribbed dome resting flat on terrain/seabed).
+ */
+export function createCarcassMesh(lonSegs = 12, latSegs = 7) {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= latSegs; ++i) {
+    const v = i / latSegs;
+    const phi = v * Math.PI;
+    const sinP = Math.sin(phi);
+    const cosP = Math.cos(phi);
+    for (let j = 0; j <= lonSegs; ++j) {
+      const u = j / lonSegs;
+      const th = u * Math.PI * 2.0;
+      const rib = 1.0 + 0.11 * Math.sin(th * 4.0) * sinP;
+      const x = Math.cos(th) * sinP * 1.28 * rib;
+      const y = Math.sin(th) * sinP * 0.88 * rib;
+      const z = (cosP >= 0.0 ? cosP * 0.68 : cosP * 0.30);
+      positions.push(x, y, z);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = lonSegs + 1;
+  for (let i = 0; i < latSegs; ++i) {
+    for (let j = 0; j < lonSegs; ++j) {
+      const a = i * stride + j;
+      const b = a + stride;
+      const c = b + 1;
+      const d = a + 1;
+      if (i > 0) indices.push(a, b, d);
+      if (i < latSegs - 1) indices.push(b, c, d);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, latSegs, lonSegs);
+  for (let j = 0; j <= lonSegs; ++j) {
+    const pTop = j * 3;
+    normArr[pTop] = 0; normArr[pTop + 1] = 0; normArr[pTop + 2] = 1;
+    const pBot = (latSegs * stride + j) * 3;
+    normArr[pBot] = 0; normArr[pBot + 1] = 0; normArr[pBot + 2] = -1;
+  }
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
+}
+
+/**
+ * Clustered Nest / FoodCache mound mesh (bumpy organic cache pile).
+ */
+export function createFoodCacheMesh(lonSegs = 10, latSegs = 6) {
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= latSegs; ++i) {
+    const v = i / latSegs;
+    const phi = v * Math.PI;
+    const sinP = Math.sin(phi);
+    const cosP = Math.cos(phi);
+    for (let j = 0; j <= lonSegs; ++j) {
+      const u = j / lonSegs;
+      const th = u * Math.PI * 2.0;
+      const clump = 1.0 + 0.18 * Math.cos(th * 3.0 + phi * 2.0) * sinP;
+      const x = Math.cos(th) * sinP * 1.12 * clump;
+      const y = Math.sin(th) * sinP * 1.12 * clump;
+      const z = (cosP >= 0.0 ? cosP * 0.72 : cosP * 0.25) * clump;
+      positions.push(x, y, z);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = lonSegs + 1;
+  for (let i = 0; i < latSegs; ++i) {
+    for (let j = 0; j < lonSegs; ++j) {
+      const a = i * stride + j;
+      const b = a + stride;
+      const c = b + 1;
+      const d = a + 1;
+      if (i > 0) indices.push(a, b, d);
+      if (i < latSegs - 1) indices.push(b, c, d);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  const normArr = computeSmoothNormals(posArr, idxArr);
+  weldGridSeamNormals(normArr, latSegs, lonSegs);
+  for (let j = 0; j <= lonSegs; ++j) {
+    const pTop = j * 3;
+    normArr[pTop] = 0; normArr[pTop + 1] = 0; normArr[pTop + 2] = 1;
+    const pBot = (latSegs * stride + j) * 3;
+    normArr[pBot] = 0; normArr[pBot + 1] = 0; normArr[pBot + 2] = -1;
+  }
+  return { positions: posArr, normals: normArr, uvs: new Float32Array(uvs), indices: idxArr };
+}

@@ -223,6 +223,7 @@ public:
     std::vector<MultiVisionReading> vision;
     std::vector<LatchType> latch_type;
     std::vector<EntityHandle> latch_target;
+    std::vector<WorldObjectHandle> carried_object_handle;
     std::vector<uint8_t> latch_local_cell;
     std::vector<uint8_t> latch_host_cell;
     std::vector<float> latch_anchor_x;
@@ -293,6 +294,7 @@ public:
     std::vector<float> sensed_sound_ang;
     std::vector<float> sensed_sound_pitch;
     std::vector<float> sensed_sound_is_kin;
+    std::vector<float> sensed_shelter;
 
 private:
     friend struct WorldPersistenceAccess;

@@ -24,12 +24,15 @@ import {
 } from './math3d.js';
 import {
   createArmorPlateMesh,
+  createCarcassMesh,
   createCrestFrillMesh,
   createEarFinMesh,
   createEffectRingMesh,
+  createEggMesh,
   createElectrogenMesh,
   createEyeMesh,
   createFinFrondMesh,
+  createFoodCacheMesh,
   createKelpMesh,
   createMicroSwarmMesh,
   createMouthJawMesh,
@@ -45,7 +48,7 @@ import {
   createTreeMesh,
   createWingMesh,
 } from './meshes3d.js';
-import { FIELD_LAYER, WORLD_EFFECT_KIND } from './protocol.js';
+import { FIELD_LAYER, WORLD_EFFECT_KIND, WORLD_OBJECT_KIND } from './protocol.js';
 
 const QUALITY_PRESETS = {
   high:     { dprCap: 2.0, floraDensity: 1.00, waterGrid: 96, waterDetail: 1.0, showJoints: true,  showShadows: true,  floraDist: 2600 },
@@ -1162,6 +1165,125 @@ void main() {
 }
 `;
 
+// Interactive World Objects Shader (Carcasses, softly pulsing Eggs with incubation glow, Nest/FoodCache mounds)
+const WORLD_OBJ_VS = `#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 3) in vec4 a_objPosRad;   // xyz = world pos, w = radius
+layout(location = 4) in vec4 a_objColMeta;  // rgb = tint, w = (kind*8 + flags) + progress [0..0.99]
+
+uniform mat4 u_viewProj;
+uniform float u_time;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+out vec3 v_color;
+out float v_progress;
+flat out int v_kind;
+flat out int v_flags;
+
+void main() {
+  int packedMeta = int(floor(a_objColMeta.w));
+  int kind = packedMeta / 8;
+  int flags = packedMeta - kind * 8;
+  float prog = fract(a_objColMeta.w);
+
+  float yaw = ((flags & 1) != 0)
+    ? 0.0
+    : fract(a_objPosRad.x * 0.037 + a_objPosRad.y * 0.053) * 6.2831853;
+  float cy = cos(yaw), sy = sin(yaw);
+
+  float pulse = 1.0;
+  if (kind == 1) {
+    // Eggs pulse softly; faster and stronger as incubation nears hatching or when brooded!
+    float freq = 2.4 + prog * 4.5 + (((flags & 2) != 0) ? 1.5 : 0.0);
+    pulse = 1.0 + sin(u_time * freq + yaw) * (0.045 + 0.055 * prog);
+  }
+
+  vec3 lp = a_pos * (a_objPosRad.w * pulse);
+  vec3 wp = a_objPosRad.xyz + vec3(lp.x * cy - lp.y * sy, lp.x * sy + lp.y * cy, lp.z);
+  vec3 wn = normalize(vec3(a_normal.x * cy - a_normal.y * sy, a_normal.x * sy + a_normal.y * cy, a_normal.z));
+
+  v_worldPos = wp;
+  v_normal = wn;
+  v_color = a_objColMeta.rgb;
+  v_progress = prog;
+  v_kind = kind;
+  v_flags = flags;
+  gl_Position = u_viewProj * vec4(wp, 1.0);
+}
+`;
+
+const WORLD_OBJ_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec3 v_worldPos;
+in vec3 v_normal;
+in vec3 v_color;
+in float v_progress;
+flat in int v_kind;
+flat in int v_flags;
+
+uniform vec3 u_camPos;
+uniform vec3 u_sunDir;
+uniform vec3 u_sunColor;
+uniform vec3 u_skyColor;
+uniform vec3 u_horizonColor;
+uniform float u_seaZ;
+uniform float u_time;
+uniform vec2 u_fogStartEnd;
+
+out vec4 outColor;
+
+void main() {
+  vec3 N = normalize(v_normal);
+  vec3 V = normalize(u_camPos - v_worldPos);
+  float ndl = clamp((dot(N, u_sunDir) + 0.30) / 1.30, 0.0, 1.0);
+  float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 1e-4), 2.5);
+  vec3 hemi = mix(vec3(0.18, 0.20, 0.22), u_skyColor * 0.90, N.z * 0.5 + 0.5);
+
+  vec3 base = v_color;
+  vec3 emissive = vec3(0.0);
+
+  if (v_kind == 0) {
+    // Carcass: desaturated organic meat/bone tone fading darker as it decays
+    float fresh = clamp(v_progress, 0.15, 1.0);
+    base = mix(vec3(0.28, 0.23, 0.19), base, 0.45 + 0.55 * fresh);
+  } else if (v_kind == 1) {
+    // Egg: pearlescent shell tinted by species + warm golden incubation glow & brooding rim
+    float spec = pow(max(dot(reflect(-u_sunDir, N), V), 1e-4), 24.0);
+    base += vec3(0.25) * spec;
+    float pulse = 0.55 + 0.45 * sin(u_time * (3.0 + v_progress * 5.0));
+    float broodBoost = ((v_flags & 2) != 0) ? 0.38 : 0.0;
+    vec3 glowCol = mix(vec3(1.0, 0.78, 0.32), vec3(1.0, 0.94, 0.65), v_progress);
+    emissive = glowCol * ((0.15 + 0.55 * v_progress) * pulse + broodBoost * (0.4 + 0.6 * fresnel));
+  } else {
+    // FoodCache: warm mottled nest mound
+    float spot = 0.85 + 0.15 * sin(v_worldPos.x * 1.9 + v_worldPos.y * 2.1);
+    base *= spot;
+  }
+
+  vec3 lit = base * (hemi + u_sunColor * (ndl * 0.95)) + emissive;
+
+  if (v_worldPos.z < u_seaZ) {
+    float sub = u_seaZ - v_worldPos.z;
+    float absT = 1.0 - exp(-sub * 0.020);
+    lit = mix(lit, vec3(0.04, 0.19, 0.28), absT * 0.45);
+  }
+
+  float camDist = length(v_worldPos - u_camPos);
+  float fogT = clamp((camDist - u_fogStartEnd.x) / max(u_fogStartEnd.y - u_fogStartEnd.x, 1.0), 0.0, 1.0);
+  lit = mix(lit, u_horizonColor, fogT * fogT);
+  outColor = vec4(lit, 1.0);
+}
+`;
+
 // ============================================================================
 // WebGL2 Helpers
 // ============================================================================
@@ -1416,6 +1538,7 @@ export class WorldRenderer {
     this.microProg = linkProgram(gl, MICRO_VS, MICRO_FS);
     this.macroProg = linkProgram(gl, MACRO_VS, MACRO_FS);
     this.effectProg = linkProgram(gl, EFFECT_VS, EFFECT_FS);
+    this.worldObjProg = linkProgram(gl, WORLD_OBJ_VS, WORLD_OBJ_FS);
 
     this.uTerrain = this._getUniforms(this.terrainProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
@@ -1445,6 +1568,10 @@ export class WorldRenderer {
     this.uEffect = this._getUniforms(this.effectProg, [
       'u_viewProj', 'u_camPos', 'u_horizonColor', 'u_time', 'u_fogStartEnd',
     ]);
+    this.uWorldObj = this._getUniforms(this.worldObjProg, [
+      'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
+      'u_seaZ', 'u_time', 'u_fogStartEnd',
+    ]);
 
     const creatureAttribs = [
       { loc: 3, size: 4, offset: 0 },
@@ -1472,6 +1599,18 @@ export class WorldRenderer {
         { loc: 4, size: 4, offset: 4 },
       ]),
       effectRing:   createInstancedBucket(gl, createEffectRingMesh(24, 6), 512, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      objCarcass:   createInstancedBucket(gl, createCarcassMesh(),         512, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      objEgg:       createInstancedBucket(gl, createEggMesh(),             512, 8, [
+        { loc: 3, size: 4, offset: 0 },
+        { loc: 4, size: 4, offset: 4 },
+      ]),
+      objCache:     createInstancedBucket(gl, createFoodCacheMesh(),       512, 8, [
         { loc: 3, size: 4, offset: 0 },
         { loc: 4, size: 4, offset: 4 },
       ]),
@@ -1968,7 +2107,7 @@ export class WorldRenderer {
     const wh = world.worldHeight;
     const cw = ww / gw;
     const ch = wh / gh;
-    const seaZ = world.seaZ;
+    const seaZ = world.seaLevel * world.terrainHeightScale;
     const seed = world.seed | 0;
 
     // Sample biome cells with adaptive continental cap (~220x220 samples max) and partition into 256u chunks
@@ -2375,6 +2514,25 @@ export class WorldRenderer {
       gl.uniform2f(this.uMicro.u_fogStartEnd, fogStart, fogEnd);
       drawCalls += this._drawInstancedBucket(this.buckets.micro);
       gl.enable(gl.CULL_FACE);
+    }
+
+    // 3d. Interactive World Objects (Carcasses, Incubating Eggs, Food/Nest Caches)
+    this._populateWorldObjectBuckets(state);
+    if (this.buckets.objCarcass.count > 0 || this.buckets.objEgg.count > 0 || this.buckets.objCache.count > 0) {
+      gl.useProgram(this.worldObjProg);
+      gl.uniformMatrix4fv(this.uWorldObj.u_viewProj, false, this.viewProj);
+      gl.uniform3fv(this.uWorldObj.u_camPos, this.camera.eye);
+      gl.uniform3fv(this.uWorldObj.u_sunDir, sunDir);
+      gl.uniform3fv(this.uWorldObj.u_sunColor, sunColor);
+      gl.uniform3fv(this.uWorldObj.u_skyColor, skyColor);
+      gl.uniform3fv(this.uWorldObj.u_horizonColor, horizonColor);
+      gl.uniform1f(this.uWorldObj.u_seaZ, world.seaZ);
+      gl.uniform1f(this.uWorldObj.u_time, timeSec);
+      gl.uniform2f(this.uWorldObj.u_fogStartEnd, fogStart, fogEnd);
+
+      drawCalls += this._drawInstancedBucket(this.buckets.objCarcass);
+      drawCalls += this._drawInstancedBucket(this.buckets.objEgg);
+      drawCalls += this._drawInstancedBucket(this.buckets.objCache);
     }
 
     // ------------------------------------------------------------------------
@@ -2931,6 +3089,47 @@ export class WorldRenderer {
     }
   }
 
+  _populateWorldObjectBuckets(state) {
+    const gl = this.gl;
+    const bCarc = this.buckets.objCarcass;
+    const bEgg = this.buckets.objEgg;
+    const bCache = this.buckets.objCache;
+    bCarc.count = 0;
+    bEgg.count = 0;
+    bCache.count = 0;
+    const objs = state.worldObjects;
+    if (!objs || objs.length === 0) return;
+
+    const pushObj = (bucket, obj) => {
+      const idx = bucket.count;
+      if (idx >= bucket.capacity) ensureBucketCapacity(gl, bucket, idx + 128);
+      const o = idx * 8;
+      const d = bucket.data;
+      d[o]     = obj.x;
+      d[o + 1] = obj.y;
+      d[o + 2] = obj.z;
+      d[o + 3] = Math.max(1.0, obj.radius);
+      d[o + 4] = obj.r;
+      d[o + 5] = obj.g;
+      d[o + 6] = obj.b;
+      const meta = (obj.kind * 8 + (obj.flags & 7)) + clamp(obj.progress, 0.0, 0.99);
+      d[o + 7] = meta;
+      bucket.count = idx + 1;
+    };
+
+    for (let i = 0; i < objs.length; ++i) {
+      const obj = objs[i];
+      if (!this._inFrustum(obj.x, obj.y, obj.z, Math.max(obj.radius * 1.6, 5.0))) continue;
+      if (obj.kind === WORLD_OBJECT_KIND.CARCASS) {
+        pushObj(bCarc, obj);
+      } else if (obj.kind === WORLD_OBJECT_KIND.EGG) {
+        pushObj(bEgg, obj);
+      } else {
+        pushObj(bCache, obj);
+      }
+    }
+  }
+
   // ==========================================================================
   // 3D Projected HUD Overlay (Canvas2D HiDPI)
   // ==========================================================================
@@ -2991,14 +3190,16 @@ export class WorldRenderer {
       ctx.stroke();
     }
 
-    // 2. 3D Active Latch Tethers (Rock/Terrain Anchor & Host Parasite)
+    // 2. 3D Active Latch Tethers (Rock/Terrain Anchor, Host Parasite & Grip Object Carrying)
     if (state.latches && state.latches.length > 0) {
       for (const l of state.latches) {
         projectWorldToScreen(l.ax, l.ay, l.az, this.viewProj, w, h, p0);
         projectWorldToScreen(l.bx, l.by, l.bz, this.viewProj, w, h, p1);
         if (!p0.visible || !p1.visible) continue;
-        ctx.strokeStyle = l.type === 2 ? 'rgba(232, 121, 249, 0.88)' : 'rgba(251, 191, 36, 0.82)';
-        ctx.lineWidth = l.type === 2 ? 2.0 : 1.5;
+        ctx.strokeStyle = l.type === 2
+          ? 'rgba(232, 121, 249, 0.88)'
+          : (l.type === 3 ? 'rgba(245, 158, 11, 0.92)' : 'rgba(251, 191, 36, 0.82)');
+        ctx.lineWidth = l.type === 2 ? 2.0 : (l.type === 3 ? 2.2 : 1.5);
         ctx.beginPath();
         ctx.moveTo(p0.x, p0.y);
         ctx.lineTo(p1.x, p1.y);

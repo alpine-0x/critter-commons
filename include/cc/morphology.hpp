@@ -115,6 +115,7 @@ enum class LatchType : uint8_t {
     None = 0,
     Rock = 1,
     Host = 2,
+    CarryObject = 3,
 };
 
 enum class VisionTargetClass : uint8_t {
@@ -203,6 +204,7 @@ struct PhysiologyTraits {
     uint8_t pattern_type = 0;             // SkinPatternType [0..4]: Solid/Countershaded/WarningStripes/CamoSpots/BiolumBands
     float pattern_scale = 0.50f;          // [0.15, 1.0]: procedural skin pattern frequency/scale
     float pattern_contrast = 0.35f;       // [0, 1]: procedural skin pattern contrast & aposematic/camo salience
+    float oviparity = 0.25f;              // [0, 1]: < 0.50 live birth (viviparous), >= 0.50 lays incubated Egg (oviparous)
 };
 
 [[nodiscard]] constexpr uint8_t pack_skin_pattern_byte(const PhysiologyTraits& t) noexcept {

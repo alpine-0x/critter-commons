@@ -1178,6 +1178,673 @@ void test_milestone_b_world_effects_and_patterns_persistence() {
     }
 }
 
+void test_milestone_c_world_objects_carrying_and_tides_persistence() {
+    // 1. .ccgenome round-trip preserves PhysiologyTraits::oviparity exact float value.
+    {
+        cc::GenomeFileData gd{};
+        gd.species_id = 77U;
+        gd.generation = 4U;
+        gd.name = "OviparousScavenger";
+        gd.genome.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        gd.genome.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        gd.genome.traits.oviparity = 0.8765f;
+        gd.genome.brain = cc::make_archetype_brain(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+
+        const auto bytes = cc::serialize_genome(gd);
+        cc::GenomeFileData out{};
+        std::string err;
+        CC_CHECK(cc::deserialize_genome(bytes.data(), bytes.size(), out, &err));
+        CC_CHECK_NEAR(out.genome.traits.oviparity, 0.8765f, 1e-6f);
+    }
+
+    // 2. Full .ccworld round-trip with Carcass, incubating Egg (with Genome), FoodCache,
+    //    active LatchType::CarryObject carrier, and non-zero tidal phase -> exact bitwise continuation!
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.map_preset = cc::MapPreset::Archipelago;
+        cfg.seed = 20261229ULL;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.max_entities = 64;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.max_world_objects = 128;
+        cfg.sea_level = 0.40f;
+        cfg.terrain_height_scale = 80.0f;
+        cfg.tide_amplitude = 2.4f;
+        cfg.tide_period_ticks = 240ULL;
+        cfg.egg_incubation_ticks = 120U;
+        cfg.carcass_decay_rate = 0.10f;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation sim(cfg);
+
+        // Find a dry interior coastal point so entities sit on passable land.
+        float lx = 256.0f, ly = 256.0f;
+        for (uint32_t y = 6; y + 6 < sim.fields().height(); ++y) {
+            for (uint32_t x = 6; x + 6 < sim.fields().width(); ++x) {
+                const float wx = (static_cast<float>(x) + 0.5f) * sim.fields().cell_width();
+                const float wy = (static_cast<float>(y) + 0.5f) * sim.fields().cell_height();
+                if (!sim.fields().is_rock_at(wx, wy) && sim.fields().sample_water_depth(wx, wy) < -5.0f) {
+                    lx = wx;
+                    ly = wy;
+                    break;
+                }
+            }
+        }
+        const float lz = sim.fields().sample_height(lx, ly) + 3.0f;
+
+        cc::EntitySpawnDesc carrier{};
+        carrier.x = lx;
+        carrier.y = ly;
+        carrier.z = lz;
+        carrier.yaw = 0.0f;
+        carrier.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        carrier.use_blueprint = true;
+        carrier.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        carrier.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        carrier.traits.oviparity = 0.88f;
+        carrier.initial_energy_ratio = 0.95f;
+        const cc::EntityHandle h_carrier = sim.spawn_entity(carrier);
+        CC_CHECK(h_carrier.is_valid());
+
+        // Spawn a Carcass right in front of carrier's Grip so it gets picked up!
+        cc::WorldObjectDesc carc{};
+        carc.kind = cc::ObjectKind::Carcass;
+        carc.x = lx + 4.0f;
+        carc.y = ly;
+        carc.z = lz;
+        carc.radius = 2.0f;
+        carc.biomass = 0.65f;
+        carc.energy = 50.0f;
+        carc.species_id = 1U;
+        carc.max_age_ticks = 3600U;
+        const cc::WorldObjectHandle h_carc = sim.world_objects_mut().spawn(carc, nullptr);
+        CC_CHECK(h_carc.is_valid());
+
+        // Spawn an Egg with full Genome nearby.
+        cc::WorldObjectDesc egg{};
+        egg.kind = cc::ObjectKind::Egg;
+        egg.x = lx - 12.0f;
+        egg.y = ly;
+        egg.z = sim.fields().sample_height(lx - 12.0f, ly) + 2.0f;
+        egg.radius = 1.8f;
+        egg.biomass = 0.30f;
+        egg.energy = 30.0f;
+        egg.species_id = sim.entities().species_id[0];
+        egg.family_id = sim.entities().family_id[0];
+        egg.parent_handle = h_carrier;
+        egg.max_age_ticks = 400U;
+        cc::Genome egg_g = sim.extract_genome(0U);
+        egg_g.traits.oviparity = 0.91f;
+        const cc::WorldObjectHandle h_egg = sim.world_objects_mut().spawn(egg, &egg_g);
+        CC_CHECK(h_egg.is_valid());
+
+        // Spawn a FoodCache nearby.
+        cc::WorldObjectDesc fc{};
+        fc.kind = cc::ObjectKind::FoodCache;
+        fc.x = lx;
+        fc.y = ly + 14.0f;
+        fc.z = sim.fields().sample_height(lx, ly + 14.0f) + 1.5f;
+        fc.radius = 1.8f;
+        fc.biomass = 0.40f;
+        fc.energy = 28.0f;
+        fc.species_id = sim.entities().species_id[0];
+        fc.max_age_ticks = 4800U;
+        const cc::WorldObjectHandle h_fc = sim.world_objects_mut().spawn(fc, nullptr);
+        CC_CHECK(h_fc.is_valid());
+
+        sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+
+        const uint32_t ci = sim.entities().resolve_dense(h_carrier);
+        sim.entities_mut().actuators[ci].carry = 0.95f;
+        sim.entities_mut().actuators[ci].gait_drive = 0.40f;
+
+        // Step 25 ticks -> carrier picks up Carcass, Egg incubates partially, Tide shifts strongly!
+        sim.step_n(25);
+        const uint32_t ci2 = sim.entities().resolve_dense(h_carrier);
+        CC_CHECK(sim.entities().latch_type[ci2] == cc::LatchType::CarryObject);
+        CC_CHECK(sim.entities().carried_object_handle[ci2] == h_carc);
+        CC_CHECK(std::abs(sim.fields().cycle_state().tide_offset_z) > 0.5f);
+        const uint32_t egg_d = sim.world_objects().resolve_dense(h_egg);
+        CC_CHECK(egg_d != cc::WorldObjectHandle::kInvalidSlot);
+        if (egg_d != cc::WorldObjectHandle::kInvalidSlot) {
+            CC_CHECK(sim.world_objects().incubation_progress[egg_d] > 0.15f);
+            CC_CHECK(sim.world_objects().incubation_progress[egg_d] < 1.0f);
+        }
+
+        const uint64_t hash_save = sim.compute_state_hash();
+        const auto bytes = cc::serialize_world(sim);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (loaded) {
+            CC_CHECK_EQ(loaded->compute_state_hash(), hash_save);
+            CC_CHECK_EQ(loaded->world_objects().count(), sim.world_objects().count());
+            CC_CHECK_NEAR(loaded->fields().effective_sea_level_z(), sim.fields().effective_sea_level_z(), 1e-6f);
+            CC_CHECK_NEAR(loaded->fields().cycle_state().tide_phase, sim.fields().cycle_state().tide_phase, 1e-6f);
+            CC_CHECK_NEAR(loaded->fields().cycle_state().tide_offset_z, sim.fields().cycle_state().tide_offset_z, 1e-6f);
+            const uint32_t lci = loaded->entities().resolve_dense(h_carrier);
+            CC_CHECK(loaded->entities().latch_type[lci] == cc::LatchType::CarryObject);
+            CC_CHECK(loaded->entities().carried_object_handle[lci] == h_carc);
+            const uint32_t legg_d = loaded->world_objects().resolve_dense(h_egg);
+            CC_CHECK(legg_d != cc::WorldObjectHandle::kInvalidSlot);
+            if (legg_d != cc::WorldObjectHandle::kInvalidSlot) {
+                CC_CHECK_NEAR(loaded->world_objects().egg_genome[legg_d].traits.oviparity, 0.91f, 1e-6f);
+            }
+
+            // Step BOTH 120 more ticks (across Egg hatching, Carcass decay & carrying, tidal rise & fall)!
+            sim.step_n(120);
+            loaded->step_n(120);
+            CC_CHECK(sim.compute_stats().total_eggs_hatched >= 1ULL);
+            CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+        }
+
+        // 3. Adversarial Section 9 (.ccworld WorldObjectPool & CarryObject link) fuzzing!
+        //    Recompute valid outer FNV-1a checksum so the inner Section 9 validator MUST reject each corruption.
+        auto recompute_ccworld_checksum = [](std::vector<uint8_t>& buf) {
+            if (buf.size() < 32U) return;
+            uint64_t h = 14695981039346656037ULL;
+            for (size_t k = 32U; k < buf.size(); ++k) {
+                h ^= static_cast<uint64_t>(buf[k]);
+                h *= 1099511628211ULL;
+            }
+            const uint64_t plen = static_cast<uint64_t>(buf.size() - 32U);
+            for (int b = 0; b < 8; ++b) {
+                buf[16 + b] = static_cast<uint8_t>((plen >> (b * 8)) & 0xFFU);
+                buf[24 + b] = static_cast<uint8_t>((h >> (b * 8)) & 0xFFU);
+            }
+        };
+
+        // 3a. Truncated Section 9 payload (valid recomputed header length & checksum).
+        {
+            auto trunc = bytes;
+            trunc.resize(trunc.size() - 17U);
+            recompute_ccworld_checksum(trunc);
+            std::string ferr;
+            CC_CHECK(cc::deserialize_world(trunc.data(), trunc.size(), &ferr) == nullptr);
+        }
+
+        // 3b. Construct a minimal deterministic world with 1 Egg + 1 Carcass (carried) so we can locate
+        //     Section 9 fields precisely via unique sentinel values and test targeted corruptions.
+        {
+            cc::WorldConfig scfg{};
+            scfg.world_width = 256.0f;
+            scfg.world_height = 256.0f;
+            scfg.grid_width = 8;
+            scfg.grid_height = 8;
+            scfg.max_entities = 8;
+            scfg.initial_entities = 0;
+            scfg.enable_micro_fauna = false;
+            scfg.enable_world_objects = true;
+            scfg.max_world_objects = 8;
+            scfg.rock_threshold = 2.0f;
+            scfg.sea_level = 0.0f;
+            scfg.num_threads = 1;
+            cc::Simulation s(scfg);
+
+            cc::EntitySpawnDesc fcarrier{};
+            fcarrier.x = 128.0f;
+            fcarrier.y = 128.0f;
+            fcarrier.z = s.fields().sample_height(128.0f, 128.0f) + 3.0f;
+            fcarrier.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+            fcarrier.use_blueprint = true;
+            fcarrier.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+            fcarrier.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+            const auto hc = s.spawn_entity(fcarrier);
+            CC_CHECK(hc.is_valid());
+
+            cc::WorldObjectDesc obj1{};
+            obj1.kind = cc::ObjectKind::Carcass;
+            obj1.x = 129.0f;
+            obj1.y = 128.0f;
+            obj1.z = fcarrier.z;
+            obj1.radius = 2.25f;
+            obj1.biomass = 0.625f;
+            obj1.energy = 11.5f;
+            obj1.species_id = 0x55AA1234U;
+            obj1.max_age_ticks = 1234U;
+            const auto ho1 = s.world_objects_mut().spawn(obj1, nullptr);
+            CC_CHECK(ho1.is_valid());
+
+            // Pick up obj1 so entity <-> object carry bijection is active.
+            s.entities_mut().actuators[s.entities().resolve_dense(hc)].carry = 1.0f;
+            s.step_n(2);
+            CC_CHECK(s.entities().latch_type[s.entities().resolve_dense(hc)] == cc::LatchType::CarryObject);
+
+            const auto base_b = cc::serialize_world(s);
+            std::string ferr;
+            CC_CHECK(cc::deserialize_world(base_b.data(), base_b.size(), &ferr) != nullptr);
+
+            // Locate Section 9 Carcass entry by its unique species_id sentinel 0x55AA1234U:
+            // Layout of entry: id(8), kind(1), x(4), y(4), z(4), vx(4), vy(4), vz(4),
+            // radius(4), biomass(4), energy(4), cr(4), cg(4), cb(4), species_id(4) -> offset 57 from entry start.
+            const uint32_t sp_needle = 0x55AA1234U;
+            size_t sp_off = 0U;
+            for (size_t off = 32U; off + 4U <= base_b.size(); ++off) {
+                if (std::memcmp(base_b.data() + off, &sp_needle, 4U) == 0) {
+                    sp_off = off;
+                    break;
+                }
+            }
+            CC_CHECK(sp_off >= 89U);
+            if (sp_off >= 89U) {
+                const size_t entry_start = sp_off - 57U;
+                const size_t kind_off = entry_start + 8U;
+                const size_t bio_off = entry_start + 37U;
+                const size_t flags_off = entry_start + 115U;
+                CC_CHECK_EQ(flags_off + 1U, base_b.size());
+
+                // Corrupt kind = 99 (>= kObjectKindCount).
+                {
+                    auto bad = base_b;
+                    bad[kind_off] = 99U;
+                    recompute_ccworld_checksum(bad);
+                    CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &ferr) == nullptr);
+                }
+                // Corrupt negative biomass = -1.0f.
+                {
+                    auto bad = base_b;
+                    const float neg = -1.0f;
+                    std::memcpy(bad.data() + bio_off, &neg, 4U);
+                    recompute_ccworld_checksum(bad);
+                    CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &ferr) == nullptr);
+                }
+                // Corrupt unknown upper flag bits (0x80).
+                {
+                    auto bad = base_b;
+                    bad[flags_off] = static_cast<uint8_t>(bad[flags_off] | 0x80U);
+                    recompute_ccworld_checksum(bad);
+                    CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &ferr) == nullptr);
+                }
+                // Corrupt Egg kind without kWorldObjectFlagHasGenome.
+                {
+                    auto bad = base_b;
+                    bad[kind_off] = static_cast<uint8_t>(cc::ObjectKind::Egg);
+                    bad[flags_off] = static_cast<uint8_t>(bad[flags_off] & ~cc::kWorldObjectFlagHasGenome);
+                    recompute_ccworld_checksum(bad);
+                    CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &ferr) == nullptr);
+                }
+                // Break CarryObject bijection (clear kWorldObjectFlagCarried while entity still carries it).
+                {
+                    auto bad = base_b;
+                    bad[flags_off] = static_cast<uint8_t>(bad[flags_off] & ~cc::kWorldObjectFlagCarried);
+                    recompute_ccworld_checksum(bad);
+                    CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &ferr) == nullptr);
+                }
+            }
+        }
+    }
+}
+
+void test_terrain_sculpt_over_carrying_entity_and_world_objects_persistence() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.spatial_cell_size = 32.0f;
+    cfg.topology = cc::Topology::Bounded;
+    cfg.map_preset = cc::MapPreset::RiverDelta;
+    cfg.seed = 20261230ULL;
+    cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+    cfg.num_threads = 2;
+    cfg.max_entities = 32;
+    cfg.initial_entities = 0;
+    cfg.abiogenesis_floor = 0;
+    cfg.enable_micro_fauna = false;
+    cfg.enable_world_objects = true;
+    cfg.max_world_objects = 64;
+    cfg.sea_level = 0.0f;
+    cfg.terrain_height_scale = 80.0f;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 0.90f;
+    cfg.carcass_decay_rate = 0.05f;
+    cfg.egg_incubation_ticks = 200U;
+    cfg.dt = 1.0f / 60.0f;
+
+    cc::Simulation sim(cfg);
+
+    // Flatten the three test sites to low open ground before spawning so rock/non-rock
+    // brush transitions are guaranteed deterministic and clean.
+    const float c1x = 160.0f;
+    const float c1y = 160.0f;
+    const float c2x = 360.0f;
+    const float c2y = 360.0f;
+    const float fcx = 360.0f;
+    const float fcy = 160.0f;
+    (void)sim.apply_terrain_sculpt_brush(c1x, c1y, 56.0f, -80.0f);
+    (void)sim.apply_terrain_sculpt_brush(c2x, c2y, 56.0f, -80.0f);
+    (void)sim.apply_terrain_sculpt_brush(fcx, fcy, 56.0f, -80.0f);
+
+    auto spawn_carrier = [&](float x, float y) -> cc::EntityHandle {
+        cc::EntitySpawnDesc desc{};
+        desc.x = x;
+        desc.y = y;
+        desc.z = sim.fields().sample_height(x, y) + 3.0f;
+        desc.yaw = 0.0f;
+        desc.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        desc.use_blueprint = true;
+        desc.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        desc.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        desc.initial_energy_ratio = 0.95f;
+        return sim.spawn_entity(desc);
+    };
+
+    const cc::EntityHandle h_c1 = spawn_carrier(c1x, c1y);
+    const cc::EntityHandle h_c2 = spawn_carrier(c2x, c2y);
+    CC_CHECK(h_c1.is_valid());
+    CC_CHECK(h_c2.is_valid());
+
+    // Carcass #1 right in front of carrier #1's Grip.
+    cc::WorldObjectDesc carc1{};
+    carc1.kind = cc::ObjectKind::Carcass;
+    carc1.x = c1x + 4.0f;
+    carc1.y = c1y;
+    carc1.z = sim.fields().sample_height(c1x + 4.0f, c1y) + 2.0f;
+    carc1.radius = 2.0f;
+    carc1.biomass = 0.60f;
+    carc1.energy = 40.0f;
+    carc1.max_age_ticks = 3600U;
+    const cc::WorldObjectHandle h_carc1 = sim.world_objects_mut().spawn(carc1, nullptr);
+    CC_CHECK(h_carc1.is_valid());
+
+    // Uncarried Egg sitting inside carrier #1's future rock-brush footprint.
+    cc::WorldObjectDesc egg{};
+    egg.kind = cc::ObjectKind::Egg;
+    egg.x = c1x - 8.0f;
+    egg.y = c1y + 6.0f;
+    egg.z = sim.fields().sample_height(egg.x, egg.y) + 1.5f;
+    egg.radius = 1.8f;
+    egg.biomass = 0.30f;
+    egg.energy = 24.0f;
+    egg.max_age_ticks = 600U;
+    const cc::Genome eg = sim.extract_genome(sim.entities().resolve_dense(h_c1));
+    const cc::WorldObjectHandle h_egg = sim.world_objects_mut().spawn(egg, &eg);
+    CC_CHECK(h_egg.is_valid());
+
+    // Carcass #2 right in front of carrier #2's Grip.
+    cc::WorldObjectDesc carc2{};
+    carc2.kind = cc::ObjectKind::Carcass;
+    carc2.x = c2x + 4.0f;
+    carc2.y = c2y;
+    carc2.z = sim.fields().sample_height(c2x + 4.0f, c2y) + 2.0f;
+    carc2.radius = 2.0f;
+    carc2.biomass = 0.55f;
+    carc2.energy = 35.0f;
+    carc2.max_age_ticks = 3600U;
+    const cc::WorldObjectHandle h_carc2 = sim.world_objects_mut().spawn(carc2, nullptr);
+    CC_CHECK(h_carc2.is_valid());
+
+    // Uncarried FoodCache sitting in a separate non-rock raise zone.
+    cc::WorldObjectDesc fc{};
+    fc.kind = cc::ObjectKind::FoodCache;
+    fc.x = 360.0f;
+    fc.y = 160.0f;
+    fc.z = sim.fields().sample_height(fc.x, fc.y) + 1.2f;
+    fc.radius = 2.0f;
+    fc.biomass = 0.45f;
+    fc.energy = 20.0f;
+    fc.max_age_ticks = 4800U;
+    const cc::WorldObjectHandle h_fc = sim.world_objects_mut().spawn(fc, nullptr);
+    CC_CHECK(h_fc.is_valid());
+
+    sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+
+    // Step briefly so both carriers actively grip their respective Carcasses.
+    sim.entities_mut().actuators[sim.entities().resolve_dense(h_c1)].carry = 1.0f;
+    sim.entities_mut().actuators[sim.entities().resolve_dense(h_c2)].carry = 1.0f;
+    sim.step_n(3);
+
+    const uint32_t d1 = sim.entities().resolve_dense(h_c1);
+    const uint32_t d2 = sim.entities().resolve_dense(h_c2);
+    CC_CHECK(sim.entities().latch_type[d1] == cc::LatchType::CarryObject);
+    CC_CHECK(sim.entities().carried_object_handle[d1] == h_carc1);
+    CC_CHECK(sim.entities().latch_type[d2] == cc::LatchType::CarryObject);
+    CC_CHECK(sim.entities().carried_object_handle[d2] == h_carc2);
+
+    const float orig_c1x = sim.entities().x[d1];
+    const float orig_c1y = sim.entities().y[d1];
+
+    // 2. Sculpt rock directly onto carrier #1 + uncarried Egg!
+    const uint32_t rock_mod = sim.apply_rock_brush(orig_c1x, orig_c1y, 40.0f, true);
+    CC_CHECK(rock_mod > 0U);
+    CC_CHECK(sim.fields().is_rock_at(orig_c1x, orig_c1y));
+
+    // Carrier #1 must have been relocated out of rock and cleanly released Carcass #1.
+    const uint32_t d1_after = sim.entities().resolve_dense(h_c1);
+    CC_CHECK(!sim.fields().is_rock_at(sim.entities().x[d1_after], sim.entities().y[d1_after]));
+    CC_CHECK(sim.entities().latch_type[d1_after] == cc::LatchType::None);
+    CC_CHECK(!sim.entities().carried_object_handle[d1_after].is_valid());
+
+    // Released Carcass #1 must be uncarried, relocated out of rock, above terrain, and spatially indexed.
+    const uint32_t o_carc1 = sim.world_objects().resolve_dense(h_carc1);
+    CC_CHECK(o_carc1 != cc::WorldObjectHandle::kInvalidSlot);
+    if (o_carc1 != cc::WorldObjectHandle::kInvalidSlot) {
+        const float ox = sim.world_objects().x[o_carc1];
+        const float oy = sim.world_objects().y[o_carc1];
+        const float oz = sim.world_objects().z[o_carc1];
+        const float orad = sim.world_objects().radius[o_carc1];
+        CC_CHECK((sim.world_objects().flags[o_carc1] & cc::kWorldObjectFlagCarried) == 0U);
+        CC_CHECK(!sim.world_objects().carrier_handle[o_carc1].is_valid());
+        CC_CHECK(!sim.fields().is_rock_at(ox, oy));
+        CC_CHECK(oz >= sim.fields().sample_height(ox, oy) + orad * 0.55f - 1e-4f);
+        const auto q = sim.world_objects().find_nearest(
+            ox, oy, oz, 0.0f, 8.0f, static_cast<uint8_t>(1U << static_cast<uint8_t>(cc::ObjectKind::Carcass)),
+            true, sim.config()
+        );
+        CC_CHECK_EQ(q.index, o_carc1);
+    }
+
+    // Uncarried Egg must also be relocated out of rock, above terrain, and spatially indexed.
+    const uint32_t o_egg = sim.world_objects().resolve_dense(h_egg);
+    CC_CHECK(o_egg != cc::WorldObjectHandle::kInvalidSlot);
+    if (o_egg != cc::WorldObjectHandle::kInvalidSlot) {
+        const float ex = sim.world_objects().x[o_egg];
+        const float ey = sim.world_objects().y[o_egg];
+        const float ez = sim.world_objects().z[o_egg];
+        const float erad = sim.world_objects().radius[o_egg];
+        CC_CHECK(!sim.fields().is_rock_at(ex, ey));
+        CC_CHECK(ez >= sim.fields().sample_height(ex, ey) + erad * 0.55f - 1e-4f);
+        const auto q = sim.world_objects().find_nearest(
+            ex, ey, ez, 0.0f, 8.0f, static_cast<uint8_t>(1U << static_cast<uint8_t>(cc::ObjectKind::Egg)),
+            true, sim.config()
+        );
+        CC_CHECK_EQ(q.index, o_egg);
+    }
+
+    // 3. Raise non-rock terrain beneath carrier #2 (stays carrying!) and beneath uncarried FoodCache.
+    const uint32_t raise_c2 = sim.apply_terrain_sculpt_brush(
+        sim.entities().x[d2], sim.entities().y[d2], 32.0f, 12.0f
+    );
+    CC_CHECK(raise_c2 > 0U);
+    CC_CHECK(!sim.fields().is_rock_at(sim.entities().x[d2], sim.entities().y[d2]));
+    CC_CHECK(sim.entities().latch_type[d2] == cc::LatchType::CarryObject);
+    CC_CHECK(sim.entities().carried_object_handle[d2] == h_carc2);
+    const uint32_t o_carc2 = sim.world_objects().resolve_dense(h_carc2);
+    CC_CHECK(o_carc2 != cc::WorldObjectHandle::kInvalidSlot);
+    if (o_carc2 != cc::WorldObjectHandle::kInvalidSlot) {
+        const float min_c2z = sim.fields().sample_height(sim.world_objects().x[o_carc2], sim.world_objects().y[o_carc2]) +
+                              sim.world_objects().radius[o_carc2] * 0.55f;
+        CC_CHECK(sim.world_objects().z[o_carc2] >= min_c2z - 1e-4f);
+        CC_CHECK_NEAR(sim.entities().latch_anchor_z[d2], sim.world_objects().z[o_carc2], 1e-4f);
+    }
+
+    const uint32_t o_fc0 = sim.world_objects().resolve_dense(h_fc);
+    const float fc_z_before = sim.world_objects().z[o_fc0];
+    const uint32_t raise_fc = sim.apply_terrain_sculpt_brush(fc.x, fc.y, 32.0f, 14.0f);
+    CC_CHECK(raise_fc > 0U);
+    const float fc_terr_after = sim.fields().sample_height(sim.world_objects().x[o_fc0], sim.world_objects().y[o_fc0]);
+    CC_CHECK(sim.world_objects().z[o_fc0] > fc_z_before + 5.0f);
+    CC_CHECK(sim.world_objects().z[o_fc0] >= fc_terr_after + sim.world_objects().radius[o_fc0] * 0.55f - 1e-4f);
+
+    // 4. Immediate .ccworld serialization/deserialization round-trip MUST succeed and continue bitwise identically!
+    const uint64_t hash_before = sim.compute_state_hash();
+    const auto bytes = cc::serialize_world(sim);
+    std::string err;
+    auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+    CC_CHECK(loaded != nullptr);
+    if (loaded) {
+        CC_CHECK_EQ(loaded->compute_state_hash(), hash_before);
+        sim.step_n(30);
+        loaded->step_n(30);
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+    }
+}
+
+void test_terrain_sculpt_toroidal_seam_adjacent_and_overflying_carrier_persistence() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32; // cell = 16x16
+    cfg.grid_height = 32;
+    cfg.spatial_cell_size = 32.0f;
+    cfg.topology = cc::Topology::Toroidal;
+    cfg.map_preset = cc::MapPreset::RiverDelta;
+    cfg.seed = 20261232ULL;
+    cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+    cfg.num_threads = 2;
+    cfg.max_entities = 32;
+    cfg.initial_entities = 0;
+    cfg.abiogenesis_floor = 0;
+    cfg.enable_micro_fauna = false;
+    cfg.enable_world_objects = true;
+    cfg.max_world_objects = 64;
+    cfg.sea_level = 0.0f;
+    cfg.terrain_height_scale = 40.0f;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 0.90f;
+    cfg.carcass_decay_rate = 0.04f;
+    cfg.egg_incubation_ticks = 400U;
+    cfg.dt = 1.0f / 60.0f;
+
+    cc::Simulation sim(cfg);
+    // Flatten three sites: (A) near toroidal X=0 seam, (B) adjacent-wall site, (C) overflying site.
+    (void)sim.apply_terrain_sculpt_brush(4.0f, 128.0f, 64.0f, -40.0f);
+    (void)sim.apply_terrain_sculpt_brush(256.0f, 256.0f, 64.0f, -40.0f);
+    (void)sim.apply_terrain_sculpt_brush(256.0f, 400.0f, 64.0f, -40.0f);
+
+    auto spawn_carrier = [&](float x, float y, float z_off) -> cc::EntityHandle {
+        cc::EntitySpawnDesc desc{};
+        desc.x = x;
+        desc.y = y;
+        desc.z = sim.fields().sample_height(x, y) + z_off;
+        desc.yaw = 0.0f;
+        desc.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        desc.use_blueprint = true;
+        desc.blueprint = cc::make_archetype_blueprint(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        desc.traits = cc::make_archetype_traits(static_cast<uint32_t>(cc::ArchetypeKind::ArmoredScavenger));
+        desc.initial_energy_ratio = 0.95f;
+        return sim.spawn_entity(desc);
+    };
+
+    const cc::EntityHandle h_seam = spawn_carrier(4.0f, 128.0f, 3.0f);
+    const cc::EntityHandle h_adj = spawn_carrier(246.0f, 264.0f, 3.0f);
+    // With terrain_height_scale=40, max_world_z=64 and max_rock+kRockBarrierHeight=50 -> z=60 is cleanly overflying!
+    const cc::EntityHandle h_fly = spawn_carrier(256.0f, 400.0f, 60.0f);
+    CC_CHECK(h_seam.is_valid() && h_adj.is_valid() && h_fly.is_valid());
+
+    auto spawn_carc = [&](float x, float y, float z) -> cc::WorldObjectHandle {
+        cc::WorldObjectDesc d{};
+        d.kind = cc::ObjectKind::Carcass;
+        d.x = x;
+        d.y = y;
+        d.z = z;
+        d.radius = 2.0f;
+        d.biomass = 0.50f;
+        d.energy = 30.0f;
+        d.max_age_ticks = 3600U;
+        return sim.world_objects_mut().spawn(d, nullptr);
+    };
+
+    const cc::WorldObjectHandle h_o_seam = spawn_carc(8.0f, 128.0f, sim.fields().sample_height(8.0f, 128.0f) + 2.0f);
+    const cc::WorldObjectHandle h_o_adj = spawn_carc(250.0f, 264.0f, sim.fields().sample_height(250.0f, 264.0f) + 2.0f);
+    const cc::WorldObjectHandle h_o_fly = spawn_carc(260.0f, 400.0f, 60.0f);
+    CC_CHECK(h_o_seam.is_valid() && h_o_adj.is_valid() && h_o_fly.is_valid());
+    sim.world_objects_mut().rebuild_spatial_grid(sim.config());
+
+    sim.entities_mut().actuators[sim.entities().resolve_dense(h_seam)].carry = 1.0f;
+    sim.entities_mut().actuators[sim.entities().resolve_dense(h_adj)].carry = 1.0f;
+    sim.entities_mut().actuators[sim.entities().resolve_dense(h_fly)].carry = 1.0f;
+    sim.step_n(2);
+
+    const uint32_t d_seam = sim.entities().resolve_dense(h_seam);
+    const uint32_t d_adj = sim.entities().resolve_dense(h_adj);
+    const uint32_t d_fly = sim.entities().resolve_dense(h_fly);
+    CC_CHECK(sim.entities().latch_type[d_seam] == cc::LatchType::CarryObject);
+    CC_CHECK(sim.entities().latch_type[d_adj] == cc::LatchType::CarryObject);
+    CC_CHECK(sim.entities().latch_type[d_fly] == cc::LatchType::CarryObject);
+
+    // Position adjacent carrier on open ground (x=232, y=264 -> cell 14,16) while its carried object
+    // sits at the center of cell (17,16) (x=280, y=264) which will be sculpted into rock.
+    sim.entities_mut().x[d_adj] = 232.0f;
+    sim.entities_mut().y[d_adj] = 264.0f;
+    const uint32_t o_adj_pre = sim.world_objects().resolve_dense(h_o_adj);
+    sim.world_objects_mut().x[o_adj_pre] = 280.0f;
+    sim.world_objects_mut().y[o_adj_pre] = 264.0f;
+    sim.world_objects_mut().z[o_adj_pre] = sim.fields().sample_height(280.0f, 264.0f) + 2.0f;
+
+    // Keep overflying carrier + carried object safely below max_world_z (64) and above max rock + kRockBarrierHeight (50).
+    const uint32_t o_fly_pre = sim.world_objects().resolve_dense(h_o_fly);
+    sim.entities_mut().z[d_fly] = 60.0f;
+    sim.entities_mut().vz[d_fly] = 0.0f;
+    sim.world_objects_mut().z[o_fly_pre] = 60.0f;
+
+    // (A) Sculpt rock across the toroidal X=0 / X=512 wrap seam.
+    CC_CHECK(sim.apply_rock_brush(2.0f, 128.0f, 36.0f, true) > 0U);
+    CC_CHECK(sim.fields().is_rock_at(2.0f, 128.0f));
+    CC_CHECK(sim.fields().is_rock_at(510.0f, 128.0f));
+    CC_CHECK(!sim.fields().is_rock_at(sim.entities().x[d_seam], sim.entities().y[d_seam]));
+    CC_CHECK(sim.entities().latch_type[d_seam] == cc::LatchType::None);
+    CC_CHECK(!sim.entities().carried_object_handle[d_seam].is_valid());
+    const uint32_t o_seam_post = sim.world_objects().resolve_dense(h_o_seam);
+    CC_CHECK(o_seam_post != cc::WorldObjectHandle::kInvalidSlot);
+    if (o_seam_post != cc::WorldObjectHandle::kInvalidSlot) {
+        CC_CHECK(!sim.fields().is_rock_at(sim.world_objects().x[o_seam_post], sim.world_objects().y[o_seam_post]));
+        CC_CHECK((sim.world_objects().flags[o_seam_post] & cc::kWorldObjectFlagCarried) == 0U);
+    }
+
+    // (B) Sculpt rock ONLY onto the carried object at cell (17,16) center (280, 264); carrier at (232, 264) stays open.
+    CC_CHECK(sim.apply_rock_brush(280.0f, 264.0f, 16.0f, true) > 0U);
+    CC_CHECK(!sim.fields().is_rock_at(232.0f, 264.0f));
+    CC_CHECK(sim.fields().is_rock_at(280.0f, 264.0f));
+    CC_CHECK(sim.entities().latch_type[d_adj] == cc::LatchType::None);
+    CC_CHECK(!sim.entities().carried_object_handle[d_adj].is_valid());
+    const uint32_t o_adj_post = sim.world_objects().resolve_dense(h_o_adj);
+    CC_CHECK(o_adj_post != cc::WorldObjectHandle::kInvalidSlot);
+    if (o_adj_post != cc::WorldObjectHandle::kInvalidSlot) {
+        CC_CHECK((sim.world_objects().flags[o_adj_post] & cc::kWorldObjectFlagCarried) == 0U);
+        CC_CHECK(!sim.fields().is_rock_at(sim.world_objects().x[o_adj_post], sim.world_objects().y[o_adj_post]));
+    }
+
+    // (C) Sculpt rock directly underneath overflying carrier -> must stay carrying undisturbed!
+    CC_CHECK(sim.apply_rock_brush(256.0f, 400.0f, 36.0f, true) > 0U);
+    CC_CHECK(sim.fields().is_rock_at(256.0f, 400.0f));
+    CC_CHECK(sim.entities().latch_type[d_fly] == cc::LatchType::CarryObject);
+    CC_CHECK(sim.entities().carried_object_handle[d_fly] == h_o_fly);
+
+    // Immediate .ccworld round-trip & bitwise continuation must succeed across all 3 scenarios!
+    const uint64_t hash0 = sim.compute_state_hash();
+    const auto bytes = cc::serialize_world(sim);
+    std::string err;
+    auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+    CC_CHECK(loaded != nullptr);
+    if (loaded) {
+        CC_CHECK_EQ(loaded->compute_state_hash(), hash0);
+        sim.step_n(20);
+        loaded->step_n(20);
+        CC_CHECK_EQ(loaded->compute_state_hash(), sim.compute_state_hash());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1190,5 +1857,8 @@ int main() {
     CC_RUN_TEST(test_mutate_host_with_latched_parasite_and_custom_single_segment_hp_persistence);
     CC_RUN_TEST(test_deserialize_world_thread_override_determinism);
     CC_RUN_TEST(test_milestone_b_world_effects_and_patterns_persistence);
+    CC_RUN_TEST(test_milestone_c_world_objects_carrying_and_tides_persistence);
+    CC_RUN_TEST(test_terrain_sculpt_over_carrying_entity_and_world_objects_persistence);
+    CC_RUN_TEST(test_terrain_sculpt_toroidal_seam_adjacent_and_overflying_carrier_persistence);
     return cc_test::summary("test_persistence");
 }

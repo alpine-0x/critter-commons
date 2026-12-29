@@ -290,9 +290,9 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK_EQ(kf[1], cc::kWireProtocolVersion);
     CC_CHECK((kf[2] & cc::kFrameFlagKeyframe) != 0U); // is_keyframe bit set
 
-    // Validate v3 keyframe structural + slot-kinematic + macro layout parses cleanly to exact byte length
+    // Validate v3 keyframe structural + slot-kinematic + macro + world-object layout parses cleanly to exact byte length
     {
-        size_t off = 44;
+        size_t off = 48;
         const uint32_t rem = read_le32(kf.data() + off); off += 4 + rem * 4U;
         CC_CHECK_EQ(rem, 0U);
         const uint32_t st_cnt = read_le32(kf.data() + off); off += 4;
@@ -318,16 +318,19 @@ void test_binary_delta_protocol_and_trophic_stats() {
         const uint32_t ef_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(ef_cnt, static_cast<uint32_t>(snap0.world_effects.size()));
         off += static_cast<size_t>(ef_cnt) * 36U;
+        const uint32_t wo_cnt = read_le32(kf.data() + off); off += 4;
+        CC_CHECK_EQ(wo_cnt, static_cast<uint32_t>(snap0.world_objects.size()));
+        off += static_cast<size_t>(wo_cnt) * 32U;
         CC_CHECK_EQ(off, kf.size());
     }
 
     // Encoding identical snapshot again => 0 removed, 0 struct, 0 kin, 0 macro updates!
     const auto empty_delta = enc.encode_delta(snap0);
     CC_CHECK((empty_delta[2] & cc::kFrameFlagKeyframe) == 0U);
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 44), 0U); // removed_count
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 48), 0U); // struct_count
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 52), 0U); // kin_count
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 56), 0U); // macro_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 48), 0U); // removed_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 52), 0U); // struct_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 56), 0U); // kin_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + 60), 0U); // macro_count
     CC_CHECK(empty_delta.size() < kf.size() / 4U);
 
     // Kill one entity, step once, verify removed_count >= 1 with victim's slot
@@ -337,11 +340,11 @@ void test_binary_delta_protocol_and_trophic_stats() {
     sim.step();
     const auto snap1 = cc::capture_frame_snapshot(sim, 3, false, false, 10, 60.0f, false);
     const auto d1 = enc.encode_delta(snap1);
-    const uint32_t rem_cnt = read_le32(d1.data() + 44);
+    const uint32_t rem_cnt = read_le32(d1.data() + 48);
     CC_CHECK(rem_cnt >= 1U);
     bool found_victim = false;
     for (uint32_t i = 0; i < rem_cnt; ++i) {
-        if (read_le32(d1.data() + 48 + i * 4) == victim_slot) {
+        if (read_le32(d1.data() + 52 + i * 4) == victim_slot) {
             found_victim = true;
         }
     }
@@ -371,7 +374,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
         const auto aoi_kf = aoi_enc.encode_delta(snap1, true, view);
         CC_CHECK((aoi_kf[2] & cc::kFrameFlagHasMacro) != 0U);
 
-        size_t off = 44;
+        size_t off = 48;
         const uint32_t rem = read_le32(aoi_kf.data() + off); off += 4 + rem * 4U;
         const uint32_t st_cnt = read_le32(aoi_kf.data() + off); off += 4;
         bool saw_selected_in_near = false;
@@ -601,8 +604,8 @@ void test_milestone_b_wire_effects_patterns_and_actuators() {
     cc::DeltaEncoderState enc;
     const auto pkt = enc.encode_delta(snap, true);
 
-    // Parse full v3 FrameDelta through Section G and verify exact byte parity
-    size_t off = 44;
+    // Parse full v3 FrameDelta through Section H and verify exact byte parity
+    size_t off = 48;
     const uint32_t rem = read_le32(pkt.data() + off); off += 4 + rem * 4U;
     const uint32_t st_cnt = read_le32(pkt.data() + off); off += 4;
     CC_CHECK_EQ(st_cnt, 1U);
@@ -628,6 +631,9 @@ void test_milestone_b_wire_effects_patterns_and_actuators() {
     CC_CHECK(ef_cnt >= 1U);
     CC_CHECK_EQ(pkt[off], static_cast<uint8_t>(cc::WorldEffectKind::ElectricPulse));
     off += static_cast<size_t>(ef_cnt) * 36U;
+    const uint32_t wo_cnt = read_le32(pkt.data() + off); off += 4;
+    CC_CHECK_EQ(wo_cnt, static_cast<uint32_t>(snap.world_objects.size()));
+    off += static_cast<size_t>(wo_cnt) * 32U;
     CC_CHECK_EQ(off, pkt.size());
 
     // Inspector JSON exposes pattern traits & stun/web status
@@ -636,6 +642,110 @@ void test_milestone_b_wire_effects_patterns_and_actuators() {
     CC_CHECK(insp.find("\"pattern_contrast\":") != std::string::npos);
     CC_CHECK(insp.find("\"stun_ticks\":") != std::string::npos);
     CC_CHECK(insp.find("\"web_ticks\":") != std::string::npos);
+}
+
+void test_milestone_c_world_objects_tides_and_protocol() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 0;
+    cfg.max_entities = 32;
+    cfg.initial_micro_fauna = 0;
+    cfg.enable_ecology = true;
+    cfg.enable_world_objects = true;
+    cfg.sea_level = 0.42f;
+    cfg.terrain_height_scale = 120.0f;
+    cfg.tide_amplitude = 5.0f;
+    cfg.tide_period_ticks = 40;
+    cfg.erosion_droplets = 0;
+    cfg.num_threads = 1;
+
+    cc::Simulation sim(cfg);
+    // Spawn a Carcass, Egg, and FoodCache directly into WorldObjectPool + a Grip carrier
+    cc::WorldObjectDesc carc{};
+    carc.kind = cc::ObjectKind::Carcass;
+    carc.x = 200.0f;
+    carc.y = 200.0f;
+    carc.z = sim.fields().sample_height(200.0f, 200.0f) + 2.0f;
+    carc.radius = 2.4f;
+    carc.biomass = 0.65f;
+    carc.color_r = 0.7f; carc.color_g = 0.3f; carc.color_b = 0.2f;
+    const auto h_carc = sim.world_objects_mut().spawn(carc);
+    CC_CHECK(h_carc.is_valid());
+
+    cc::WorldObjectDesc egg{};
+    egg.kind = cc::ObjectKind::Egg;
+    egg.x = 240.0f;
+    egg.y = 200.0f;
+    egg.z = sim.fields().sample_height(240.0f, 200.0f) + 2.0f;
+    egg.radius = 2.0f;
+    egg.biomass = 0.30f;
+    egg.energy = 6.0f;
+    const cc::Genome eg = cc::make_archetype_genome(static_cast<uint32_t>(cc::ArchetypeKind::SkyGlider));
+    const auto h_egg = sim.world_objects_mut().spawn(egg, &eg);
+    CC_CHECK(h_egg.is_valid());
+
+    cc::WorldObjectDesc cache{};
+    cache.kind = cc::ObjectKind::FoodCache;
+    cache.x = 260.0f;
+    cache.y = 200.0f;
+    cache.z = sim.fields().sample_height(260.0f, 200.0f) + 2.0f;
+    cache.radius = 1.8f;
+    cache.biomass = 0.40f;
+    CC_CHECK(sim.world_objects_mut().spawn(cache).is_valid());
+    sim.world_objects_mut().rebuild_spatial_grid(cfg);
+
+    // Step 10 ticks (= quarter tidal period => peak high tide!)
+    sim.step_n(10);
+    const float expected_high_tide = cfg.sea_level * cfg.terrain_height_scale + cfg.tide_amplitude;
+    CC_CHECK_NEAR(sim.fields().effective_sea_level_z(), expected_high_tide, 0.15f);
+
+    const auto snap = cc::capture_frame_snapshot(sim, 1, false, false, 10, 60.0f, false);
+    CC_CHECK_NEAR(snap.sea_level_z, expected_high_tide, 0.15f);
+    CC_CHECK_EQ(snap.world_objects.size(), 3U);
+
+    cc::DeltaEncoderState enc;
+    const auto pkt = enc.encode_delta(snap, true);
+    CC_CHECK_NEAR(read_f32(pkt.data() + 44), snap.sea_level_z, 1e-4f);
+
+    // Parse full FrameDelta through Section H and verify all 3 WorldObjects encoded cleanly
+    size_t off = 48;
+    const uint32_t rem = read_le32(pkt.data() + off); off += 4 + rem * 4U;
+    const uint32_t st_cnt = read_le32(pkt.data() + off); off += 4;
+    for (uint32_t i = 0; i < st_cnt; ++i) {
+        off += 32U + static_cast<size_t>(pkt[off + 28]) * 24U;
+    }
+    const uint32_t kin_cnt = read_le32(pkt.data() + off); off += 4 + kin_cnt * 48U;
+    const uint32_t macro_cnt = read_le32(pkt.data() + off); off += 4 + macro_cnt * 12U;
+    const uint32_t latch_cnt = read_le32(pkt.data() + off); off += 4 + latch_cnt * 33U;
+    const uint32_t sl_cnt = read_le32(pkt.data() + off); off += 4 + sl_cnt * 33U;
+    const uint32_t mf_cnt = read_le32(pkt.data() + off); off += 4 + mf_cnt * 8U;
+    const uint32_t ef_cnt = read_le32(pkt.data() + off); off += 4 + ef_cnt * 36U;
+    const uint32_t wo_cnt = read_le32(pkt.data() + off); off += 4;
+    CC_CHECK_EQ(wo_cnt, 3U);
+    uint8_t seen_kinds = 0U;
+    for (uint32_t i = 0; i < wo_cnt; ++i) {
+        const uint8_t k = pkt[off + 4];
+        CC_CHECK(k < cc::kObjectKindCount);
+        seen_kinds = static_cast<uint8_t>(seen_kinds | (1U << k));
+        off += 32U;
+    }
+    CC_CHECK_EQ(seen_kinds, 0x07U);
+    CC_CHECK_EQ(off, pkt.size());
+
+    const auto st = sim.compute_stats();
+    CC_CHECK_EQ(st.world_objects_count, 3U);
+    CC_CHECK_EQ(st.carcass_count, 1U);
+    CC_CHECK_EQ(st.egg_count, 1U);
+    CC_CHECK_EQ(st.food_cache_count, 1U);
+    const std::string anal = cc::encode_analytics_json(st, 60.0f, false, false, 10);
+    CC_CHECK(anal.find("\"world_objects\":3") != std::string::npos);
+    CC_CHECK(anal.find("\"carcasses\":1") != std::string::npos);
+    CC_CHECK(anal.find("\"eggs\":1") != std::string::npos);
+    CC_CHECK(anal.find("\"food_caches\":1") != std::string::npos);
+    CC_CHECK(anal.find("\"sea_z\":") != std::string::npos);
 }
 
 } // namespace
@@ -648,5 +758,6 @@ int main() {
     CC_RUN_TEST(test_binary_delta_protocol_and_trophic_stats);
     CC_RUN_TEST(test_god_mode_brushes_and_climate);
     CC_RUN_TEST(test_milestone_b_wire_effects_patterns_and_actuators);
+    CC_RUN_TEST(test_milestone_c_world_objects_tides_and_protocol);
     return cc_test::summary("net_and_protocol");
 }

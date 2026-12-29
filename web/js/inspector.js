@@ -226,6 +226,9 @@ export class CreatureInspector {
     if ((data.flags & 8) !== 0) badges.push('Spore');
     if (data.latch_type === 1) badges.push('Substrate Grip');
     if (data.latch_type === 2) badges.push('Host Parasite');
+    if (data.latch_type === 3) badges.push(data.carried_object_id ? `Carrying #${data.carried_object_id}` : 'Carrying Object');
+    if ((data.shelter || 0) >= 0.20) badges.push(`Shelter ${(data.shelter * 100).toFixed(0)}%`);
+    if (tr.oviparity !== undefined && tr.oviparity >= 0.50) badges.push('Oviparous');
     if ((data.stun_ticks || 0) > 0) badges.push(`Stunned (${data.stun_ticks}t)`);
     if ((data.web_ticks || 0) > 0) badges.push(`Webbed (${data.web_ticks}t)`);
     if (data.vision) {

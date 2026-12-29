@@ -37,6 +37,8 @@ struct CycleState {
     float season_phase = 0.0f;      // [0, 1)
     float global_sunlight = 1.0f;   // [0.02, 1.0]
     float global_temp_offset = 0.0f;
+    float tide_phase = 0.0f;        // [0, 1)
+    float tide_offset_z = 0.0f;     // World Z tidal offset from base_sea_level_z
 };
 
 struct TerrainDirtyRect {
@@ -78,7 +80,29 @@ public:
     }
     [[nodiscard]] Topology topology() const noexcept { return config_.topology; }
     [[nodiscard]] MapPreset map_preset() const noexcept { return config_.map_preset; }
-    [[nodiscard]] float sea_level_z() const noexcept { return config_.sea_level * config_.terrain_height_scale; }
+    [[nodiscard]] float base_sea_level_z() const noexcept { return config_.sea_level * config_.terrain_height_scale; }
+    // Static mean sea level (MSL) datum separating permanent aquatic bathymetry from terrestrial biomes.
+    [[nodiscard]] float sea_level_z() const noexcept { return base_sea_level_z(); }
+    // Dynamic intertidal sea level at arbitrary tick: base_sea_z + tide_amplitude * sin(2*pi*tick/period).
+    [[nodiscard]] float effective_sea_level_z(uint64_t tick) const noexcept {
+        const float base = base_sea_level_z();
+        if (config_.sea_level <= 0.0f || config_.tide_amplitude <= 0.0f || config_.tide_period_ticks == 0ULL) {
+            return base;
+        }
+        const float amp = std::min(config_.tide_amplitude, config_.terrain_height_scale * 0.45f);
+        const double phase = static_cast<double>(tick % config_.tide_period_ticks) /
+                             static_cast<double>(config_.tide_period_ticks);
+        const float offset = amp * std::sin(kTwoPi * static_cast<float>(phase));
+        return std::clamp(base + offset, 0.0f, config_.terrain_height_scale);
+    }
+    // Live dynamic intertidal sea level for the current simulation tick.
+    [[nodiscard]] float effective_sea_level_z() const noexcept {
+        const float base = base_sea_level_z();
+        if (config_.sea_level <= 0.0f || config_.tide_amplitude <= 0.0f) {
+            return base;
+        }
+        return std::clamp(base + cycle_.tide_offset_z, 0.0f, config_.terrain_height_scale);
+    }
     [[nodiscard]] float terrain_height_scale() const noexcept { return config_.terrain_height_scale; }
     [[nodiscard]] const CycleState& cycle_state() const noexcept { return cycle_; }
     [[nodiscard]] uint32_t passable_cell_count() const noexcept { return passable_cells_; }
@@ -93,8 +117,10 @@ public:
     [[nodiscard]] float sample_height(float wx, float wy) const noexcept;
     [[nodiscard]] Vec3 sample_normal(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_slope(float wx, float wy) const noexcept;
-    // Positive underwater (sea_level_z - height), negative above water on land.
+    // Positive underwater relative to static mean sea level (sea_level_z - height).
     [[nodiscard]] float sample_water_depth(float wx, float wy) const noexcept;
+    // Positive underwater relative to live dynamic tidal sea level (effective_sea_level_z - height).
+    [[nodiscard]] float sample_effective_water_depth(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_moisture(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_river_flux(float wx, float wy) const noexcept;
     [[nodiscard]] BiomeType sample_biome(float wx, float wy) const noexcept;
@@ -106,6 +132,8 @@ public:
     [[nodiscard]] float sample_detritus(float wx, float wy) const noexcept;
     [[nodiscard]] Vec2 sample_flow(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_updraft(float wx, float wy) const noexcept;
+    // Canopy (Forest/dense flora) & rock ledge/cliff shelter cover in [0, 1].
+    [[nodiscard]] float sample_shelter(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_pheromone(uint32_t channel, float wx, float wy) const noexcept;
     [[nodiscard]] Vec2 sample_pheromone_gradient(uint32_t channel, float wx, float wy) const noexcept;
     // Evaluates local biome background RGB [0, 1] for Eye vision contrast & camouflage.

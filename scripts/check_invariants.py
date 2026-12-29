@@ -164,6 +164,27 @@ def check_entity_pool_soa(errors: list[str]) -> None:
     if we_miss_copy:
         errors.append("WorldEffectPool::copy_dense_entry() does not copy SoA field(s): " + ", ".join(we_miss_copy))
 
+    # WorldObjectPool SoA sync (include/cc/world_objects.hpp <-> src/world_objects.cpp)
+    wo_hpp = strip_cpp_comments(read_text("include/cc/world_objects.hpp"))
+    wo_cpp = strip_cpp_comments(read_text("src/world_objects.cpp"))
+    wo_class = extract_brace_block(wo_hpp, r"class\s+WorldObjectPool\s*\{")
+    wo_public = wo_class.split("private:", 1)[0]
+    wo_fields = re.findall(r"std::vector<[^;]+?>\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;", wo_public)
+    if not wo_fields:
+        errors.append("include/cc/world_objects.hpp: failed to parse WorldObjectPool public SoA vector fields")
+        return
+    wo_init = extract_brace_block(wo_cpp, r"void\s+WorldObjectPool::init\s*\([^)]*\)\s*\{")
+    wo_copy = extract_brace_block(wo_cpp, r"void\s+WorldObjectPool::copy_dense_entry\s*\([^)]*\)\s*noexcept\s*\{")
+    wo_miss_init = [f for f in wo_fields if not re.search(rf"\b{re.escape(f)}\s*\.\s*(assign|resize)\s*\(", wo_init)]
+    wo_miss_copy = [
+        f for f in wo_fields
+        if not re.search(rf"\b{re.escape(f)}\s*\[\s*dst\s*\]\s*=\s*{re.escape(f)}\s*\[\s*src\s*\]", wo_copy)
+    ]
+    if wo_miss_init:
+        errors.append("WorldObjectPool::init() does not initialize SoA field(s): " + ", ".join(wo_miss_init))
+    if wo_miss_copy:
+        errors.append("WorldObjectPool::copy_dense_entry() does not copy SoA field(s): " + ", ".join(wo_miss_copy))
+
 
 def parse_cpp_enum_entries(text: str, enum_name: str) -> list[tuple[str, int]]:
     body = extract_brace_block(text, rf"enum\s+class\s+{re.escape(enum_name)}\s*:\s*uint8_t\s*\{{")
@@ -238,11 +259,13 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
                 f"Field layer shift mismatch for {cpp_name} vs FIELD_LAYER.{js_name}"
             )
 
-    # 4. Enum table lengths (OrganType, SkinPatternType, WorldEffectKind, BiomeType, MapPreset, StartOrigin)
+    # 4. Enum table lengths (OrganType, SkinPatternType, WorldEffectKind, ObjectKind, BiomeType, MapPreset, StartOrigin)
     we_hpp = strip_cpp_comments(read_text("include/cc/world_effects.hpp"))
+    wo_hpp = strip_cpp_comments(read_text("include/cc/world_objects.hpp"))
     organ_entries = [e for e in parse_cpp_enum_entries(morph_hpp, "OrganType") if e[0] != "Count"]
     pattern_entries = [e for e in parse_cpp_enum_entries(morph_hpp, "SkinPatternType") if e[0] != "Count"]
     effect_entries = [e for e in parse_cpp_enum_entries(we_hpp, "WorldEffectKind") if e[0] != "Count"]
+    obj_entries = [e for e in parse_cpp_enum_entries(wo_hpp, "ObjectKind") if e[0] != "Count"]
     biome_entries = [e for e in parse_cpp_enum_entries(field_hpp, "BiomeType") if e[0] != "Count"]
     preset_entries = [e for e in parse_cpp_enum_entries(types_hpp, "MapPreset") if e[0] != "Count"]
     origin_entries = [e for e in parse_cpp_enum_entries(types_hpp, "StartOrigin") if e[0] != "Count"]
@@ -261,12 +284,15 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
 
     js_we_block = extract_brace_block(proto_js, r"WORLD_EFFECT_KIND\s*=\s*\{")
     js_we_count = len(re.findall(r"\b[A-Z0-9_]+\s*:\s*\d+", js_we_block))
+    js_wo_block = extract_brace_block(proto_js, r"WORLD_OBJECT_KIND\s*=\s*\{")
+    js_wo_count = len(re.findall(r"\b[A-Z0-9_]+\s*:\s*\d+", js_wo_block))
 
     for label, cpp_n, js_n in [
         ("OrganType vs CELL_NAMES", len(organ_entries), count_js_string_array("CELL_NAMES")),
         ("OrganType vs CELL_COLORS", len(organ_entries), count_js_string_array("CELL_COLORS")),
         ("SkinPatternType vs SKIN_PATTERN_NAMES", len(pattern_entries), count_js_string_array("SKIN_PATTERN_NAMES")),
         ("WorldEffectKind vs WORLD_EFFECT_KIND", len(effect_entries), js_we_count),
+        ("ObjectKind vs WORLD_OBJECT_KIND", len(obj_entries), js_wo_count),
         ("BiomeType vs BIOME_NAMES", len(biome_entries), count_js_string_array("BIOME_NAMES")),
         ("MapPreset vs MAP_PRESETS", len(preset_entries), count_js_object_array("MAP_PRESETS")),
         ("StartOrigin vs START_ORIGINS", len(origin_entries), count_js_object_array("START_ORIGINS")),

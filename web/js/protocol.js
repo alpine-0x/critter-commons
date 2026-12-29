@@ -86,6 +86,12 @@ export const WORLD_EFFECT_KIND = {
   ACOUSTIC_RING: 5,
 };
 
+export const WORLD_OBJECT_KIND = {
+  CARCASS: 0,
+  EGG: 1,
+  FOOD_CACHE: 2,
+};
+
 function decodeUint16LE(dv, offset, count) {
   const arr = new Uint16Array(count);
   for (let i = 0; i < count; ++i) {
@@ -117,6 +123,7 @@ export class WorldClientState {
     this.latches = [];
     this.socialLinks = [];
     this.worldEffects = [];
+    this.worldObjects = [];
     this.microFauna = {
       count: 0,
       capacity: 0,
@@ -294,6 +301,7 @@ export class WorldClientState {
     this.latches = [];
     this.socialLinks = [];
     this.worldEffects = [];
+    this.worldObjects = [];
     this.microFauna.count = 0;
 
     const f = this.fields;
@@ -324,11 +332,11 @@ export class WorldClientState {
   }
 
   _decodeFrameDelta(dv) {
-    if (dv.byteLength < 76 || !this.world) return null;
+    if (dv.byteLength < 84 || !this.world) return null;
 
     // Fast structural bounds pre-validation so a truncated frame never mutates client state
     {
-      let probe = 44;
+      let probe = 48;
       const remCnt = dv.getUint32(probe, true); probe += 4;
       if (probe + remCnt * 4 + 4 > dv.byteLength) return null;
       probe += remCnt * 4;
@@ -356,7 +364,10 @@ export class WorldClientState {
       if (probe + mfCnt * 8 + 4 > dv.byteLength) return null;
       probe += mfCnt * 8;
       const efCnt = dv.getUint32(probe, true); probe += 4;
-      if (probe + efCnt * 36 > dv.byteLength) return null;
+      if (probe + efCnt * 36 + 4 > dv.byteLength) return null;
+      probe += efCnt * 36;
+      const woCnt = dv.getUint32(probe, true); probe += 4;
+      if (probe + woCnt * 32 > dv.byteLength) return null;
     }
 
     const now = performance.now();
@@ -381,6 +392,11 @@ export class WorldClientState {
     const dayPhase = dv.getFloat32(off, true); off += 4;
     const seasonPhase = dv.getFloat32(off, true); off += 4;
     const aliveCount = dv.getUint32(off, true); off += 4;
+    const seaZ = dv.getFloat32(off, true); off += 4;
+
+    if (Number.isFinite(seaZ)) {
+      this.world.seaZ = seaZ;
+    }
 
     if (isKeyframe || worldEpoch !== this.frameMeta.worldEpoch) {
       this._clearEntities();
@@ -399,6 +415,7 @@ export class WorldClientState {
       dayPhase,
       seasonPhase,
       aliveCount,
+      seaZ: this.world.seaZ,
     };
 
     // Snapshot previous poses for smooth 60 FPS interpolation over active near-AOI slots
@@ -698,6 +715,28 @@ export class WorldClientState {
       const bz = dv.getFloat32(off, true); off += 4;
       const radius = dv.getFloat32(off, true); off += 4;
       this.worldEffects[i] = { kind, flags: eFlags, ageFrac, r, g, b, x, y, z, bx, by, bz, radius };
+    }
+
+    // Section H: Interactive World Objects (32 bytes each: Carcasses, Eggs, FoodCaches)
+    if (off + 4 > dv.byteLength) return null;
+    const objCount = dv.getUint32(off, true); off += 4;
+    if (off + objCount * 32 > dv.byteLength) return null;
+    this.worldObjects = new Array(objCount);
+    for (let i = 0; i < objCount; ++i) {
+      const id = dv.getUint32(off, true); off += 4;
+      const kind = dv.getUint8(off); off += 1;
+      const oFlags = dv.getUint8(off); off += 1;
+      const progress = dv.getUint8(off) / 255.0; off += 1;
+      const r = dv.getUint8(off) / 255.0; off += 1;
+      const g = dv.getUint8(off) / 255.0; off += 1;
+      const b = dv.getUint8(off) / 255.0; off += 1;
+      const biomass = dv.getUint16(off, true) / 100.0; off += 2;
+      const x = dv.getFloat32(off, true); off += 4;
+      const y = dv.getFloat32(off, true); off += 4;
+      const z = dv.getFloat32(off, true); off += 4;
+      const radius = dv.getFloat32(off, true); off += 4;
+      const aux = dv.getFloat32(off, true); off += 4;
+      this.worldObjects[i] = { id, kind, flags: oFlags, progress, r, g, b, biomass, x, y, z, radius, aux };
     }
 
     return { type: 'frame_delta', meta: this.frameMeta };

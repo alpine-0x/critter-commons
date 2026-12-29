@@ -104,6 +104,7 @@ add_library(critter_core STATIC
     src/field_grid.cpp
     src/micro_fauna.cpp
     src/world_effects.cpp
+    src/world_objects.cpp
     src/simulation.cpp
     src/persistence.cpp
     src/net_utils.cpp
