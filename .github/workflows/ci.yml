@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run static invariants, JS syntax check, and JS unit tests
         run: ./scripts/check.sh --invariants-only
@@ -36,13 +36,11 @@ jobs:
         include:
           - label: GCC Release
             flags: --gcc --release
-            run_determinism: true
           - label: Clang Release
             flags: --clang --release
-            run_determinism: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install WASM & C++ toolchain dependencies
         run: |
@@ -52,9 +50,11 @@ jobs:
       - name: Build and run CTest suite
         run: ./scripts/build.sh ${{ matrix.flags }}
 
-      - name: Run determinism and matter conservation checks
-        if: matrix.run_determinism
-        run: ./scripts/check.sh --determinism
+      - name: Run StrictBitwise determinism and FastParallel matter conservation checks
+        run: |
+          BIN="$(./scripts/build.sh ${{ matrix.flags }} --print-build-dir)/critter_commons"
+          "$BIN" --benchmark --entities 400 --ticks 200 --preset archipelago --origin multi --deterministic --verify-determinism
+          "$BIN" --benchmark --entities 1200 --ticks 120 --preset archipelago --origin multi --fast-parallel
 
   sanitizers:
     name: Sanitizers (${{ matrix.label }})
@@ -65,10 +65,10 @@ jobs:
       matrix:
         include:
           - label: ASan + UBSan
-            flag: --asan
+            flags: --asan --relwithdebinfo
             disable_aslr: false
           - label: TSan
-            flag: --tsan
+            flags: --tsan --relwithdebinfo
             disable_aslr: true
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
@@ -76,7 +76,7 @@ jobs:
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install WASM & C++ toolchain dependencies
         run: |
@@ -86,9 +86,9 @@ jobs:
       - name: Build and run CTest under ${{ matrix.label }}
         run: |
           if [[ "${{ matrix.disable_aslr }}" == "true" ]]; then
-            setarch "$(uname -m)" -R ./scripts/build.sh ${{ matrix.flag }}
+            setarch "$(uname -m)" -R ./scripts/build.sh ${{ matrix.flags }}
           else
-            ./scripts/build.sh ${{ matrix.flag }}
+            ./scripts/build.sh ${{ matrix.flags }}
           fi
 
   cross-compiler-determinism:
@@ -97,7 +97,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install WASM & C++ toolchain dependencies
         run: |
@@ -121,6 +121,12 @@ jobs:
           if [[ -n "$GCC_HASH" && "$GCC_HASH" == "$CLANG_HASH" ]]; then
             echo "[PASS] GCC and Clang produced identical 4-thread State Hash $GCC_HASH"
           else
+            echo "[DEBUG] Checking GCC build without -march=native and checking libmvec symbols..."
+            nm -u "$GCC_DIR/critter_commons" | grep -E '_ZGV|sin|cos|exp|pow|fma' || true
+            cmake -S . -B /tmp/gcc-nonative -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCC_STRICT_FP_DETERMINISM=ON -DCC_ENABLE_NATIVE_OPT=OFF -DCC_BUILD_TESTS=OFF
+            cmake --build /tmp/gcc-nonative --parallel "$(nproc)"
+            GCC_NONATIVE_HASH="$(/tmp/gcc-nonative/critter_commons --deterministic --entities 300 --ticks 150 --seed 12345 --threads 4 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
+            echo "GCC (no -march=native) State Hash: $GCC_NONATIVE_HASH"
             echo "[FAIL] Cross-compiler hash mismatch: GCC='$GCC_HASH' vs Clang='$CLANG_HASH'" >&2
             exit 1
           fi
