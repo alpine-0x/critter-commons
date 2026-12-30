@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  invariants-and-js:
+    name: Invariants & JS
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run static invariants, JS syntax check, and JS unit tests
+        run: ./scripts/check.sh --invariants-only
+
+  build-and-test:
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: GCC Release
+            flags: --gcc --release
+            run_determinism: true
+          - label: Clang Release
+            flags: --clang --release
+            run_determinism: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WASM & C++ toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Build and run CTest suite
+        run: ./scripts/build.sh ${{ matrix.flags }}
+
+      - name: Run determinism and matter conservation checks
+        if: matrix.run_determinism
+        run: ./scripts/check.sh --determinism
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ASan + UBSan
+            flag: --asan
+            disable_aslr: false
+          - label: TSan
+            flag: --tsan
+            disable_aslr: true
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WASM & C++ toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Build and run CTest under ${{ matrix.label }}
+        run: |
+          if [[ "${{ matrix.disable_aslr }}" == "true" ]]; then
+            setarch "$(uname -m)" -R ./scripts/build.sh ${{ matrix.flag }}
+          else
+            ./scripts/build.sh ${{ matrix.flag }}
+          fi
+
+  cross-compiler-determinism:
+    name: Cross-Compiler Determinism
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WASM & C++ toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Build GCC and Clang (--strict-fp) and compare 4-thread State Hash
+        run: |
+          ./scripts/build.sh --gcc --release --strict-fp --no-test
+          GCC_DIR="$(./scripts/build.sh --gcc --release --strict-fp --print-build-dir)"
+
+          ./scripts/build.sh --clang --release --strict-fp --no-test
+          CLANG_DIR="$(./scripts/build.sh --clang --release --strict-fp --print-build-dir)"
+
+          GCC_HASH="$("$GCC_DIR/critter_commons" --deterministic --entities 300 --ticks 150 --seed 12345 --threads 4 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
+          CLANG_HASH="$("$CLANG_DIR/critter_commons" --deterministic --entities 300 --ticks 150 --seed 12345 --threads 4 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
+
+          echo "GCC   State Hash: $GCC_HASH"
+          echo "Clang State Hash: $CLANG_HASH"
+
+          if [[ -n "$GCC_HASH" && "$GCC_HASH" == "$CLANG_HASH" ]]; then
+            echo "[PASS] GCC and Clang produced identical 4-thread State Hash $GCC_HASH"
+          else
+            echo "[FAIL] Cross-compiler hash mismatch: GCC='$GCC_HASH' vs Clang='$CLANG_HASH'" >&2
+            exit 1
+          fi
+
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    needs:
+      - invariants-and-js
+      - build-and-test
+      - sanitizers
+      - cross-compiler-determinism
+    if: always()
+    steps:
+      - name: Verify all CI jobs passed
+        run: |
+          if [[ "${{ needs.invariants-and-js.result }}" != "success" ||
+                "${{ needs.build-and-test.result }}" != "success" ||
+                "${{ needs.sanitizers.result }}" != "success" ||
+                "${{ needs.cross-compiler-determinism.result }}" != "success" ]]; then
+            echo "One or more CI jobs failed:"
+            echo "  invariants-and-js:          ${{ needs.invariants-and-js.result }}"
+            echo "  build-and-test:             ${{ needs.build-and-test.result }}"
+            echo "  sanitizers:                 ${{ needs.sanitizers.result }}"
+            echo "  cross-compiler-determinism: ${{ needs.cross-compiler-determinism.result }}"
+            exit 1
+          fi
+          echo "All CI jobs succeeded."
