@@ -234,6 +234,170 @@ void test_3d_math_and_config_validation() {
     bad = cfg;
     bad.weather_mode = static_cast<cc::WeatherMode>(99U);
     CC_CHECK(bad.validate().has_value());
+
+    // Exhaustive WorldConfig::validate() invalid-case and exact-boundary checks.
+    auto check_invalid = [&](auto mutator) {
+        cc::WorldConfig wc = cfg;
+        mutator(wc);
+        CC_CHECK(wc.validate().has_value());
+    };
+    auto check_valid = [&](auto mutator) {
+        cc::WorldConfig wc = cfg;
+        mutator(wc);
+        CC_CHECK(!wc.validate().has_value());
+    };
+
+    // Spatial dimensions & grid bounds
+    check_invalid([](auto& wc) { wc.world_width = 0.0f; });
+    check_invalid([](auto& wc) { wc.world_width = -1.0f; });
+    check_invalid([&](auto& wc) { wc.world_width = nan; });
+    check_invalid([&](auto& wc) { wc.world_width = inf; });
+    check_invalid([](auto& wc) { wc.world_width = 65536.1f; });
+    check_valid([](auto& wc) { wc.world_width = 65536.0f; wc.spatial_cell_size = 64.0f; });
+    check_invalid([](auto& wc) { wc.world_height = 0.0f; });
+    check_invalid([](auto& wc) { wc.world_height = 65536.1f; });
+    check_valid([](auto& wc) { wc.world_height = 65536.0f; wc.spatial_cell_size = 64.0f; });
+    check_invalid([](auto& wc) { wc.grid_width = 3U; });
+    check_invalid([](auto& wc) { wc.grid_height = 3U; });
+    check_valid([](auto& wc) { wc.grid_width = 4U; wc.grid_height = 4U; });
+    check_invalid([](auto& wc) { wc.grid_width = 4097U; wc.grid_height = 4096U; });
+    check_valid([](auto& wc) { wc.grid_width = 4096U; wc.grid_height = 4096U; });
+    check_invalid([](auto& wc) { wc.spatial_cell_size = 0.0f; });
+    check_invalid([&](auto& wc) { wc.spatial_cell_size = nan; });
+    check_invalid([](auto& wc) { wc.world_width = 4096.0f; wc.spatial_cell_size = 0.05f; }); // est_cols > 65536
+    check_invalid([](auto& wc) { wc.world_height = 4096.0f; wc.spatial_cell_size = 0.05f; }); // est_rows > 65536
+    check_invalid([](auto& wc) { wc.world_width = 4096.0f; wc.world_height = 4097.0f; wc.spatial_cell_size = 1.0f; });
+    check_valid([](auto& wc) { wc.world_width = 4096.0f; wc.world_height = 4096.0f; wc.spatial_cell_size = 1.0f; });
+
+    // Execution, entities & multi-rate strides
+    check_invalid([](auto& wc) { wc.dt = 0.0f; });
+    check_invalid([&](auto& wc) { wc.dt = nan; });
+    check_invalid([](auto& wc) { wc.max_entities = 0U; wc.initial_entities = 0U; });
+    check_invalid([](auto& wc) { wc.max_entities = 100U; wc.initial_entities = 101U; });
+    check_valid([](auto& wc) { wc.max_entities = 100U; wc.initial_entities = 100U; });
+    check_invalid([](auto& wc) { wc.determinism_mode = static_cast<cc::DeterminismMode>(2U); });
+    check_valid([](auto& wc) { wc.determinism_mode = cc::DeterminismMode::StrictBitwise; });
+    check_invalid([](auto& wc) { wc.perception_stride_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.perception_stride_ticks = 17U; });
+    check_invalid([](auto& wc) { wc.field_step_interval_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.field_step_interval_ticks = 17U; });
+    check_invalid([](auto& wc) { wc.brain_cruise_stride_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.brain_cruise_stride_ticks = 9U; });
+    check_invalid([](auto& wc) { wc.fk_cruise_stride_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.fk_cruise_stride_ticks = 9U; });
+    check_valid([](auto& wc) {
+        wc.perception_stride_ticks = 16U;
+        wc.field_step_interval_ticks = 16U;
+        wc.brain_cruise_stride_ticks = 8U;
+        wc.fk_cruise_stride_ticks = 8U;
+    });
+
+    // Terrain, enums, weather, cycles & 3D physics
+    check_invalid([](auto& wc) { wc.map_preset = static_cast<cc::MapPreset>(6U); });
+    check_invalid([](auto& wc) { wc.start_origin = static_cast<cc::StartOrigin>(2U); });
+    check_invalid([](auto& wc) { wc.weather_intensity = -0.01f; });
+    check_invalid([](auto& wc) { wc.weather_intensity = 3.01f; });
+    check_valid([](auto& wc) { wc.weather_intensity = 0.0f; });
+    check_valid([](auto& wc) { wc.weather_intensity = 3.0f; });
+    check_invalid([](auto& wc) { wc.sea_level = -0.01f; });
+    check_invalid([](auto& wc) { wc.sea_level = 1.01f; });
+    check_valid([](auto& wc) { wc.sea_level = 0.0f; });
+    check_valid([](auto& wc) { wc.sea_level = 1.0f; });
+    check_invalid([&](auto& wc) { wc.terrain_height_scale = nan; });
+    check_invalid([](auto& wc) { wc.erosion_droplets = 2000001U; });
+    check_valid([](auto& wc) { wc.erosion_droplets = 2000000U; });
+    check_invalid([](auto& wc) { wc.buoyancy_strength = -1.0f; });
+    check_invalid([](auto& wc) { wc.water_drag = -0.1f; });
+    check_invalid([](auto& wc) { wc.ground_friction = -0.1f; });
+    check_invalid([](auto& wc) { wc.oxygen_drain_rate = -0.1f; });
+    check_invalid([](auto& wc) { wc.desiccation_rate = -0.1f; });
+    check_invalid([&](auto& wc) { wc.rock_threshold = inf; });
+    check_invalid([&](auto& wc) { wc.base_temperature = nan; });
+    check_valid([](auto& wc) { wc.base_temperature = -15.0f; });
+    check_invalid([&](auto& wc) { wc.temp_lat_gradient = nan; });
+    check_invalid([&](auto& wc) { wc.temp_season_amp = inf; });
+    check_invalid([&](auto& wc) { wc.temp_day_amp = nan; });
+    check_invalid([](auto& wc) { wc.day_length_ticks = 0ULL; });
+    check_invalid([](auto& wc) { wc.season_length_ticks = 0ULL; });
+    check_valid([](auto& wc) { wc.day_length_ticks = 1ULL; wc.season_length_ticks = 1ULL; });
+
+    // Nutrient, flow, pheromones
+    check_invalid([](auto& wc) { wc.initial_plant_biomass = -0.1f; });
+    check_invalid([](auto& wc) { wc.plant_carrying_capacity = -0.1f; });
+    check_invalid([](auto& wc) { wc.plant_growth_rate = -0.1f; });
+    check_invalid([](auto& wc) { wc.detritus_decay_rate = -0.1f; });
+    check_invalid([](auto& wc) { wc.nutrient_diffusion = -0.1f; });
+    check_invalid([](auto& wc) { wc.nutrient_advection = -0.1f; });
+    check_invalid([](auto& wc) { wc.detritus_advection = -0.1f; });
+    check_invalid([](auto& wc) { wc.current_strength = -0.1f; });
+    check_invalid([](auto& wc) { wc.flow_drag = -0.1f; });
+    for (int ch = 0; ch < 3; ++ch) {
+        check_invalid([ch](auto& wc) { wc.pheromone_diffusion[ch] = -0.01f; });
+        check_invalid([ch](auto& wc) { wc.pheromone_decay[ch] = -0.01f; });
+    }
+
+    // Entity physics, vision, restitution & ecology
+    check_invalid([](auto& wc) { wc.entity_radius = 0.0f; });
+    check_invalid([](auto& wc) { wc.hex_cell_radius = 0.0f; });
+    check_invalid([](auto& wc) { wc.sensor_radius = -1.0f; });
+    check_invalid([](auto& wc) { wc.eye_vision_range = -1.0f; });
+    check_invalid([](auto& wc) { wc.eye_half_fov = 0.0f; });
+    check_invalid([](auto& wc) { wc.eye_half_fov = cc::kPi + 0.01f; });
+    check_valid([](auto& wc) { wc.eye_half_fov = cc::kPi; });
+    check_invalid([](auto& wc) { wc.max_speed = -1.0f; });
+    check_invalid([](auto& wc) { wc.max_omega = -1.0f; });
+    check_invalid([](auto& wc) { wc.linear_drag = -1.0f; });
+    check_invalid([](auto& wc) { wc.angular_drag = -1.0f; });
+    check_invalid([](auto& wc) { wc.restitution = -0.01f; });
+    check_invalid([](auto& wc) { wc.restitution = 1.01f; });
+    check_valid([](auto& wc) { wc.restitution = 1.0f; });
+    check_invalid([](auto& wc) { wc.basal_energy_burn = -0.1f; });
+    check_invalid([](auto& wc) { wc.mouth_bite_energy_gain = -0.1f; });
+    check_invalid([](auto& wc) { wc.spore_launch_speed = -0.1f; });
+
+    // Genetics, reproduction & abiogenesis
+    check_invalid([](auto& wc) { wc.mutation_rate_scale = -0.1f; });
+    check_invalid([](auto& wc) { wc.sexual_energy_cost_scale = 0.0f; });
+    check_invalid([](auto& wc) { wc.sexual_energy_cost_scale = 2.01f; });
+    check_valid([](auto& wc) { wc.sexual_energy_cost_scale = 2.0f; });
+    check_invalid([](auto& wc) { wc.repro_min_energy = -0.1f; });
+    check_invalid([](auto& wc) { wc.mating_distance_threshold = -0.1f; });
+    check_invalid([](auto& wc) { wc.speciation_threshold = -0.1f; });
+    check_invalid([](auto& wc) { wc.abiogenesis_interval_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.abiogenesis_batch = 0U; });
+
+    // Socialization
+    check_invalid([](auto& wc) { wc.social_radius = -1.0f; });
+    check_invalid([](auto& wc) { wc.max_group_size = 1U; });
+    check_valid([](auto& wc) { wc.max_group_size = 2U; });
+    check_invalid([](auto& wc) { wc.social_update_interval_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.pack_flank_damage_bonus = -0.1f; });
+    check_invalid([](auto& wc) { wc.pack_flank_damage_cap = -0.1f; });
+    check_invalid([](auto& wc) { wc.dominance_spar_damage_scale = -0.1f; });
+    check_invalid([](auto& wc) { wc.dominance_spar_damage_scale = 1.01f; });
+    check_valid([](auto& wc) { wc.dominance_spar_damage_scale = 1.0f; });
+    check_invalid([](auto& wc) { wc.parental_feed_rate = -0.1f; });
+    check_invalid([](auto& wc) { wc.parental_biomass_feed_rate = -0.1f; });
+
+    // Aerodynamics & micro-fauna
+    check_invalid([](auto& wc) { wc.aero_lift_scale = -0.1f; });
+    check_invalid([](auto& wc) { wc.aero_flap_scale = -0.1f; });
+    check_invalid([](auto& wc) { wc.aero_updraft_scale = -0.1f; });
+    check_invalid([](auto& wc) { wc.wing_energy_cost = -0.1f; });
+    check_invalid([](auto& wc) { wc.micro_eat_energy_scale = -0.1f; });
+    check_invalid([](auto& wc) { wc.max_micro_fauna = 524289U; });
+    check_invalid([](auto& wc) { wc.max_micro_fauna = 100U; wc.initial_micro_fauna = 101U; });
+    check_valid([](auto& wc) { wc.max_micro_fauna = 524288U; wc.initial_micro_fauna = 524288U; });
+
+    // World objects & tides
+    check_invalid([](auto& wc) { wc.max_world_objects = 16385U; });
+    check_valid([](auto& wc) { wc.max_world_objects = 16384U; });
+    check_invalid([](auto& wc) { wc.carcass_decay_rate = -0.1f; });
+    check_invalid([](auto& wc) { wc.egg_incubation_ticks = 0U; });
+    check_invalid([](auto& wc) { wc.tide_amplitude = -0.1f; });
+    check_invalid([](auto& wc) { wc.tide_amplitude = 200.01f; });
+    check_valid([](auto& wc) { wc.tide_amplitude = 200.0f; });
+    check_invalid([](auto& wc) { wc.tide_period_ticks = 0ULL; });
 }
 
 void test_presets_determinism_biomes_normals_and_rivers() {

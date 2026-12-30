@@ -16,7 +16,7 @@ const PLASTIC_RULE_NAMES = ['Hebbian', 'AntiHebb', 'ModOnly'];
 const DRIVE_CSS_CLASSES = ['hunger', 'fear', 'mating', 'social', 'fatigue'];
 
 // Map OrganType (0..17) to unified 11-organ faceted atlas index (0..10)
-const ORGAN_TYPE_TO_ATLAS = [
+export const ORGAN_TYPE_TO_ATLAS = [
   0,  // 0 Core -> BodyPrism
   6,  // 1 Mouth -> MouthMandibles
   2,  // 2 Spike -> SpikeHorn
@@ -45,14 +45,14 @@ function getOrganAtlas() {
   return _cachedAtlas;
 }
 
-function hexToRgb(hex) {
+export function hexToRgb(hex) {
   const clean = (hex || '#94a3b8').replace('#', '');
   const n = parseInt(clean, 16);
   if (!Number.isFinite(n)) return [148, 163, 184];
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
-function distPointToSeg2D(px, py, ax, ay, bx, by) {
+export function distPointToSeg2D(px, py, ax, ay, bx, by) {
   const vx = bx - ax, vy = by - ay;
   const wx = px - ax, wy = py - ay;
   const lenSq = vx * vx + vy * vy;
@@ -61,7 +61,7 @@ function distPointToSeg2D(px, py, ax, ay, bx, by) {
   return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
 }
 
-function distPointToPolyline2D(px, py, pts) {
+export function distPointToPolyline2D(px, py, pts) {
   let best = Infinity;
   for (let i = 0; i < pts.length - 1; ++i) {
     const d = distPointToSeg2D(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);

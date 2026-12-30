@@ -143,6 +143,107 @@ void test_ws_frame_codec_and_edge_cases() {
         std::vector<cc::WsFrame> out;
         CC_CHECK(small_dec.feed(wire, out) == cc::WsDecodeStatus::PayloadTooLarge);
     }
+
+    // RSV bits != 0 rejected
+    for (uint8_t rsv_bit : {uint8_t{0x40U}, uint8_t{0x20U}, uint8_t{0x10U}}) {
+        cc::WsFrameDecoder err_dec(1024U, true);
+        auto wire = cc::ws_encode_text("hi", true);
+        wire[0] = static_cast<uint8_t>(wire[0] | rsv_bit);
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(wire, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // Fragmented control frame (FIN=0, Ping) rejected
+    {
+        cc::WsFrameDecoder err_dec(1024U, true);
+        auto wire = cc::ws_encode_frame(cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("p"), 1, true);
+        wire[0] = static_cast<uint8_t>(wire[0] & 0x7FU); // clear FIN
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(wire, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // Control frame with payload length > 125 rejected
+    {
+        cc::WsFrameDecoder err_dec(1024U, true);
+        std::vector<uint8_t> big_ping(126, 0x41);
+        auto wire = cc::ws_encode_frame(cc::WsOpcode::Ping, big_ping.data(), big_ping.size(), true);
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(wire, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // Unknown opcodes (0x3 non-control, 0xB control) rejected
+    for (uint8_t bad_op : {uint8_t{0x3U}, uint8_t{0xBU}}) {
+        cc::WsFrameDecoder err_dec(1024U, true);
+        auto wire = cc::ws_encode_text("x", true);
+        wire[0] = static_cast<uint8_t>(0x80U | bad_op);
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(wire, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // Unexpected Continuation frame when not in a fragmented message rejected
+    {
+        cc::WsFrameDecoder err_dec(1024U, true);
+        auto wire = cc::ws_encode_frame(cc::WsOpcode::Continuation, reinterpret_cast<const uint8_t*>("c"), 1, true);
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(wire, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // New data frame mid-fragment rejected (FIN=0 Text followed by FIN=1 Binary/Text)
+    for (cc::WsOpcode next_op : {cc::WsOpcode::Text, cc::WsOpcode::Binary}) {
+        cc::WsFrameDecoder err_dec(1024U, true);
+        auto frag1 = cc::ws_encode_frame(cc::WsOpcode::Text, reinterpret_cast<const uint8_t*>("part1"), 5, true);
+        frag1[0] = static_cast<uint8_t>(frag1[0] & 0x7FU); // FIN=0
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(frag1, out) == cc::WsDecodeStatus::Ok);
+        CC_CHECK_EQ(out.size(), 0U);
+        auto mid = cc::ws_encode_frame(next_op, reinterpret_cast<const uint8_t*>("part2"), 5, true);
+        CC_CHECK(err_dec.feed(mid, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // 64-bit extended payload length with MSB=1 rejected per RFC 6455
+    {
+        cc::WsFrameDecoder err_dec(1024U * 1024U, true);
+        std::vector<uint8_t> wire = {
+            0x82U,                   // FIN=1, Binary
+            0xFFU,                   // MASK=1, len=127
+            0x80U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U, // 64-bit len with MSB=1
+            0x01U, 0x02U, 0x03U, 0x04U, // mask key
+            0xAAU
+        };
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(err_dec.feed(wire, out) == cc::WsDecodeStatus::ProtocolError);
+    }
+
+    // reset() discards partial fragment state so a fresh complete message succeeds cleanly
+    {
+        cc::WsFrameDecoder rdec(1024U, true);
+        auto frag1 = cc::ws_encode_frame(cc::WsOpcode::Text, reinterpret_cast<const uint8_t*>("stale"), 5, true);
+        frag1[0] = static_cast<uint8_t>(frag1[0] & 0x7FU); // FIN=0
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(rdec.feed(frag1, out) == cc::WsDecodeStatus::Ok);
+        CC_CHECK_EQ(out.size(), 0U);
+        rdec.reset();
+        auto fresh = cc::ws_encode_text("fresh", true);
+        CC_CHECK(rdec.feed(fresh, out) == cc::WsDecodeStatus::Ok);
+        CC_CHECK_EQ(out.size(), 1U);
+        CC_CHECK(out[0].opcode == cc::WsOpcode::Text);
+        CC_CHECK_EQ(std::string(out[0].payload.begin(), out[0].payload.end()), "fresh");
+    }
+
+    // require_masked=false accepts both unmasked and masked frames
+    {
+        cc::WsFrameDecoder udec(1024U, false);
+        auto unmasked = cc::ws_encode_text("server_msg", false);
+        auto masked = cc::ws_encode_text("client_msg", true);
+        std::vector<uint8_t> stream = unmasked;
+        stream.insert(stream.end(), masked.begin(), masked.end());
+        std::vector<cc::WsFrame> out;
+        CC_CHECK(udec.feed(stream, out) == cc::WsDecodeStatus::Ok);
+        CC_CHECK_EQ(stream.size(), 0U);
+        CC_CHECK_EQ(out.size(), 2U);
+        CC_CHECK_EQ(std::string(out[0].payload.begin(), out[0].payload.end()), "server_msg");
+        CC_CHECK_EQ(std::string(out[1].payload.begin(), out[1].payload.end()), "client_msg");
+    }
 }
 
 void test_http_and_json_parsers() {
@@ -1032,6 +1133,355 @@ void test_v4_paused_selected_id_macro_refresh() {
     CC_CHECK_EQ(p2.struct_ids[0], 102ULL);
 }
 
+void test_http_query_json_mime_edge_cases() {
+    // 1. parse_http_request edge cases
+    {
+        cc::HttpRequest req{};
+        size_t consumed = 0;
+
+        // HTTP/1.0 accepted
+        const std::string h10 = "GET /index.html HTTP/1.0\r\nHost: localhost\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(h10.data()), h10.size(), req, consumed
+        ) == cc::HttpParseStatus::Complete);
+        CC_CHECK_EQ(consumed, h10.size());
+        CC_CHECK_EQ(req.method, "GET");
+        CC_CHECK_EQ(req.path, "/index.html");
+
+        // HTTP/2.0 rejected
+        const std::string h20 = "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(h20.data()), h20.size(), req, consumed
+        ) == cc::HttpParseStatus::Error);
+
+        // Malformed request lines
+        for (const std::string& bad_line : {
+                 std::string("\r\nHost: a\r\n\r\n"),
+                 std::string("GET\r\nHost: a\r\n\r\n"),
+                 std::string("GET /\r\nHost: a\r\n\r\n")
+             }) {
+            CC_CHECK(cc::parse_http_request(
+                reinterpret_cast<const uint8_t*>(bad_line.data()), bad_line.size(), req, consumed
+            ) == cc::HttpParseStatus::Error);
+        }
+
+        // Header missing ':' or empty header name
+        const std::string no_colon = "GET / HTTP/1.1\r\nMalformedHeader\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(no_colon.data()), no_colon.size(), req, consumed
+        ) == cc::HttpParseStatus::Error);
+
+        const std::string empty_name = "GET / HTTP/1.1\r\n: value\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(empty_name.data()), empty_name.size(), req, consumed
+        ) == cc::HttpParseStatus::Error);
+
+        // Header > max_header_bytes (both without and with CRLFCRLF)
+        const std::string too_big_no_end = "GET / HTTP/1.1\r\nX-Pad: 1234567890";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(too_big_no_end.data()), too_big_no_end.size(), req, consumed, 16U
+        ) == cc::HttpParseStatus::Error);
+
+        const std::string too_big_with_end = "GET / HTTP/1.1\r\nX-Pad: 1234567890\r\n\r\n";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(too_big_with_end.data()), too_big_with_end.size(), req, consumed, 16U
+        ) == cc::HttpParseStatus::Error);
+
+        // Invalid Content-Length values (-1, non-numeric, +5, empty)
+        for (const std::string& cl_val : {
+                 std::string("-1"),
+                 std::string("12abc"),
+                 std::string("+5"),
+                 std::string("")
+             }) {
+            const std::string bad_cl =
+                "POST /api/world/upload HTTP/1.1\r\nContent-Length: " + cl_val + "\r\n\r\n";
+            CC_CHECK(cc::parse_http_request(
+                reinterpret_cast<const uint8_t*>(bad_cl.data()), bad_cl.size(), req, consumed
+            ) == cc::HttpParseStatus::Error);
+        }
+
+        // Transfer-Encoding: identity accepted
+        const std::string te_id =
+            "POST /api/world/upload HTTP/1.1\r\n"
+            "Transfer-Encoding: identity\r\n"
+            "Content-Length: 3\r\n\r\nXYZ";
+        CC_CHECK(cc::parse_http_request(
+            reinterpret_cast<const uint8_t*>(te_id.data()), te_id.size(), req, consumed
+        ) == cc::HttpParseStatus::Complete);
+        CC_CHECK_EQ(std::string(req.body.begin(), req.body.end()), "XYZ");
+    }
+
+    // 2. parse_query_params URL decoding
+    {
+        const auto params = cc::parse_query_params("a=hello+world&b=%2Fpath%20to%2Ffile&bad=%ZZ&trunc=%A&&flag");
+        CC_CHECK_EQ(params.at("a"), "hello world");
+        CC_CHECK_EQ(params.at("b"), "/path to/file");
+        CC_CHECK_EQ(params.at("bad"), "%ZZ");
+        CC_CHECK_EQ(params.at("trunc"), "%A");
+        CC_CHECK_EQ(params.at("flag"), "");
+    }
+
+    // 3. json_escape control characters & quotes
+    {
+        const std::string input = std::string("a\x01\x1f\b\f\n\r\t\"\\z");
+        const std::string escaped = cc::json_escape(input);
+        CC_CHECK_EQ(escaped, "a\\u0001\\u001f\\b\\f\\n\\r\\t\\\"\\\\z");
+    }
+
+    // 4. parse_flat_json_object unicode escapes, scientific notation, overflow/Inf/NaN, non-flat rejection
+    {
+        std::unordered_map<std::string, cc::JsonValue> obj;
+        CC_CHECK(cc::parse_flat_json_object(
+            "{\"s\":\"\\u0041\\u000a\\u00e9\",\"sci1\":1.5e-3,\"sci2\":-2E+4}", obj
+        ));
+        CC_CHECK_EQ(obj["s"].str_val, "A\n?");
+        CC_CHECK_NEAR(obj["sci1"].num_val, 0.0015, 1e-9);
+        CC_CHECK_NEAR(obj["sci2"].num_val, -20000.0, 1e-6);
+
+        // Overflow / Inf / NaN / bad escapes / nested objects rejected
+        CC_CHECK(!cc::parse_flat_json_object("{\"x\":1e500}", obj));
+        CC_CHECK(!cc::parse_flat_json_object("{\"x\":-1e999}", obj));
+        CC_CHECK(!cc::parse_flat_json_object("{\"x\":NaN}", obj));
+        CC_CHECK(!cc::parse_flat_json_object("{\"x\":Infinity}", obj));
+        CC_CHECK(!cc::parse_flat_json_object("{\"x\":\"\\u12XZ\"}", obj));
+        CC_CHECK(!cc::parse_flat_json_object("{\"x\":\"\\u12\"}", obj));
+        CC_CHECK(!cc::parse_flat_json_object("{\"nested\":{\"a\":1}}", obj));
+    }
+
+    // 5. guess_mime_type coverage
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/index.html")), "text/html; charset=utf-8");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/page.htm")), "text/html; charset=utf-8");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/app.js")), "application/javascript; charset=utf-8");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/mod.mjs")), "application/javascript; charset=utf-8");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/styles.css")), "text/css; charset=utf-8");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/data.json")), "application/json; charset=utf-8");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/icon.svg")), "image/svg+xml");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/tex.png")), "image/png");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/favicon.ico")), "image/x-icon");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/client_core.wasm")), "application/wasm");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/readme.txt")), "application/octet-stream");
+    CC_CHECK_EQ(std::string(cc::guess_mime_type("/noext")), "application/octet-stream");
+}
+
+void test_phylogeny_inspector_and_delta_edge_cases() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 0;
+    cfg.max_entities = 64;
+    cfg.initial_micro_fauna = 0;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 2.0f;
+    cfg.num_threads = 1;
+
+    cc::Simulation sim(cfg);
+
+    // 1. encode_inspector_json on nonexistent entity ID
+    {
+        const std::string missing = cc::encode_inspector_json(sim, 999999999ULL);
+        CC_CHECK(missing.find("\"type\":\"inspector\"") != std::string::npos);
+        CC_CHECK(missing.find("\"found\":false") != std::string::npos);
+        CC_CHECK(missing.find("\"id\":999999999") != std::string::npos);
+    }
+
+    // 2. encode_phylogeny_json structure, sorting (extant alive desc -> extinct peak desc), and max_clades
+    {
+        const cc::Genome g1 = cc::make_archetype_genome(0U);
+        const cc::Genome g2 = cc::make_archetype_genome(1U);
+        const cc::Genome g3 = cc::make_archetype_genome(2U);
+        const cc::Genome g4 = cc::make_archetype_genome(3U);
+
+        // Species 1: 1 spawned, then killed (extinct, peak=1)
+        const auto h1 = sim.spawn_genome_at(g1, 100.0f, 100.0f, 1U, 0U);
+        CC_CHECK(h1.is_valid());
+        const uint64_t id1 = sim.entities().id[sim.entities().resolve_dense(h1)];
+
+        // Species 2: 3 spawned, then killed (extinct, peak=3)
+        std::vector<uint64_t> ids2;
+        for (int k = 0; k < 3; ++k) {
+            const auto h = sim.spawn_genome_at(g2, 150.0f + static_cast<float>(k) * 15.0f, 150.0f, 2U, 0U);
+            CC_CHECK(h.is_valid());
+            ids2.push_back(sim.entities().id[sim.entities().resolve_dense(h)]);
+        }
+
+        // Species 3: 1 alive
+        CC_CHECK(sim.spawn_genome_at(g3, 250.0f, 250.0f, 3U, 0U).is_valid());
+
+        // Species 4: 2 alive
+        CC_CHECK(sim.spawn_genome_at(g4, 300.0f, 300.0f, 4U, 0U).is_valid());
+        CC_CHECK(sim.spawn_genome_at(g4, 320.0f, 300.0f, 4U, 0U).is_valid());
+
+        CC_CHECK(sim.kill_entity_by_id(id1));
+        for (uint64_t eid : ids2) {
+            CC_CHECK(sim.kill_entity_by_id(eid));
+        }
+
+        const std::string phylo_all = cc::encode_phylogeny_json(sim, 200U);
+        CC_CHECK(phylo_all.find("\"type\":\"phylogeny\"") != std::string::npos);
+        CC_CHECK(phylo_all.find("\"total\":4") != std::string::npos);
+        CC_CHECK(phylo_all.find("\"extant\":2") != std::string::npos);
+
+        // Verify exact sort order: id:4 (alive 2) -> id:3 (alive 1) -> id:2 (extinct peak 3) -> id:1 (extinct peak 1)
+        const size_t pos4 = phylo_all.find("\"id\":4");
+        const size_t pos3 = phylo_all.find("\"id\":3");
+        const size_t pos2 = phylo_all.find("\"id\":2");
+        const size_t pos1 = phylo_all.find("\"id\":1");
+        CC_CHECK(pos4 != std::string::npos && pos3 != std::string::npos &&
+                 pos2 != std::string::npos && pos1 != std::string::npos);
+        CC_CHECK(pos4 < pos3 && pos3 < pos2 && pos2 < pos1);
+
+        // max_clades = 2 keeps only top 2 clades (id:4 and id:3) while reporting total:4, extant:2
+        const std::string phylo_top2 = cc::encode_phylogeny_json(sim, 2U);
+        CC_CHECK(phylo_top2.find("\"total\":4") != std::string::npos);
+        CC_CHECK(phylo_top2.find("\"extant\":2") != std::string::npos);
+        CC_CHECK(phylo_top2.find("\"id\":4") != std::string::npos);
+        CC_CHECK(phylo_top2.find("\"id\":3") != std::string::npos);
+        CC_CHECK(phylo_top2.find("\"id\":2") == std::string::npos);
+        CC_CHECK(phylo_top2.find("\"id\":1") == std::string::npos);
+    }
+
+    // 3. DeltaEncoderState::reset() & epoch-change automatic keyframe
+    {
+        auto snap = cc::capture_frame_snapshot(sim, 1U, false, false, 10, 60.0f, false);
+        cc::DeltaEncoderState enc;
+        CC_CHECK(enc.needs_keyframe());
+        const auto kf1 = enc.encode_delta(snap, false);
+        CC_CHECK((kf1[2] & cc::kFrameFlagKeyframe) != 0U);
+        CC_CHECK(!enc.needs_keyframe());
+
+        const auto d_same = enc.encode_delta(snap, false);
+        CC_CHECK((d_same[2] & cc::kFrameFlagKeyframe) == 0U);
+        const auto p_same = parse_v4_frame_counts(d_same, 512.0f, 512.0f);
+        CC_CHECK_EQ(p_same.st_cnt, 0U);
+        CC_CHECK_EQ(p_same.kin_cnt, 0U);
+
+        // reset() forces next encode_delta to be a keyframe
+        enc.reset();
+        CC_CHECK(enc.needs_keyframe());
+        const auto kf2 = enc.encode_delta(snap, false);
+        CC_CHECK((kf2[2] & cc::kFrameFlagKeyframe) != 0U);
+        const auto p_kf2 = parse_v4_frame_counts(kf2, 512.0f, 512.0f);
+        CC_CHECK_EQ(p_kf2.st_cnt, static_cast<uint32_t>(snap.entities.size()));
+
+        // World epoch change automatically triggers keyframe even with force_keyframe=false
+        snap.world_epoch = 2U;
+        const auto kf_epoch = enc.encode_delta(snap, false);
+        CC_CHECK((kf_epoch[2] & cc::kFrameFlagKeyframe) != 0U);
+        const auto p_ep = parse_v4_frame_counts(kf_epoch, 512.0f, 512.0f);
+        CC_CHECK_EQ(p_ep.st_cnt, static_cast<uint32_t>(snap.entities.size()));
+    }
+
+    // 4. kMaxNearStreamEntities overflow promotes excess entities to Section C_Macro
+    {
+        const uint32_t total = cc::kMaxNearStreamEntities + 10U;
+        cc::FrameSnapshot big_snap{};
+        big_snap.tick = 1ULL;
+        big_snap.world_epoch = 1U;
+        big_snap.world_width = 512.0f;
+        big_snap.world_height = 512.0f;
+        big_snap.max_z_wire = 200.0f;
+        big_snap.topology = cc::Topology::Bounded;
+        big_snap.slot_capacity = total;
+        big_snap.entities.resize(total);
+        big_snap.segments.resize(total);
+        for (uint32_t i = 0U; i < total; ++i) {
+            cc::SnapshotEntity& se = big_snap.entities[i];
+            se.slot = i;
+            se.id = 1000ULL + i;
+            se.species_id = 1U;
+            se.struct_hash = 77U;
+            se.x = 256.0f;
+            se.y = 256.0f;
+            se.z = 20.0f;
+            se.grown_count = 1U;
+            se.segment_offset = i;
+        }
+
+        cc::ClientViewState view{};
+        view.has_view = true;
+        view.cam_x = 256.0f;
+        view.cam_y = 256.0f;
+        view.aoi_radius = 1000.0f;
+        view.px_per_unit = 1.0f;
+        view.has_bounds = false;
+
+        cc::DeltaEncoderState enc;
+        const auto pkt = enc.encode_delta(big_snap, true, view);
+        const auto p = parse_v4_frame_counts(pkt, 512.0f, 512.0f);
+        CC_CHECK((p.flags & cc::kFrameFlagHasMacro) != 0U);
+        CC_CHECK_EQ(p.st_cnt, cc::kMaxNearStreamEntities);
+        CC_CHECK_EQ(p.kin_cnt, cc::kMaxNearStreamEntities);
+        CC_CHECK_EQ(p.macro_cnt, 10U);
+    }
+
+    // 5. in_view_bounds toroidal full-world span & inverted bounds (toroidal + bounded)
+    {
+        auto make_bounds_snap = [](cc::Topology topo) {
+            cc::FrameSnapshot s{};
+            s.tick = 1ULL;
+            s.world_epoch = 1U;
+            s.world_width = 512.0f;
+            s.world_height = 512.0f;
+            s.max_z_wire = 200.0f;
+            s.topology = topo;
+            s.slot_capacity = 4U;
+            for (uint32_t i = 0U; i < 3U; ++i) {
+                cc::SnapshotEntity se{};
+                se.slot = i;
+                se.id = 10ULL + i;
+                se.species_id = 1U;
+                se.x = 100.0f + static_cast<float>(i) * 150.0f;
+                se.y = 100.0f + static_cast<float>(i) * 150.0f;
+                se.z = 20.0f;
+                se.grown_count = 1U;
+                se.segment_offset = i;
+                s.entities.push_back(se);
+                s.segments.push_back(cc::SnapshotSegment{});
+
+                cc::SnapshotMicroFauna mf{};
+                mf.x_q = static_cast<uint16_t>(std::lround((se.x / 512.0f) * 65535.0f));
+                mf.y_q = static_cast<uint16_t>(std::lround((se.y / 512.0f) * 65535.0f));
+                s.micro_fauna.push_back(mf);
+            }
+            return s;
+        };
+
+        const auto tor_snap = make_bounds_snap(cc::Topology::Toroidal);
+        cc::ClientViewState view{};
+        view.has_view = true;
+        view.px_per_unit = 0.10f; // All non-selected entities go to Macro tier
+        view.has_bounds = true;
+
+        // Toroidal full-world span [0, 512] x [0, 512] -> includes all 3
+        view.view_min_x = 0.0f;
+        view.view_max_x = 512.0f;
+        view.view_min_y = 0.0f;
+        view.view_max_y = 512.0f;
+        cc::DeltaEncoderState enc;
+        const auto p_full = parse_v4_frame_counts(enc.encode_delta(tor_snap, true, view), 512.0f, 512.0f);
+        CC_CHECK_EQ(p_full.macro_cnt, 3U);
+        CC_CHECK_EQ(p_full.mf_cnt, 3U);
+
+        // Inverted bounds on Toroidal (max < min) -> excludes all
+        view.view_min_x = 300.0f;
+        view.view_max_x = 200.0f;
+        view.view_min_y = 0.0f;
+        view.view_max_y = 512.0f;
+        const auto p_inv_t = parse_v4_frame_counts(enc.encode_delta(tor_snap, true, view), 512.0f, 512.0f);
+        CC_CHECK_EQ(p_inv_t.macro_cnt, 0U);
+        CC_CHECK_EQ(p_inv_t.mf_cnt, 0U);
+
+        // Inverted bounds on Bounded -> excludes all
+        const auto bnd_snap = make_bounds_snap(cc::Topology::Bounded);
+        const auto p_inv_b = parse_v4_frame_counts(enc.encode_delta(bnd_snap, true, view), 512.0f, 512.0f);
+        CC_CHECK_EQ(p_inv_b.macro_cnt, 0U);
+        CC_CHECK_EQ(p_inv_b.mf_cnt, 0U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1045,5 +1495,7 @@ int main() {
     CC_RUN_TEST(test_milestone_c_world_objects_tides_and_protocol);
     CC_RUN_TEST(test_v4_zoom_macro_promotion_and_viewport_aabb_culling);
     CC_RUN_TEST(test_v4_paused_selected_id_macro_refresh);
+    CC_RUN_TEST(test_http_query_json_mime_edge_cases);
+    CC_RUN_TEST(test_phylogeny_inspector_and_delta_edge_cases);
     return cc_test::summary("net_and_protocol");
 }

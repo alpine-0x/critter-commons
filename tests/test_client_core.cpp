@@ -344,6 +344,7 @@ void test_protocol_v4_round_trip_decode() {
 
 void test_malformed_and_truncated_packets() {
     CC_CHECK_EQ(cc_wasm_init(131072U), 1);
+    CC_CHECK_EQ(cc_wasm_get_last_error(), 0);
 
     cc::WorldConfig cfg{};
     cfg.world_width = 512.0f;
@@ -446,14 +447,21 @@ void test_malformed_and_truncated_packets() {
     // 4. Invalid slot IDs (>= slot_cap) and NaN/Inf floats inside a structurally valid FRAME_DELTA
     {
         auto pkt = good_delta;
-        // First struct entry slot is at offset 48 + 4 (rem_cnt=0) + 4 (struct_cnt) = 56
-        write_u32_le(pkt, 56U, 999999U); // >= slot_cap (131072)
+        // First struct entry slot is at offset kWireFrameDeltaHdrBytes (76) + 4 (rem_cnt=0) + 4 (struct_cnt) = 84
+        write_u32_le(pkt, cc::kWireFrameDeltaHdrBytes + 8U, 999999U); // >= slot_cap (131072)
         // Corrupt sea_level_z at header offset 44 with NaN
         write_u32_le(pkt, 44U, 0x7FC00000U);
         // Corrupt measured_tps at header offset 20 with Inf
         write_u32_le(pkt, 20U, 0x7F800000U);
-        // Must handle gracefully without OOB read/write
+        // Must handle gracefully without OOB read/write and reject/skip the invalid-slot entity
         CC_CHECK_EQ(ingest_vec(pkt, 35.0), kWasmIngestFrameDelta);
+
+        float skipped_pose7[7] = {};
+        CC_CHECK_EQ(cc_wasm_get_entity_pose(
+            static_cast<uint32_t>(valid_id & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(valid_id >> 32U),
+            35.0, skipped_pose7
+        ), 0);
 
         const auto vp = build_topdown_ortho_vp(256.0f, 256.0f, 400.0f, 400.0f);
         const float eye[3] = {256.0f, 256.0f, 400.0f};
@@ -487,6 +495,9 @@ void test_malformed_and_truncated_packets() {
         write_u16_le(tp, 16U, 0U); // rw=0 invalid
         CC_CHECK_EQ(ingest_vec(tp, 40.0), kWasmIngestInvalid);
     }
+
+    // Native builds only set last_error on __wasm32__ memory-grow failure; remains 0 on kWasmIngestInvalid
+    CC_CHECK_EQ(cc_wasm_get_last_error(), 0);
 
     // Re-ingest valid keyframe & confirm valid entity state wasn't permanently poisoned
     CC_CHECK_EQ(ingest_vec(good_delta, 45.0), kWasmIngestFrameDelta);
@@ -1094,6 +1105,287 @@ void test_dynamic_slot_cap_and_extreme_float_safety() {
     }
 }
 
+void test_init_clamps_quality_overlays_toroidal_raycast_and_interp() {
+    // 1. cc_wasm_init low/high slot_cap clamps [kWasmMinSlotCap, kWasmMaxSlotCap] + cc_wasm_get_last_error
+    {
+        auto test_slot_bound = [](uint32_t init_req, uint32_t valid_slot, uint32_t oob_slot) {
+            CC_CHECK_EQ(cc_wasm_init(init_req), 1);
+            CC_CHECK_EQ(cc_wasm_get_last_error(), 0);
+
+            cc::WorldConfig cfg{};
+            cfg.world_width = 512.0f;
+            cfg.world_height = 512.0f;
+            cfg.grid_width = 16;
+            cfg.grid_height = 16;
+            cfg.initial_entities = 0;
+            cfg.max_entities = 64; // < kWasmMinSlotCap so init's clamped slot_cap is preserved
+            cfg.initial_micro_fauna = 0;
+            cfg.erosion_droplets = 0;
+            cfg.num_threads = 1;
+            cc::Simulation sim(cfg);
+            CC_CHECK_EQ(ingest_vec(cc::encode_world_init(sim, 1U), 0.0), kWasmIngestWorldInit);
+
+            cc::FrameSnapshot snap{};
+            snap.tick = 1ULL;
+            snap.world_epoch = 1U;
+            snap.paused = true;
+            snap.world_width = 512.0f;
+            snap.world_height = 512.0f;
+            snap.max_z_wire = 200.0f;
+            snap.slot_capacity = oob_slot + 1U;
+
+            cc::SnapshotEntity e_ok{};
+            e_ok.slot = valid_slot;
+            e_ok.id = 5001ULL;
+            e_ok.species_id = 1U;
+            e_ok.x = 100.0f;
+            e_ok.y = 100.0f;
+            e_ok.z = 20.0f;
+            e_ok.grown_count = 1U;
+            e_ok.segment_offset = 0U;
+            snap.entities.push_back(e_ok);
+            snap.segments.push_back(cc::SnapshotSegment{});
+
+            cc::SnapshotEntity e_oob = e_ok;
+            e_oob.slot = oob_slot;
+            e_oob.id = 5002ULL;
+            e_oob.segment_offset = 1U;
+            snap.entities.push_back(e_oob);
+            snap.segments.push_back(cc::SnapshotSegment{});
+
+            cc::DeltaEncoderState enc;
+            CC_CHECK_EQ(ingest_vec(enc.encode_delta(snap, true), 10.0), kWasmIngestFrameDelta);
+
+            float pose7[7] = {};
+            CC_CHECK_EQ(cc_wasm_get_entity_pose(5001U, 0U, 10.0, pose7), 1);
+            CC_CHECK_EQ(cc_wasm_get_entity_pose(5002U, 0U, 10.0, pose7), 0);
+        };
+
+        test_slot_bound(100U, kWasmMinSlotCap - 1U, kWasmMinSlotCap);
+        test_slot_bound(500000U, kWasmMaxSlotCap - 1U, kWasmMaxSlotCap);
+    }
+
+    // 2. Quality modes (Pixel3x vs Crisp1x) & field overlay flags (Biome/Nutrient/Temp/Phero/Flow)
+    {
+        CC_CHECK_EQ(cc_wasm_init(131072U), 1);
+
+        cc::WorldConfig cfg{};
+        cfg.world_width = 2048.0f;
+        cfg.world_height = 2048.0f;
+        cfg.grid_width = 64;
+        cfg.grid_height = 64;
+        cfg.initial_entities = 0;
+        cfg.max_entities = 64;
+        cfg.initial_micro_fauna = 240;
+        cfg.max_micro_fauna = 512;
+        cfg.map_preset = cc::MapPreset::RiverDelta;
+        cfg.biome_target = cc::BiomeTarget::Forest;
+        cfg.weather_mode = cc::WeatherMode::PinnedRain;
+        cfg.weather_intensity = 1.5f;
+        cfg.current_strength = 35.0f;
+        cfg.sea_level = 0.25f;
+        cfg.terrain_height_scale = 180.0f;
+        cfg.erosion_droplets = 0;
+        cfg.num_threads = 1;
+
+        cc::Simulation sim(cfg);
+        (void)sim.fields_mut().apply_plant_brush(1024.0f, 1024.0f, 900.0f, 1.5f);
+        (void)sim.fields_mut().apply_nutrient_brush(1024.0f, 1024.0f, 400.0f, 2.0f);
+        (void)sim.fields_mut().apply_pheromone_brush(0, 1024.0f, 1024.0f, 400.0f, 1.2f);
+        sim.step();
+
+        CC_CHECK_EQ(ingest_vec(cc::encode_world_init(sim, 1U), 0.0), kWasmIngestWorldInit);
+        const uint8_t all_eco_phero = static_cast<uint8_t>(
+            cc::kFieldLayerPlant | cc::kFieldLayerNutrient | cc::kFieldLayerDetritus |
+            cc::kFieldLayerTemperature | cc::kFieldLayerPhero0 | cc::kFieldLayerPhero1 | cc::kFieldLayerPhero2
+        );
+        CC_CHECK_EQ(ingest_vec(cc::encode_field_snapshot(sim, all_eco_phero), 10.0), kWasmIngestFieldSnapshot);
+
+        const WasmFrameDescriptor* desc = cc_wasm_get_frame_desc();
+        CC_CHECK((desc->tex_dirty_mask & (kWasmTexDirtyEco | kWasmTexDirtyPhero)) ==
+                 (kWasmTexDirtyEco | kWasmTexDirtyPhero));
+
+        uint32_t ew = 0U, eh = 0U, pw = 0U, ph = 0U;
+        const uint8_t* eco = cc_wasm_get_eco_rgba_ptr(&ew, &eh);
+        const uint8_t* phero = cc_wasm_get_phero_rgba_ptr(&pw, &ph);
+        CC_CHECK(eco != nullptr && ew == 64U && eh == 64U);
+        CC_CHECK(phero != nullptr && pw == 64U && ph == 64U);
+        bool has_eco_nonzero = false, has_phero_nonzero = false;
+        for (uint32_t i = 0; i < ew * eh; ++i) {
+            if (eco[i * 4U] > 0U || eco[i * 4U + 1U] > 0U) has_eco_nonzero = true;
+            if (phero[i * 4U] > 0U) has_phero_nonzero = true;
+        }
+        CC_CHECK(has_eco_nonzero);
+        CC_CHECK(has_phero_nonzero);
+
+        const auto snap = cc::capture_frame_snapshot(sim, 1U, false, false, 10, 60.0f, false);
+        cc::DeltaEncoderState enc;
+        CC_CHECK_EQ(ingest_vec(enc.encode_delta(snap, true), 20.0), kWasmIngestFrameDelta);
+
+        const auto vp = build_topdown_ortho_vp(1024.0f, 1024.0f, 1400.0f, 1400.0f, 1200.0f);
+        const float eye[3] = {1024.0f, 1024.0f, 600.0f};
+        const uint32_t ov_flags = kWasmOverlayBiome | kWasmOverlayNutrient | kWasmOverlayTemp |
+                                  kWasmOverlayPhero | kWasmOverlayFlow;
+
+        cc_wasm_build_frame(20.0, vp.data(), eye, 0.5f, kWasmQualityPixel3x, ov_flags, 0U, 0U);
+        uint32_t flora_3x = 0U;
+        for (uint32_t k = 0U; k < kWasmFloraBucketCount; ++k) flora_3x += desc->flora_counts[k];
+        const uint32_t micro_3x = desc->micro_count;
+        const uint32_t lines_3x_flow = desc->line_vert_count;
+
+        cc_wasm_build_frame(20.0, vp.data(), eye, 0.5f, kWasmQualityCrisp1x, ov_flags, 0U, 0U);
+        uint32_t flora_1x = 0U;
+        for (uint32_t k = 0U; k < kWasmFloraBucketCount; ++k) flora_1x += desc->flora_counts[k];
+        const uint32_t micro_1x = desc->micro_count;
+        const uint32_t lines_1x_flow = desc->line_vert_count;
+
+        cc_wasm_build_frame(20.0, vp.data(), eye, 0.5f, kWasmQualityCrisp1x, 0U, 0U, 0U);
+        const uint32_t lines_1x_noflow = desc->line_vert_count;
+
+        CC_CHECK(flora_1x > 0U);
+        CC_CHECK(flora_1x >= flora_3x);
+        CC_CHECK(micro_1x >= micro_3x);
+        CC_CHECK(lines_1x_flow > lines_3x_flow);   // Crisp1x emits more rain streaks (680 vs 460)
+        CC_CHECK(lines_1x_flow > lines_1x_noflow); // kWasmOverlayFlow emits river/current vectors
+    }
+
+    // 3. Toroidal cc_wasm_raycast_terrain & Bounded sea-level fallback
+    {
+        CC_CHECK_EQ(cc_wasm_init(131072U), 1);
+
+        cc::WorldConfig tcfg{};
+        tcfg.topology = cc::Topology::Toroidal;
+        tcfg.world_width = 512.0f;
+        tcfg.world_height = 512.0f;
+        tcfg.grid_width = 32;
+        tcfg.grid_height = 32;
+        tcfg.sea_level = 0.05f;
+        tcfg.terrain_height_scale = 120.0f;
+        tcfg.initial_entities = 0;
+        tcfg.max_entities = 16;
+        tcfg.initial_micro_fauna = 0;
+        tcfg.erosion_droplets = 0;
+        tcfg.num_threads = 1;
+        cc::Simulation tsim(tcfg);
+        CC_CHECK_EQ(ingest_vec(cc::encode_world_init(tsim, 1U), 0.0), kWasmIngestWorldInit);
+
+        // Ray outside [0, 512] wraps toroidally onto terrain
+        float hit4[4] = {};
+        const float expected_h = cc_wasm_sample_height(-100.0f, 600.0f);
+        CC_CHECK_EQ(cc_wasm_raycast_terrain(-100.0f, 600.0f, 400.0f, 0.0f, 0.0f, -1.0f, hit4), 1);
+        CC_CHECK_NEAR(hit4[0], -100.0f, 0.5f);
+        CC_CHECK_NEAR(hit4[1], 600.0f, 0.5f);
+        CC_CHECK_NEAR(hit4[2], expected_h, 0.5f);
+        CC_CHECK_NEAR(hit4[3], 1.0f, 1e-4f);
+
+        // Bounded sea-level fallback: ray outside XY bounds hits sea_level_z with hit4[3] == 0.0f
+        cc::WorldConfig bcfg = tcfg;
+        bcfg.topology = cc::Topology::Bounded;
+        bcfg.sea_level = 0.80f;
+        bcfg.terrain_height_scale = 100.0f;
+        cc::Simulation bsim(bcfg);
+        CC_CHECK_EQ(ingest_vec(cc::encode_world_init(bsim, 2U), 0.0), kWasmIngestWorldInit);
+
+        const float sea_z = cc_wasm_get_frame_desc()->sea_level_z;
+        CC_CHECK_NEAR(sea_z, 80.0f, 1e-3f);
+        CC_CHECK_EQ(cc_wasm_raycast_terrain(-50.0f, 256.0f, 200.0f, 0.0f, 0.0f, -1.0f, hit4), 1);
+        CC_CHECK_NEAR(hit4[0], -50.0f, 1e-3f);
+        CC_CHECK_NEAR(hit4[1], 256.0f, 1e-3f);
+        CC_CHECK_NEAR(hit4[2], sea_z, 1e-3f);
+        CC_CHECK_NEAR(hit4[3], 0.0f, 1e-4f);
+    }
+
+    // 4. cc_wasm_get_entity_pose temporal interpolation (t = 0, 0.5, 1.0, and paused override)
+    {
+        CC_CHECK_EQ(cc_wasm_init(131072U), 1);
+
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 16;
+        cfg.grid_height = 16;
+        cfg.initial_entities = 0;
+        cfg.max_entities = 16;
+        cfg.initial_micro_fauna = 0;
+        cfg.erosion_droplets = 0;
+        cfg.num_threads = 1;
+        cc::Simulation sim(cfg);
+        CC_CHECK_EQ(ingest_vec(cc::encode_world_init(sim, 1U), 0.0), kWasmIngestWorldInit);
+
+        cc::FrameSnapshot snap{};
+        snap.tick = 1ULL;
+        snap.world_epoch = 1U;
+        snap.paused = false;
+        snap.world_width = 512.0f;
+        snap.world_height = 512.0f;
+        snap.max_z_wire = 200.0f;
+        snap.slot_capacity = 16U;
+
+        cc::SnapshotEntity se{};
+        se.slot = 0U;
+        se.id = 777ULL;
+        se.species_id = 1U;
+        se.struct_hash = 10U;
+        se.x = 100.0f;
+        se.y = 100.0f;
+        se.z = 20.0f;
+        se.yaw_q = 0;
+        se.bounding_radius_x10 = 35U;
+        se.grown_count = 1U;
+        se.segment_offset = 0U;
+        snap.entities.push_back(se);
+        snap.segments.push_back(cc::SnapshotSegment{});
+
+        cc::DeltaEncoderState enc;
+        CC_CHECK_EQ(ingest_vec(enc.encode_delta(snap, true), 100.0), kWasmIngestFrameDelta);
+
+        // Move entity in unpaused Frame 2 at now_ms = 140.0
+        // delta_interval_ms updates from 33.3 to 33.3 * 0.7 + 40.0 * 0.3 = 35.31
+        snap.tick = 2ULL;
+        snap.entities[0].x = 120.0f;
+        snap.entities[0].y = 140.0f;
+        snap.entities[0].z = 30.0f;
+        snap.entities[0].yaw_q = static_cast<int16_t>(std::lround((1.0f / cc::kPi) * 32767.0f));
+        CC_CHECK_EQ(ingest_vec(enc.encode_delta(snap, false), 140.0), kWasmIngestFrameDelta);
+
+        constexpr double kInterval = 33.3 * 0.7 + 40.0 * 0.3;
+        float pose7[7] = {};
+
+        // t = 0.0 -> previous pose
+        CC_CHECK_EQ(cc_wasm_get_entity_pose(777U, 0U, 140.0, pose7), 1);
+        CC_CHECK_NEAR(pose7[0], 100.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[1], 100.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[2], 20.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[3], 0.0f, 1e-3f);
+
+        // t = 0.5 -> midpoint
+        CC_CHECK_EQ(cc_wasm_get_entity_pose(777U, 0U, 140.0 + 0.5 * kInterval, pose7), 1);
+        CC_CHECK_NEAR(pose7[0], 110.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[1], 120.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[2], 25.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[3], 0.5f, 1e-2f);
+
+        // t = 1.0 -> target pose
+        CC_CHECK_EQ(cc_wasm_get_entity_pose(777U, 0U, 140.0 + kInterval, pose7), 1);
+        CC_CHECK_NEAR(pose7[0], 120.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[1], 140.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[2], 30.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[3], 1.0f, 1e-2f);
+
+        // Paused frame forces t = 1.0 immediately at frame arrival timestamp
+        snap.tick = 3ULL;
+        snap.paused = true;
+        snap.entities[0].x = 132.0f;
+        snap.entities[0].y = 152.0f;
+        snap.entities[0].z = 36.0f;
+        CC_CHECK_EQ(ingest_vec(enc.encode_delta(snap, false), 200.0), kWasmIngestFrameDelta);
+        CC_CHECK_EQ(cc_wasm_get_entity_pose(777U, 0U, 200.0, pose7), 1);
+        CC_CHECK_NEAR(pose7[0], 132.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[1], 152.0f, 1e-2f);
+        CC_CHECK_NEAR(pose7[2], 36.0f, 1e-2f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1103,5 +1395,6 @@ int main() {
     CC_RUN_TEST(test_cpp_fk_parity_against_morphology);
     CC_RUN_TEST(test_terrain_chunks_lod_dirty_and_raycasting);
     CC_RUN_TEST(test_dynamic_slot_cap_and_extreme_float_safety);
+    CC_RUN_TEST(test_init_clamps_quality_overlays_toroidal_raycast_and_interp);
     return cc_test::summary("client_core");
 }

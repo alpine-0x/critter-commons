@@ -187,6 +187,38 @@ if(CC_BUILD_TESTS)
     cc_add_test(test_social tests/test_social.cpp)
     cc_add_test(test_flight_and_microfauna tests/test_flight_and_microfauna.cpp)
     cc_add_test(test_high_scale_parallel tests/test_high_scale_parallel.cpp)
+    cc_add_test(test_world_pools_and_acoustics tests/test_world_pools_and_acoustics.cpp)
     cc_add_test(test_client_core tests/test_client_core.cpp)
     target_sources(test_client_core PRIVATE src/wasm/client_core.cpp)
+
+    find_program(CC_PYTHON3 NAMES python3)
+    if(CC_PYTHON3)
+        add_test(
+            NAME test_cli
+            COMMAND "${CC_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py" "$<TARGET_FILE:critter_commons>"
+        )
+    else()
+        message(WARNING "python3 not found; skipping test_cli CTest registration")
+    endif()
+
+    find_program(CC_NODE NAMES node)
+    if(CC_NODE)
+        add_test(
+            NAME test_js_unit
+            COMMAND "${CC_NODE}" --test
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/js/math3d.test.mjs"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/js/meshes3d.test.mjs"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/js/protocol.test.mjs"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/js/inspector_charts_renderer.test.mjs"
+        )
+        add_test(
+            NAME test_js_wasm
+            COMMAND "${CC_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/tests/js/wasm_bridge_e2e.test.mjs"
+        )
+        set_tests_properties(test_js_wasm PROPERTIES
+            ENVIRONMENT "CC_CLIENT_WASM_PATH=${CC_CLIENT_WASM}"
+        )
+    else()
+        message(WARNING "node not found; skipping test_js_unit and test_js_wasm CTest registration")
+    endif()
 endif()

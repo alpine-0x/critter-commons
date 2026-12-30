@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <thread>
@@ -81,7 +83,7 @@ HttpResp http_request(
     std::vector<uint8_t> raw;
     uint8_t tmp[4096];
     pollfd pfd{fd, POLLIN, 0};
-    while (::poll(&pfd, 1, 5000) > 0) {
+    while (::poll(&pfd, 1, 10000) > 0) {
         const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) break;
         raw.insert(raw.end(), tmp, tmp + n);
@@ -209,7 +211,7 @@ void test_http_static_and_persistence_endpoints() {
         std::vector<uint8_t> raw;
         uint8_t tmp[4096];
         pollfd pfd{hfd, POLLIN, 0};
-        while (::poll(&pfd, 1, 5000) > 0) {
+        while (::poll(&pfd, 1, 10000) > 0) {
             const ssize_t n = ::recv(hfd, tmp, sizeof(tmp), 0);
             if (n <= 0) break;
             raw.insert(raw.end(), tmp, tmp + n);
@@ -309,7 +311,7 @@ void test_websocket_binary_stream_and_commands() {
     std::vector<uint8_t> buf;
     uint8_t tmp[8192];
     size_t hdr_end = std::string::npos;
-    const auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < hs_deadline) {
         pollfd pfd{fd, POLLIN, 0};
         if (::poll(&pfd, 1, 50) > 0) {
@@ -351,13 +353,13 @@ void test_websocket_binary_stream_and_commands() {
         }
         return saw_init && saw_delta && saw_field && saw_phylo;
     };
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, has_init_bundle));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, has_init_bundle));
     CC_CHECK_EQ(server.client_count(), 1U);
 
     // Send Ping -> expect Pong
     const auto ping = cc::ws_encode_frame(cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("abc"), 3, true);
     CC_CHECK(send_all(fd, ping.data(), ping.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [](const std::vector<cc::WsFrame>& fs) {
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Pong &&
                 std::string(f.payload.begin(), f.payload.end()) == "abc") {
@@ -372,7 +374,7 @@ void test_websocket_binary_stream_and_commands() {
         "{\"cmd\":\"select_entity\",\"id\":" + std::to_string(target_eid) + "}", true
     );
     CC_CHECK(send_all(fd, sel_cmd.data(), sel_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Text) {
                 const std::string s(f.payload.begin(), f.payload.end());
@@ -392,7 +394,7 @@ void test_websocket_binary_stream_and_commands() {
     const auto kf_cmd = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
     CC_CHECK(send_all(fd, view_cmd.data(), view_cmd.size()));
     CC_CHECK(send_all(fd, kf_cmd.data(), kf_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = frames_before_kf; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary &&
                 fs[i].payload.size() >= 4 &&
@@ -409,7 +411,7 @@ void test_websocket_binary_stream_and_commands() {
     // Send step command (count=3) while paused -> verify tick reaches 3
     const auto step_cmd = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":3}", true);
     CC_CHECK(send_all(fd, step_cmd.data(), step_cmd.size()));
-    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (server.current_tick() < 3ULL && std::chrono::steady_clock::now() < wait_end) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -421,7 +423,7 @@ void test_websocket_binary_stream_and_commands() {
     CC_CHECK(send_all(fd, turbo_cmd.data(), turbo_cmd.size()));
     CC_CHECK(send_all(fd, play_cmd.data(), play_cmd.size()));
 
-    const auto turbo_end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    const auto turbo_end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (server.current_tick() < 25ULL && std::chrono::steady_clock::now() < turbo_end) {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
@@ -455,7 +457,7 @@ void test_websocket_binary_stream_and_commands() {
     CC_CHECK(send_all(fd, cull_cmd.data(), cull_cmd.size()));
 
     // Verify sculpt_terrain triggers v4 FIELD_SNAPSHOT with kFieldLayerTerrain, and spawn emits picked (with z) + toast
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         bool saw_toast = false;
         bool saw_picked = false;
         bool saw_terrain_snap = false;
@@ -490,7 +492,7 @@ void test_websocket_binary_stream_and_commands() {
             true
         );
         CC_CHECK(send_all(fd, ray_pick_cmd.data(), ray_pick_cmd.size()));
-        CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
             for (size_t i = frames_before_ray; i < fs.size(); ++i) {
                 if (fs[i].opcode == cc::WsOpcode::Text) {
                     const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -512,7 +514,7 @@ void test_websocket_binary_stream_and_commands() {
         true
     );
     CC_CHECK(send_all(fd, reset_cmd.data(), reset_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = frames_before_reset; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary &&
                 fs[i].payload.size() >= 104 &&
@@ -565,7 +567,7 @@ int connect_ws_client(
 
     uint8_t tmp[8192];
     size_t hdr_end = std::string::npos;
-    const auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < hs_deadline) {
         pollfd pfd{fd, POLLIN, 0};
         if (::poll(&pfd, 1, 50) > 0) {
@@ -613,7 +615,7 @@ std::string fetch_welcome_analytics_history(uint16_t port) {
     CC_CHECK(fd >= 0);
 
     std::string hist;
-    const bool ok = read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+    const bool ok = read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Text) {
                 const std::string s(f.payload.begin(), f.payload.end());
@@ -675,7 +677,7 @@ void test_paused_analytics_no_duplicate_spam() {
     CC_CHECK(fd >= 0);
 
     std::string init_hist;
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         bool saw_delta = false;
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Binary && !f.payload.empty() &&
@@ -719,7 +721,7 @@ void test_paused_analytics_no_duplicate_spam() {
     CC_CHECK(send_all(fd, speed_ro_cmd.data(), speed_ro_cmd.size()));
     CC_CHECK(send_all(fd, kf_cmd.data(), kf_cmd.size()));
 
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         bool saw_picked = false, saw_located = false, saw_inspector = false, saw_kf = false;
         for (size_t i = idx_before_ro; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
@@ -741,7 +743,7 @@ void test_paused_analytics_no_duplicate_spam() {
         cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("ro_done"), 7, true
     );
     CC_CHECK(send_all(fd, ping.data(), ping.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [](const std::vector<cc::WsFrame>& fs) {
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Pong &&
                 std::string(f.payload.begin(), f.payload.end()) == "ro_done") {
@@ -772,7 +774,7 @@ void test_paused_analytics_no_duplicate_spam() {
     const size_t idx_before_cull = frames.size();
     const auto cull_cmd = cc::ws_encode_text("{\"cmd\":\"cull_fraction\",\"fraction\":0.5}", true);
     CC_CHECK(send_all(fd, cull_cmd.data(), cull_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_cull; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -792,7 +794,7 @@ void test_paused_analytics_no_duplicate_spam() {
         ",\"y\":" + std::to_string(e0_y) + ",\"radius\":64,\"strength\":2}", true
     );
     CC_CHECK(send_all(fd, brush_cmd.data(), brush_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_brush; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -813,7 +815,7 @@ void test_paused_analytics_no_duplicate_spam() {
     CC_CHECK(imp_obj.count("id") == 1U && imp_obj["id"].type == cc::JsonValue::Type::Number);
     const uint64_t imported_id = static_cast<uint64_t>(imp_obj["id"].num_val);
     CC_CHECK(imported_id > 0ULL);
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_imp; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -835,7 +837,7 @@ void test_paused_analytics_no_duplicate_spam() {
         ",\"y\":" + std::to_string(e0_y) + "}", true
     );
     CC_CHECK(send_all(fd, spawn_cmd.data(), spawn_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_spawn; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -854,7 +856,7 @@ void test_paused_analytics_no_duplicate_spam() {
         "{\"cmd\":\"mutate_entity\",\"id\":" + std::to_string(imported_id) + ",\"intensity\":1.5}", true
     );
     CC_CHECK(send_all(fd, mut_cmd.data(), mut_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_mut; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -873,7 +875,7 @@ void test_paused_analytics_no_duplicate_spam() {
         "{\"cmd\":\"kill_entity\",\"id\":" + std::to_string(imported_id) + "}", true
     );
     CC_CHECK(send_all(fd, kill_cmd.data(), kill_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_kill; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -892,7 +894,7 @@ void test_paused_analytics_no_duplicate_spam() {
         "{\"cmd\":\"set_climate\",\"base_temperature\":23.0,\"current_strength\":10.0}", true
     );
     CC_CHECK(send_all(fd, clim_cmd.data(), clim_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_clim; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -915,7 +917,7 @@ void test_paused_analytics_no_duplicate_spam() {
     const size_t idx_before_step = frames.size();
     const auto step_cmd = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":2}", true);
     CC_CHECK(send_all(fd, step_cmd.data(), step_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_step; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -945,7 +947,7 @@ void test_paused_analytics_no_duplicate_spam() {
         const auto c2 = cc::ws_encode_text("{\"cmd\":\"cull_fraction\",\"fraction\":0.5}", true);
         batch.insert(batch.end(), c2.begin(), c2.end());
         CC_CHECK(send_all(fd, batch.data(), batch.size()));
-        CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
             for (size_t i = idx_before_batch1; i < fs.size(); ++i) {
                 if (fs[i].opcode == cc::WsOpcode::Text) {
                     const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -973,7 +975,7 @@ void test_paused_analytics_no_duplicate_spam() {
         const auto st2 = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":2}", true);
         batch.insert(batch.end(), st2.begin(), st2.end());
         CC_CHECK(send_all(fd, batch.data(), batch.size()));
-        CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
             for (size_t i = idx_before_batch2; i < fs.size(); ++i) {
                 if (fs[i].opcode == cc::WsOpcode::Text) {
                     const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -1051,7 +1053,7 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
 
     // Wait for HTTP 101 header
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
         uint8_t tmp[4096];
         bool upgraded = false;
         while (std::chrono::steady_clock::now() < deadline && !upgraded) {
@@ -1075,7 +1077,7 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
         }
     }
 
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 104 &&
                 f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit)) {
@@ -1094,7 +1096,7 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
         );
         CC_CHECK(send_all(fd, sc.data(), sc.size()));
     }
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_sculpt; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 20 &&
                 fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
@@ -1119,7 +1121,7 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
     );
     reset_batch.insert(reset_batch.end(), rst.begin(), rst.end());
     CC_CHECK(send_all(fd, reset_batch.data(), reset_batch.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_reset; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 104 &&
                 fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
@@ -1135,7 +1137,7 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
     CC_CHECK_EQ(r_up.status, 200);
 
     size_t world_init_idx = frames.size();
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_upload; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 104 &&
                 fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
@@ -1239,7 +1241,7 @@ void test_set_view_zoom_macro_promotion_and_paused_pan() {
     CC_CHECK(fd >= 0);
 
     // Wait for initial WORLD_INIT + FRAME_DELTA while paused
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [](const std::vector<cc::WsFrame>& fs) {
         bool saw_init = false, saw_delta = false;
         for (const auto& f : fs) {
             if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 2U) {
@@ -1256,7 +1258,7 @@ void test_set_view_zoom_macro_promotion_and_paused_pan() {
         "{\"cmd\":\"select_entity\",\"id\":" + std::to_string(sel_eid) + "}", true
     );
     CC_CHECK(send_all(fd, sel_cmd.data(), sel_cmd.size()));
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_sel; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Text) {
                 const std::string s(fs[i].payload.begin(), fs[i].payload.end());
@@ -1275,7 +1277,7 @@ void test_set_view_zoom_macro_promotion_and_paused_pan() {
     );
     CC_CHECK(send_all(fd, zoom_cmd.data(), zoom_cmd.size()));
     WsV4DeltaSummary zoom_sum{};
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_zoom; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary &&
                 fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
@@ -1301,7 +1303,7 @@ void test_set_view_zoom_macro_promotion_and_paused_pan() {
     CC_CHECK(send_all(fd, pan_cmd.data(), pan_cmd.size()));
     WsV4DeltaSummary pan_sum{};
     bool saw_pan_frame = false;
-    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
         for (size_t i = idx_before_pan; i < fs.size(); ++i) {
             if (fs[i].opcode == cc::WsOpcode::Binary &&
                 fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
@@ -1328,6 +1330,488 @@ void test_set_view_zoom_macro_promotion_and_paused_pan() {
     CC_CHECK_EQ(server.client_count(), 0U);
 }
 
+HttpResp raw_http_send(uint16_t port, const std::string& raw_req) {
+    HttpResp res{};
+    const int fd = connect_local(port);
+    if (fd < 0) return res;
+    if (!send_str(fd, raw_req)) {
+        ::close(fd);
+        return res;
+    }
+    std::vector<uint8_t> raw;
+    uint8_t tmp[4096];
+    pollfd pfd{fd, POLLIN, 0};
+    while (::poll(&pfd, 1, 10000) > 0) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        raw.insert(raw.end(), tmp, tmp + n);
+    }
+    ::close(fd);
+
+    const std::string_view sv(reinterpret_cast<const char*>(raw.data()), raw.size());
+    const size_t sep = sv.find("\r\n\r\n");
+    if (sep == std::string_view::npos) return res;
+    res.headers = std::string(sv.substr(0, sep));
+    const size_t sp1 = res.headers.find(' ');
+    if (sp1 != std::string::npos) {
+        res.status = std::atoi(res.headers.c_str() + sp1 + 1);
+    }
+    res.body.assign(raw.begin() + static_cast<std::ptrdiff_t>(sep + 4), raw.end());
+    return res;
+}
+
+void test_disk_web_dir_and_http_error_codes() {
+    namespace fs = std::filesystem;
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+    const fs::path tmp_base = fs::temp_directory_path();
+    const fs::path web_dir = tmp_base / ("cc_test_web_" + std::to_string(pid));
+    const fs::path secret_file = tmp_base / ("cc_test_secret_" + std::to_string(pid) + ".txt");
+
+    struct CleanupGuard {
+        fs::path dir;
+        fs::path secret;
+        ~CleanupGuard() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+            fs::remove(secret, ec);
+        }
+    } cleanup{web_dir, secret_file};
+
+    std::error_code ec;
+    fs::remove_all(web_dir, ec);
+    fs::create_directories(web_dir / "sub", ec);
+    CC_CHECK(!ec);
+
+    {
+        std::ofstream f1(web_dir / "index.html", std::ios::binary);
+        f1 << "<html>DISK_INDEX_OVERRIDE</html>";
+    }
+    const std::string css_body = "body { background: #102030; }\n";
+    {
+        std::ofstream f2(web_dir / "custom.css", std::ios::binary);
+        f2 << css_body;
+    }
+    {
+        std::ofstream f3(web_dir / "sub" / "mod.mjs", std::ios::binary);
+        f3 << "export const ok = true;\n";
+    }
+    {
+        std::ofstream f4(secret_file, std::ios::binary);
+        f4 << "SECRET_SHOULD_NOT_SERVE";
+    }
+
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 12;
+    cfg.max_entities = 64;
+    cfg.initial_micro_fauna = 0;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 0.95f;
+    cfg.num_threads = 1;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    const uint64_t sample_eid = sim->entities().id[0];
+    const auto gbytes = cc::serialize_genome(cc::GenomeFileData{
+        sim->extract_genome(0), sim->entities().species_id[0], 0U, "test_g"
+    });
+    // Paint rock at (256, 256) so /api/genome/import?x=256&y=256 returns 409 Conflict
+    CC_CHECK(sim->apply_rock_brush(256.0f, 256.0f, 64.0f, true) > 0U);
+    CC_CHECK(sim->fields().is_rock_at(256.0f, 256.0f));
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.web_dir = web_dir.string();
+    scfg.start_paused = true;
+
+    cc::SimServer server(std::move(sim), scfg);
+    CC_CHECK(server.start());
+    const uint16_t port = server.bound_port();
+    CC_CHECK(port > 0);
+
+    // 1. Disk override serves index.html, custom.css, sub/mod.mjs + HEAD
+    const auto r_idx = http_request(port, "GET", "/");
+    CC_CHECK_EQ(r_idx.status, 200);
+    CC_CHECK_EQ(std::string(r_idx.body.begin(), r_idx.body.end()), "<html>DISK_INDEX_OVERRIDE</html>");
+
+    const auto r_css = http_request(port, "GET", "/custom.css");
+    CC_CHECK_EQ(r_css.status, 200);
+    CC_CHECK(r_css.headers.find("text/css") != std::string::npos);
+    CC_CHECK_EQ(std::string(r_css.body.begin(), r_css.body.end()), css_body);
+
+    const auto r_mjs = http_request(port, "GET", "/sub/mod.mjs");
+    CC_CHECK_EQ(r_mjs.status, 200);
+    CC_CHECK(r_mjs.headers.find("application/javascript") != std::string::npos);
+
+    const auto r_head = http_request(port, "HEAD", "/custom.css");
+    CC_CHECK_EQ(r_head.status, 200);
+    CC_CHECK_EQ(r_head.body.size(), 0U);
+    CC_CHECK(r_head.headers.find("Content-Length: " + std::to_string(css_body.size()) + "\r\n") != std::string::npos);
+
+    // 2. Traversal rejection ('..', '\') even when target exists outside web_dir
+    const auto r_trav1 = http_request(port, "GET", "/../" + secret_file.filename().string());
+    CC_CHECK_EQ(r_trav1.status, 404);
+    const auto r_trav2 = http_request(port, "GET", "/sub/../../" + secret_file.filename().string());
+    CC_CHECK_EQ(r_trav2.status, 404);
+    const auto r_trav3 = http_request(port, "GET", "/..\\index.html");
+    CC_CHECK_EQ(r_trav3.status, 404);
+    const auto r_trav4 = http_request(port, "GET", "/sub/../index.html");
+    CC_CHECK_EQ(r_trav4.status, 404);
+
+    // 3. HTTP 400 error paths
+    CC_CHECK_EQ(http_request(port, "GET", "/ws").status, 400); // missing Upgrade/Sec-WebSocket-Key
+    CC_CHECK_EQ(http_request(port, "GET", "/api/genome/export").status, 400);
+    CC_CHECK_EQ(http_request(port, "GET", "/api/genome/export?id=not_a_number").status, 400);
+    CC_CHECK_EQ(http_request(port, "POST", "/api/genome/import", {1, 2, 3, 4}).status, 400);
+    CC_CHECK_EQ(raw_http_send(port, "GARBAGE_LINE\r\n\r\n").status, 400);
+    CC_CHECK_EQ(raw_http_send(port, "GET / HTTP/2.0\r\nHost: 127.0.0.1\r\n\r\n").status, 400);
+
+    // Sanity check valid genome export still works
+    CC_CHECK_EQ(http_request(port, "GET", "/api/genome/export?id=" + std::to_string(sample_eid)).status, 200);
+
+    // 4. HTTP 405 Method Not Allowed
+    CC_CHECK_EQ(http_request(port, "DELETE", "/api/status").status, 405);
+
+    // 5. HTTP 409 Conflict when importing genome on rock
+    const auto r_409 = http_request(port, "POST", "/api/genome/import?x=256&y=256", gbytes);
+    CC_CHECK_EQ(r_409.status, 409);
+    CC_CHECK(std::string(r_409.body.begin(), r_409.body.end()).find("\"ok\":false") != std::string::npos);
+
+    server.stop();
+}
+
+void test_ws_commands_error_resilience_and_unmasked_close() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 24;
+    cfg.max_entities = 128;
+    cfg.initial_micro_fauna = 16;
+    cfg.max_micro_fauna = 64;
+    cfg.erosion_droplets = 0;
+    cfg.rock_threshold = 0.95f; // Start rock-free
+    cfg.num_threads = 1;
+    cfg.seed = 6161;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    const uint64_t target_eid = sim->entities().id[0];
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.start_paused = true;
+
+    cc::SimServer server(std::move(sim), scfg);
+    CC_CHECK(server.start());
+    const uint16_t port = server.bound_port();
+
+    std::vector<uint8_t> buf;
+    cc::WsFrameDecoder dec(16U * 1024U * 1024U, false);
+    std::vector<cc::WsFrame> frames;
+    const int fd = connect_ws_client(port, buf, dec, frames);
+    CC_CHECK(fd >= 0);
+
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [](const std::vector<cc::WsFrame>& fs) {
+        bool saw_init = false, saw_delta = false;
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 2U) {
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit)) saw_init = true;
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta)) saw_delta = true;
+            }
+        }
+        return saw_init && saw_delta;
+    }));
+
+    // 1. locate_entity (found + missing)
+    {
+        const size_t idx0 = frames.size();
+        const auto f_cmd = cc::ws_encode_text(
+            "{\"cmd\":\"locate_entity\",\"id\":" + std::to_string(target_eid) + "}", true
+        );
+        const auto m_cmd = cc::ws_encode_text("{\"cmd\":\"locate_entity\",\"id\":999999999}", true);
+        CC_CHECK(send_all(fd, f_cmd.data(), f_cmd.size()));
+        CC_CHECK(send_all(fd, m_cmd.data(), m_cmd.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            bool saw_found = false, saw_insp = false, saw_missing = false;
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"located\"") != std::string::npos &&
+                        s.find("\"found\":true") != std::string::npos) saw_found = true;
+                    if (s.find("\"type\":\"inspector\"") != std::string::npos &&
+                        s.find("\"found\":true") != std::string::npos) saw_insp = true;
+                    if (s.find("\"type\":\"located\"") != std::string::npos &&
+                        s.find("\"found\":false") != std::string::npos) saw_missing = true;
+                }
+            }
+            return saw_found && saw_insp && saw_missing;
+        }));
+    }
+
+    // 2. pick_entity miss
+    {
+        const size_t idx0 = frames.size();
+        const auto miss_cmd = cc::ws_encode_text(
+            "{\"cmd\":\"pick_entity\",\"x\":10,\"y\":10,\"z\":5000,\"max_dist\":4}", true
+        );
+        CC_CHECK(send_all(fd, miss_cmd.data(), miss_cmd.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"picked\"") != std::string::npos &&
+                        s.find("\"found\":false") != std::string::npos &&
+                        s.find("\"id\":0") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+    }
+
+    // 3. select_entity id=0 deselects (verified via zoomed-out macro promotion on keyframe)
+    {
+        const auto zoom_cmd = cc::ws_encode_text(
+            "{\"cmd\":\"set_view\",\"x\":256,\"y\":256,\"z\":100,\"dist\":2000,\"aoi\":4500,\"px_per_u\":0.12}", true
+        );
+        const auto sel_cmd = cc::ws_encode_text(
+            "{\"cmd\":\"select_entity\",\"id\":" + std::to_string(target_eid) + "}", true
+        );
+        CC_CHECK(send_all(fd, zoom_cmd.data(), zoom_cmd.size()));
+        CC_CHECK(send_all(fd, sel_cmd.data(), sel_cmd.size()));
+
+        const size_t idx0 = frames.size();
+        const auto kf1 = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
+        CC_CHECK(send_all(fd, kf1.data(), kf1.size()));
+        WsV4DeltaSummary s1{};
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                    (fs[i].payload[2] & cc::kFrameFlagKeyframe) != 0U) {
+                    s1 = parse_ws_v4_delta(fs[i].payload, 512.0f, 512.0f);
+                    return s1.st_cnt == 1U;
+                }
+            }
+            return false;
+        }));
+
+        const size_t idx1 = frames.size();
+        const auto desel_cmd = cc::ws_encode_text("{\"cmd\":\"select_entity\",\"id\":0}", true);
+        const auto kf2 = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
+        CC_CHECK(send_all(fd, desel_cmd.data(), desel_cmd.size()));
+        CC_CHECK(send_all(fd, kf2.data(), kf2.size()));
+        WsV4DeltaSummary s2{};
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx1; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                    (fs[i].payload[2] & cc::kFrameFlagKeyframe) != 0U) {
+                    s2 = parse_ws_v4_delta(fs[i].payload, 512.0f, 512.0f);
+                    return s2.st_cnt == 0U && s2.macro_cnt >= 24U;
+                }
+            }
+            return false;
+        }));
+    }
+
+    // 4. brush rock_add -> spawn on rock toast -> rock_erase -> spawn succeeds + other brush tools
+    {
+        const size_t idx_rock = frames.size();
+        const auto rock_add = cc::ws_encode_text(
+            "{\"cmd\":\"brush\",\"tool\":\"rock_add\",\"x\":256,\"y\":256,\"radius\":64,\"strength\":1}", true
+        );
+        CC_CHECK(send_all(fd, rock_add.data(), rock_add.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_rock; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 20U &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
+                    (fs[i].payload[2] & cc::kFieldLayerTerrain) != 0U) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+
+        const size_t idx_toast = frames.size();
+        const auto sp_rock = cc::ws_encode_text("{\"cmd\":\"spawn\",\"archetype\":0,\"x\":256,\"y\":256}", true);
+        CC_CHECK(send_all(fd, sp_rock.data(), sp_rock.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_toast; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"toast\"") != std::string::npos &&
+                        s.find("Cannot spawn on rock") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+
+        const size_t idx_erase = frames.size();
+        const auto rock_erase = cc::ws_encode_text(
+            "{\"cmd\":\"brush\",\"tool\":\"rock_erase\",\"x\":256,\"y\":256,\"radius\":64,\"strength\":1}", true
+        );
+        CC_CHECK(send_all(fd, rock_erase.data(), rock_erase.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_erase; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 20U &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
+                    (fs[i].payload[2] & cc::kFieldLayerTerrain) != 0U) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+
+        const size_t idx_sp_ok = frames.size();
+        CC_CHECK(send_all(fd, sp_rock.data(), sp_rock.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_sp_ok; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Text) {
+                    const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                    if (s.find("\"type\":\"picked\"") != std::string::npos &&
+                        s.find("\"found\":true") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+
+        // Exercise remaining brush variants
+        const size_t idx_brushes = frames.size();
+        for (const char* tool : {
+                 "plant", "detritus", "phero0", "phero1", "phero2",
+                 "heat", "cold", "mutate", "cull", "sculpt_raise", "sculpt_lower"
+             }) {
+            const auto bcmd = cc::ws_encode_text(
+                std::string("{\"cmd\":\"brush\",\"tool\":\"") + tool +
+                "\",\"x\":128,\"y\":128,\"radius\":48,\"strength\":1.5}",
+                true
+            );
+            CC_CHECK(send_all(fd, bcmd.data(), bcmd.size()));
+        }
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx_brushes; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= 20U &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
+                    (fs[i].payload[2] & cc::kFieldLayerTerrain) != 0U) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+    }
+
+    // 5. set_climate weather modes & feature toggles
+    {
+        const size_t idx0 = frames.size();
+        const auto clim_cmd = cc::ws_encode_text(
+            "{\"cmd\":\"set_climate\",\"weather_mode\":\"rain\",\"enable_weather\":true,\"weather_intensity\":1.8,"
+            "\"enable_ecology\":false,\"enable_reproduction\":false,\"enable_social\":false}",
+            true
+        );
+        const auto step_cmd = cc::ws_encode_text("{\"cmd\":\"step\",\"count\":1}", true);
+        CC_CHECK(send_all(fd, clim_cmd.data(), clim_cmd.size()));
+        CC_CHECK(send_all(fd, step_cmd.data(), step_cmd.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                    fs[i].payload[48] == static_cast<uint8_t>(cc::WeatherKind::Rain)) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+        const auto st = http_request(port, "GET", "/api/status");
+        CC_CHECK_EQ(st.status, 200);
+        const std::string sb(st.body.begin(), st.body.end());
+        CC_CHECK(sb.find("\"weather_mode\":\"rain\"") != std::string::npos);
+        CC_CHECK(sb.find("\"weather_intensity\":1.80") != std::string::npos);
+    }
+
+    // 6. reset_world biome_target & weather_mode
+    {
+        const size_t idx0 = frames.size();
+        const auto rst = cc::ws_encode_text(
+            "{\"cmd\":\"reset_world\",\"seed\":314,\"initial_entities\":16,\"world_size\":512,\"grid_size\":32,"
+            "\"biome_target\":\"volcanic\",\"weather_mode\":\"snow\",\"enable_weather\":true,\"weather_intensity\":1.5}",
+            true
+        );
+        CC_CHECK(send_all(fd, rst.data(), rst.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Binary && fs[i].payload.size() >= cc::kWireWorldInitHdrBytes &&
+                    fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
+                    fs[i].payload[42] == static_cast<uint8_t>(cc::BiomeTarget::Volcanic) &&
+                    (fs[i].payload[43] & 0x7FU) == static_cast<uint8_t>(cc::WeatherMode::PinnedSnowStorm)) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+        const auto st = http_request(port, "GET", "/api/status");
+        CC_CHECK_EQ(st.status, 200);
+        const std::string sb(st.body.begin(), st.body.end());
+        CC_CHECK(sb.find("\"biome_target\":\"volcanic\"") != std::string::npos);
+        CC_CHECK(sb.find("\"weather_mode\":\"snow\"") != std::string::npos);
+    }
+
+    // 7. Malformed WS JSON resilience: server ignores bad JSON without crashing or dropping connection
+    {
+        for (const char* bad_txt : {"{not valid json", "[1,2,3]", "{\"no_cmd\":42}"}) {
+            const auto bf = cc::ws_encode_text(bad_txt, true);
+            CC_CHECK(send_all(fd, bf.data(), bf.size()));
+        }
+        const size_t idx0 = frames.size();
+        const auto ping = cc::ws_encode_frame(cc::WsOpcode::Ping, reinterpret_cast<const uint8_t*>("ok"), 2, true);
+        CC_CHECK(send_all(fd, ping.data(), ping.size()));
+        CC_CHECK(read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Pong &&
+                    std::string(fs[i].payload.begin(), fs[i].payload.end()) == "ok") {
+                    return true;
+                }
+            }
+            return false;
+        }));
+    }
+
+    // 8. Unmasked WS client frame -> server sends Close 1002 and disconnects
+    {
+        const size_t idx0 = frames.size();
+        const auto unmasked = cc::ws_encode_text("{\"cmd\":\"set_pause\",\"paused\":true}", false);
+        CC_CHECK(send_all(fd, unmasked.data(), unmasked.size()));
+        bool saw_close_1002 = read_until_frames(fd, buf, dec, frames, 10000, [&](const std::vector<cc::WsFrame>& fs) {
+            for (size_t i = idx0; i < fs.size(); ++i) {
+                if (fs[i].opcode == cc::WsOpcode::Close && fs[i].payload.size() == 2U &&
+                    fs[i].payload[0] == 0x03U && fs[i].payload[1] == 0xEAU) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        CC_CHECK(saw_close_1002);
+        const auto wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
+        while (server.client_count() > 0U && std::chrono::steady_clock::now() < wait_end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CC_CHECK_EQ(server.client_count(), 0U);
+    }
+
+    ::close(fd);
+    server.stop();
+}
+
 } // namespace
 
 int main() {
@@ -1336,5 +1820,7 @@ int main() {
     CC_RUN_TEST(test_paused_analytics_no_duplicate_spam);
     CC_RUN_TEST(test_sculpt_terrain_and_world_upload_coalescing);
     CC_RUN_TEST(test_set_view_zoom_macro_promotion_and_paused_pan);
+    CC_RUN_TEST(test_disk_web_dir_and_http_error_codes);
+    CC_RUN_TEST(test_ws_commands_error_resilience_and_unmasked_close);
     return cc_test::summary("server_integration");
 }

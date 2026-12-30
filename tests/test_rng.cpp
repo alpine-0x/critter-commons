@@ -4,6 +4,7 @@
 #include "cc/types.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -134,11 +135,171 @@ void test_topology_math_helpers() {
     CC_CHECK(a1 >= -cc::kPi && a1 < cc::kPi);
     CC_CHECK_NEAR(a1, -0.5f * cc::kPi, 1e-5);
 
-    // Negative zero canonicalization in StateHasher.
+    // Negative zero canonicalization in StateHasher (f32 and f64) + NaN canonicalization.
     cc::StateHasher h1, h2;
     h1.mix_f32(0.0f);
     h2.mix_f32(-0.0f);
     CC_CHECK_EQ(h1.finish(), h2.finish());
+
+    cc::StateHasher d1, d2;
+    d1.mix_f64(0.0);
+    d2.mix_f64(-0.0);
+    CC_CHECK_EQ(d1.finish(), d2.finish());
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double snan_payload = std::bit_cast<double>(0x7FF0000000001234ULL);
+    const double neg_nan = std::bit_cast<double>(0xFFF800000000ABCDULL);
+    cc::StateHasher dn1, dn2, dn3;
+    dn1.mix_f64(qnan);
+    dn2.mix_f64(snan_payload);
+    dn3.mix_f64(neg_nan);
+    CC_CHECK_EQ(dn1.finish(), dn2.finish());
+    CC_CHECK_EQ(dn1.finish(), dn3.finish());
+
+    cc::StateHasher dv1, dv2;
+    dv1.mix_f64(1.0);
+    dv2.mix_f64(1.0 + 1e-12);
+    CC_CHECK(dv1.finish() != dv2.finish());
+}
+
+void test_vec_mat_quat_and_grid_helpers() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // Vec2 arithmetic and length.
+    cc::Vec2 u{3.0f, -4.0f};
+    const cc::Vec2 v{1.0f, 2.0f};
+    const cc::Vec2 sum = u + v;
+    const cc::Vec2 diff = u - v;
+    const cc::Vec2 scaled = v * 2.5f;
+    CC_CHECK_NEAR(sum.x, 4.0f, 1e-6f);
+    CC_CHECK_NEAR(sum.y, -2.0f, 1e-6f);
+    CC_CHECK_NEAR(diff.x, 2.0f, 1e-6f);
+    CC_CHECK_NEAR(diff.y, -6.0f, 1e-6f);
+    CC_CHECK_NEAR(scaled.x, 2.5f, 1e-6f);
+    CC_CHECK_NEAR(scaled.y, 5.0f, 1e-6f);
+    CC_CHECK_NEAR(u.length_sq(), 25.0f, 1e-6f);
+    CC_CHECK_NEAR(u.length(), 5.0f, 1e-6f);
+    CC_CHECK_NEAR((cc::Vec2{0.0f, 0.0f}).length(), 0.0f, 1e-6f);
+    u += v;
+    CC_CHECK_NEAR(u.x, 4.0f, 1e-6f);
+    CC_CHECK_NEAR(u.y, -2.0f, 1e-6f);
+    u -= cc::Vec2{1.0f, 1.0f};
+    CC_CHECK_NEAR(u.x, 3.0f, 1e-6f);
+    CC_CHECK_NEAR(u.y, -3.0f, 1e-6f);
+    u *= -2.0f;
+    CC_CHECK_NEAR(u.x, -6.0f, 1e-6f);
+    CC_CHECK_NEAR(u.y, 6.0f, 1e-6f);
+
+    // Vec3 unary -, /, *=, /=, and scalar-left s * v.
+    cc::Vec3 p{2.0f, -4.0f, 6.0f};
+    const cc::Vec3 neg_p = -p;
+    CC_CHECK_NEAR(neg_p.x, -2.0f, 1e-6f);
+    CC_CHECK_NEAR(neg_p.y, 4.0f, 1e-6f);
+    CC_CHECK_NEAR(neg_p.z, -6.0f, 1e-6f);
+    const cc::Vec3 div_p = p / 2.0f;
+    CC_CHECK_NEAR(div_p.x, 1.0f, 1e-6f);
+    CC_CHECK_NEAR(div_p.y, -2.0f, 1e-6f);
+    CC_CHECK_NEAR(div_p.z, 3.0f, 1e-6f);
+    const cc::Vec3 s_left = 1.5f * p;
+    CC_CHECK_NEAR(s_left.x, 3.0f, 1e-6f);
+    CC_CHECK_NEAR(s_left.y, -6.0f, 1e-6f);
+    CC_CHECK_NEAR(s_left.z, 9.0f, 1e-6f);
+    p *= 0.5f;
+    CC_CHECK_NEAR(p.x, 1.0f, 1e-6f);
+    CC_CHECK_NEAR(p.y, -2.0f, 1e-6f);
+    CC_CHECK_NEAR(p.z, 3.0f, 1e-6f);
+    p /= 0.25f;
+    CC_CHECK_NEAR(p.x, 4.0f, 1e-6f);
+    CC_CHECK_NEAR(p.y, -8.0f, 1e-6f);
+    CC_CHECK_NEAR(p.z, 12.0f, 1e-6f);
+
+    // Quat::from_axis_angle edge cases & exact rotations.
+    const cc::Quat q_zero_ax = cc::Quat::from_axis_angle({0.0f, 0.0f, 0.0f}, 1.0f);
+    CC_CHECK_EQ(q_zero_ax.w, 1.0f);
+    CC_CHECK_EQ(q_zero_ax.x, 0.0f);
+    CC_CHECK_EQ(q_zero_ax.y, 0.0f);
+    CC_CHECK_EQ(q_zero_ax.z, 0.0f);
+
+    const cc::Quat q_tiny_ax = cc::Quat::from_axis_angle({1e-10f, 0.0f, 0.0f}, 1.2f);
+    CC_CHECK_EQ(q_tiny_ax.w, 1.0f);
+
+    const cc::Quat q_nan_ang = cc::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, nan);
+    CC_CHECK_EQ(q_nan_ang.w, 1.0f);
+
+    const cc::Quat q_inf_ang = cc::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, inf);
+    CC_CHECK_EQ(q_inf_ang.w, 1.0f);
+
+    // Non-unit axis (0, 0, 5) rotated by +pi/2 maps +X to +Y.
+    const cc::Quat q_z90 = cc::Quat::from_axis_angle({0.0f, 0.0f, 5.0f}, 0.5f * cc::kPi);
+    const cc::Vec3 rx = q_z90.rotate_vec({1.0f, 0.0f, 0.0f});
+    CC_CHECK_NEAR(rx.x, 0.0f, 1e-5f);
+    CC_CHECK_NEAR(rx.y, 1.0f, 1e-5f);
+    CC_CHECK_NEAR(rx.z, 0.0f, 1e-5f);
+
+    // Rotation around arbitrary non-unit axis (1, 1, 1) by 2*pi/3 cyclically permutes X->Y->Z->X.
+    const cc::Quat q_diag = cc::Quat::from_axis_angle({2.0f, 2.0f, 2.0f}, 2.0f * cc::kPi / 3.0f);
+    const cc::Vec3 perm_x = q_diag.rotate_vec({1.0f, 0.0f, 0.0f});
+    CC_CHECK_NEAR(perm_x.x, 0.0f, 1e-5f);
+    CC_CHECK_NEAR(perm_x.y, 1.0f, 1e-5f);
+    CC_CHECK_NEAR(perm_x.z, 0.0f, 1e-5f);
+    // Negative hemisphere angle > pi canonicalizes to w >= 0.
+    const cc::Quat q_big = cc::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, 1.5f * cc::kPi);
+    CC_CHECK(q_big.w >= 0.0f);
+    const cc::Vec3 rb = q_big.rotate_vec({1.0f, 0.0f, 0.0f});
+    CC_CHECK_NEAR(rb.x, 0.0f, 1e-5f);
+    CC_CHECK_NEAR(rb.z, 1.0f, 1e-5f); // +3pi/2 around +Y = -pi/2 around +Y maps +X to +Z
+
+    // Mat3::operator* and Mat3::right() parity with Quat.
+    const cc::Quat qa = cc::Quat::from_euler_yxz(0.6f, -0.25f, 0.35f);
+    const cc::Quat qb = cc::Quat::from_euler_yxz(-0.9f, 0.4f, -0.2f);
+    const cc::Mat3 ma = cc::Mat3::from_quat(qa);
+    const cc::Mat3 mb = cc::Mat3::from_quat(qb);
+    const cc::Mat3 mab = ma * mb;
+    const cc::Quat qab = (qa * qb).normalized();
+    const cc::Vec3 probe{1.2f, -0.7f, 0.5f};
+    const cc::Vec3 m_probe = mab.rotate_vec(probe);
+    const cc::Vec3 q_probe = qab.rotate_vec(probe);
+    CC_CHECK_NEAR(m_probe.x, q_probe.x, 1e-5f);
+    CC_CHECK_NEAR(m_probe.y, q_probe.y, 1e-5f);
+    CC_CHECK_NEAR(m_probe.z, q_probe.z, 1e-5f);
+
+    const cc::Mat3 m_ident = ma * ma.transpose();
+    CC_CHECK_NEAR(m_ident.cx.x, 1.0f, 1e-5f);
+    CC_CHECK_NEAR(m_ident.cy.y, 1.0f, 1e-5f);
+    CC_CHECK_NEAR(m_ident.cz.z, 1.0f, 1e-5f);
+    CC_CHECK_NEAR(m_ident.cx.y, 0.0f, 1e-5f);
+
+    CC_CHECK_NEAR(ma.right().x, qa.right().x, 1e-5f);
+    CC_CHECK_NEAR(ma.right().y, qa.right().y, 1e-5f);
+    CC_CHECK_NEAR(ma.right().z, qa.right().z, 1e-5f);
+
+    // wrap_grid_index & clamp_grid_index edge cases.
+    CC_CHECK_EQ(cc::wrap_grid_index(3, 0), 0);
+    CC_CHECK_EQ(cc::wrap_grid_index(-3, -4), 0);
+    CC_CHECK_EQ(cc::wrap_grid_index(-1, 8), 7);
+    CC_CHECK_EQ(cc::wrap_grid_index(-8, 8), 0);
+    CC_CHECK_EQ(cc::wrap_grid_index(-9, 8), 7);
+    CC_CHECK_EQ(cc::wrap_grid_index(19, 8), 3);
+
+    CC_CHECK_EQ(cc::clamp_grid_index(3, 0), 0);
+    CC_CHECK_EQ(cc::clamp_grid_index(3, -5), 0);
+    CC_CHECK_EQ(cc::clamp_grid_index(-10, 8), 0);
+    CC_CHECK_EQ(cc::clamp_grid_index(8, 8), 7);
+    CC_CHECK_EQ(cc::clamp_grid_index(5, 8), 5);
+
+    // apply_topology_coord edge cases: extent <= 0, Inf, NaN, and normal wrap vs clamp.
+    for (cc::Topology topo : {cc::Topology::Toroidal, cc::Topology::Bounded}) {
+        CC_CHECK_EQ(cc::apply_topology_coord(10.0f, 0.0f, topo), 0.0f);
+        CC_CHECK_EQ(cc::apply_topology_coord(10.0f, -5.0f, topo), 0.0f);
+        CC_CHECK_EQ(cc::apply_topology_coord(nan, 100.0f, topo), 0.0f);
+        CC_CHECK_EQ(cc::apply_topology_coord(inf, 100.0f, topo), 0.0f);
+        CC_CHECK_EQ(cc::apply_topology_coord(-inf, 100.0f, topo), 0.0f);
+    }
+    CC_CHECK_NEAR(cc::apply_topology_coord(-10.0f, 100.0f, cc::Topology::Toroidal), 90.0f, 1e-5f);
+    CC_CHECK_EQ(cc::apply_topology_coord(-10.0f, 100.0f, cc::Topology::Bounded), 0.0f);
+    const float b_hi = cc::apply_topology_coord(150.0f, 100.0f, cc::Topology::Bounded);
+    CC_CHECK(b_hi < 100.0f && b_hi > 99.999f);
 }
 
 } // namespace
@@ -149,5 +310,6 @@ int main() {
     CC_RUN_TEST(test_float_and_int_ranges);
     CC_RUN_TEST(test_normal_distribution);
     CC_RUN_TEST(test_topology_math_helpers);
+    CC_RUN_TEST(test_vec_mat_quat_and_grid_helpers);
     return cc_test::summary("test_rng");
 }

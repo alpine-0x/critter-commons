@@ -260,6 +260,142 @@ void test_nan_desc_sanitization() {
     CC_CHECK(std::isfinite(pool.color_r[idx]) && pool.color_r[idx] >= 0.0f);
 }
 
+void test_find_dense_by_id_churn_and_rebuild_derived_caches() {
+    // 1. Empty pool & ID == 0 edge cases.
+    cc::EntityPool empty_pool(16);
+    CC_CHECK_EQ(empty_pool.find_dense_by_id(0ULL), cc::EntityHandle::kInvalidSlot);
+    CC_CHECK_EQ(empty_pool.find_dense_by_id(1ULL), cc::EntityHandle::kInvalidSlot);
+    CC_CHECK_EQ(empty_pool.slot_at(0U), cc::EntityHandle::kInvalidSlot);
+
+    // 2. Heavy spawn/despawn churn near capacity to exercise open-addressed id_hash_erase
+    //    backward-shift deletion (both linear and cyclic wrap-around probe chains).
+    constexpr uint32_t kCap = 32;
+    cc::EntityPool pool(kCap);
+    cc::Rng rng(918273ULL);
+
+    std::vector<cc::EntityHandle> live_handles;
+    std::vector<uint64_t> live_ids;
+    std::vector<uint64_t> dead_ids;
+
+    auto spawn_one = [&](uint32_t tag) {
+        cc::EntitySpawnDesc d{};
+        d.x = static_cast<float>(tag);
+        d.use_blueprint = true;
+        d.blueprint = cc::make_grazer_blueprint();
+        d.traits.diet = 0.25f;
+        d.traits.sociability = 0.65f;
+        d.traits.dominance_drive = 0.45f;
+        d.traits.pack_coordination = 0.55f;
+        const cc::EntityHandle h = pool.spawn(d);
+        CC_CHECK(h.is_valid());
+        const uint32_t dense = pool.resolve_dense(h);
+        CC_CHECK_EQ(pool.slot_at(dense), h.slot);
+        live_handles.push_back(h);
+        live_ids.push_back(pool.id[dense]);
+    };
+
+    // Fill to near full (30/32) so probe chains are dense in the 64-entry table.
+    for (uint32_t i = 0; i < 30; ++i) {
+        spawn_one(i);
+    }
+
+    for (int iter = 0; iter < 2500; ++iter) {
+        // Alternate deleting from head, middle, and tail to force backward-shift chains and swap-and-pop.
+        const bool should_despawn = (live_handles.size() >= 30U) || (!live_handles.empty() && rng.chance(0.50f));
+        if (should_despawn) {
+            const uint32_t pick = (iter % 3 == 0)
+                ? 0U
+                : rng.range_u32(static_cast<uint32_t>(live_handles.size()));
+            const cc::EntityHandle h = live_handles[pick];
+            const uint64_t eid = live_ids[pick];
+            CC_CHECK_EQ(pool.find_dense_by_id(eid), pool.resolve_dense(h));
+            CC_CHECK(pool.despawn(h));
+            CC_CHECK_EQ(pool.find_dense_by_id(eid), cc::EntityHandle::kInvalidSlot);
+            dead_ids.push_back(eid);
+            if (dead_ids.size() > 64U) {
+                dead_ids.erase(dead_ids.begin());
+            }
+            live_handles[pick] = live_handles.back();
+            live_handles.pop_back();
+            live_ids[pick] = live_ids.back();
+            live_ids.pop_back();
+        } else {
+            spawn_one(static_cast<uint32_t>(iter + 100));
+        }
+
+        // Verify lookup invariant every 25 iterations across all live & recent dead IDs.
+        if ((iter % 25) == 0) {
+            CC_CHECK_EQ(pool.find_dense_by_id(0ULL), cc::EntityHandle::kInvalidSlot);
+            CC_CHECK_EQ(pool.find_dense_by_id(pool.next_id()), cc::EntityHandle::kInvalidSlot);
+            CC_CHECK_EQ(pool.slot_at(pool.count()), cc::EntityHandle::kInvalidSlot);
+            for (size_t k = 0; k < live_handles.size(); ++k) {
+                const uint32_t d_handle = pool.resolve_dense(live_handles[k]);
+                const uint32_t d_id = pool.find_dense_by_id(live_ids[k]);
+                CC_CHECK_EQ(d_id, d_handle);
+                CC_CHECK_EQ(pool.id[d_id], live_ids[k]);
+            }
+            for (uint64_t stale_id : dead_ids) {
+                CC_CHECK_EQ(pool.find_dense_by_id(stale_id), cc::EntityHandle::kInvalidSlot);
+            }
+        }
+    }
+
+    // 3. Test rebuild_derived_caches(): corrupt all derived SoA caches & verify exact restoration.
+    CC_CHECK(pool.count() >= 4U);
+    for (uint32_t i = 0; i < pool.count(); ++i) {
+        pool.traits[i].diet = 0.82f;
+        pool.traits[i].sociability = 0.77f;
+        pool.traits[i].dominance_drive = 0.61f;
+        pool.traits[i].pack_coordination = 0.44f;
+        pool.traits[i].pattern_type = static_cast<uint8_t>(cc::SkinPatternType::WarningStripes);
+        pool.traits[i].pattern_scale = 0.5f;
+        pool.traits[i].pattern_contrast = 0.9f;
+        pool.blueprint[i].segments[0].radius_y = 2.25f;
+        pool.actuators[i].display = (i == 0U) ? 1.5f : 0.65f; // out-of-range clamped to 1.0f
+        pool.actuators[i].color_glow = (i == 0U) ? std::numeric_limits<float>::quiet_NaN() : 0.35f;
+
+        // Corrupt all derived caches.
+        pool.organ_mask[i] = 0U;
+        pool.core_rz_cached[i] = 0.0f;
+        pool.diet_cached[i] = -99.0f;
+        pool.sociability_cached[i] = -99.0f;
+        pool.dom_drive_cached[i] = -99.0f;
+        pool.pack_coord_cached[i] = -99.0f;
+        pool.pattern_byte_cached[i] = 255U;
+        pool.sim_lod_tier[i] = 2U;
+        pool.display_cached[i] = -1.0f;
+        pool.glow_cached[i] = -1.0f;
+        pool.cached_prop_force_local[i] = {9.0f, 8.0f, 7.0f};
+        pool.cached_prop_torque_local[i] = {1.0f, 2.0f, 3.0f};
+        pool.cached_prop_burn[i] = 42.0f;
+    }
+
+    pool.rebuild_derived_caches();
+
+    CC_CHECK_EQ(pool.find_dense_by_id(0ULL), cc::EntityHandle::kInvalidSlot);
+    for (uint32_t i = 0; i < pool.count(); ++i) {
+        CC_CHECK_EQ(pool.find_dense_by_id(pool.id[i]), i);
+        CC_CHECK_EQ(pool.organ_mask[i], cc::EntityPool::pack_organ_mask(pool.body[i].type_counts));
+        CC_CHECK_NEAR(pool.core_rz_cached[i], 2.25f, 1e-6f);
+        CC_CHECK_NEAR(pool.diet_cached[i], 0.82f, 1e-6f);
+        CC_CHECK_NEAR(pool.sociability_cached[i], 0.77f, 1e-6f);
+        CC_CHECK_NEAR(pool.dom_drive_cached[i], 0.61f, 1e-6f);
+        CC_CHECK_NEAR(pool.pack_coord_cached[i], 0.44f, 1e-6f);
+        CC_CHECK_EQ(pool.pattern_byte_cached[i], cc::pack_skin_pattern_byte(pool.traits[i]));
+        CC_CHECK_EQ(pool.sim_lod_tier[i], 0U);
+        CC_CHECK_NEAR(pool.display_cached[i], (i == 0U) ? 1.0f : 0.65f, 1e-6f);
+        CC_CHECK_NEAR(pool.glow_cached[i], (i == 0U) ? 0.0f : 0.35f, 1e-6f);
+        CC_CHECK_EQ(pool.cached_prop_force_local[i].x, 0.0f);
+        CC_CHECK_EQ(pool.cached_prop_force_local[i].y, 0.0f);
+        CC_CHECK_EQ(pool.cached_prop_force_local[i].z, 0.0f);
+        CC_CHECK_EQ(pool.cached_prop_torque_local[i].x, 0.0f);
+        CC_CHECK_EQ(pool.cached_prop_burn[i], 0.0f);
+    }
+    for (uint64_t stale_id : dead_ids) {
+        CC_CHECK_EQ(pool.find_dense_by_id(stale_id), cc::EntityHandle::kInvalidSlot);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -267,5 +403,6 @@ int main() {
     CC_RUN_TEST(test_capacity_exhaustion_and_clear);
     CC_RUN_TEST(test_zero_reallocation_under_churn);
     CC_RUN_TEST(test_nan_desc_sanitization);
+    CC_RUN_TEST(test_find_dense_by_id_churn_and_rebuild_derived_caches);
     return cc_test::summary("test_entity_pool");
 }

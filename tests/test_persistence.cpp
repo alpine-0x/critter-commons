@@ -2065,6 +2065,234 @@ void test_biome_target_and_weather_fronts_persistence() {
     }
 }
 
+void test_persistence_io_errors_and_pool_corruptions() {
+    // 1. Unwritable directory / null err file I/O failure paths.
+    {
+        cc::GenomeFileData gd{};
+        gd.name = "io_fail";
+        gd.genome = cc::make_archetype_genome(0U);
+        const std::string bad_dir_g = "/nonexistent_dir_cc_998877/sub/test.ccgenome";
+        const std::string bad_dir_w = "/nonexistent_dir_cc_998877/sub/test.ccworld";
+
+        std::string err;
+        CC_CHECK(!cc::save_genome_file(bad_dir_g, gd, &err));
+        CC_CHECK(!err.empty());
+        CC_CHECK(!cc::save_genome_file(bad_dir_g, gd, nullptr));
+
+        CC_CHECK(!cc::load_genome_file(bad_dir_g, gd, nullptr));
+
+        cc::WorldConfig cfg{};
+        cfg.world_width = 256.0f;
+        cfg.world_height = 256.0f;
+        cfg.grid_width = 8;
+        cfg.grid_height = 8;
+        cfg.max_entities = 8;
+        cfg.initial_entities = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.max_world_objects = 8;
+        cfg.rock_threshold = 2.0f;
+        cfg.sea_level = 0.0f;
+        cfg.num_threads = 1;
+        cc::Simulation sim(cfg);
+
+        err.clear();
+        CC_CHECK(!cc::save_world_file(bad_dir_w, sim, &err));
+        CC_CHECK(!err.empty());
+        CC_CHECK(!cc::save_world_file(bad_dir_w, sim, nullptr));
+
+        CC_CHECK(cc::load_world_file(bad_dir_w, nullptr) == nullptr);
+
+        // Passing an existing directory path as file path must also fail cleanly.
+        const std::string tmp_dir = std::filesystem::temp_directory_path().string();
+        CC_CHECK(!cc::save_genome_file(tmp_dir, gd, nullptr));
+        CC_CHECK(!cc::save_world_file(tmp_dir, sim, nullptr));
+
+        // Null err on corrupt in-memory buffers must not crash.
+        const uint8_t garbage[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        CC_CHECK(!cc::deserialize_genome(garbage, sizeof(garbage), gd, nullptr));
+        CC_CHECK(cc::deserialize_world(garbage, sizeof(garbage), nullptr) == nullptr);
+    }
+
+    // 2. Valid-checksum corrupt AcousticField, WorldEffectPool, and WorldObjectPool rejections.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 256.0f;
+        cfg.world_height = 256.0f;
+        cfg.grid_width = 8;
+        cfg.grid_height = 8;
+        cfg.max_entities = 8;
+        cfg.initial_entities = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.enable_world_objects = true;
+        cfg.max_world_objects = 8;
+        cfg.rock_threshold = 2.0f;
+        cfg.sea_level = 0.0f;
+        cfg.num_threads = 1;
+        cc::Simulation sim(cfg);
+
+        // 1 AcousticEvent with sentinel source_id.
+        cc::AcousticEvent ev{};
+        ev.x = 128.0f;
+        ev.y = 128.0f;
+        ev.z = 5.0f;
+        ev.intensity = 0.85f;
+        ev.radius = 64.0f;
+        ev.pitch = 0.5f;
+        ev.source_id = 0x1122334455667788ULL;
+        ev.kind = cc::SoundKind::Alarm;
+        ev.is_underwater = 0U;
+        CC_CHECK(sim.acoustics_mut().emit(ev));
+
+        // 1 WorldEffect with sentinel source_id.
+        cc::WorldEffectDesc we{};
+        we.kind = cc::WorldEffectKind::InkCloud;
+        we.source_id = 0x8877665544332211ULL;
+        we.x = 100.0f;
+        we.y = 100.0f;
+        we.z = 5.0f;
+        we.radius = 4.0f;
+        we.max_radius = 8.0f;
+        we.max_age_ticks = 60U;
+        CC_CHECK(sim.world_effects_mut().spawn(we));
+
+        // 1 WorldObject (Carcass) with sentinel species_id.
+        cc::WorldObjectDesc wo{};
+        wo.kind = cc::ObjectKind::Carcass;
+        wo.x = 90.0f;
+        wo.y = 90.0f;
+        wo.z = 5.0f;
+        wo.radius = 2.0f;
+        wo.biomass = 0.5f;
+        wo.species_id = 0x55AA1234U;
+        wo.max_age_ticks = 300U;
+        CC_CHECK(sim.world_objects_mut().spawn(wo, nullptr).is_valid());
+
+        const auto base = cc::serialize_world(sim);
+        std::string err;
+        CC_CHECK(cc::deserialize_world(base.data(), base.size(), &err) != nullptr);
+
+        auto find_u64 = [&](uint64_t val) -> size_t {
+            for (size_t off = 32U; off + 8U <= base.size(); ++off) {
+                uint64_t got = 0ULL;
+                std::memcpy(&got, base.data() + off, 8U);
+                if (got == val) {
+                    return off;
+                }
+            }
+            return base.size();
+        };
+
+        // 2a. Corrupt AcousticField sub-section.
+        const size_t ac_src_off = find_u64(0x1122334455667788ULL);
+        CC_CHECK(ac_src_off >= 60U && ac_src_off < base.size());
+        if (ac_src_off >= 60U && ac_src_off < base.size()) {
+            const size_t ac_cnt_off = ac_src_off - 28U;
+            const size_t ac_inten_off = ac_src_off - 12U;
+            const size_t ac_kind_off = ac_src_off + 20U;
+            const size_t ac_uw_off = ac_src_off + 21U;
+
+            auto check_ac = [&](auto mutator) {
+                auto bad = base;
+                mutator(bad);
+                patch_header_checksum(bad);
+                CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &err) == nullptr);
+            };
+            check_ac([&](auto& b) {
+                const uint32_t over_cap = cc::kMaxAcousticEvents + 1U;
+                std::memcpy(b.data() + ac_cnt_off, &over_cap, 4U);
+            });
+            check_ac([&](auto& b) {
+                const float neg_i = -0.25f;
+                std::memcpy(b.data() + ac_inten_off, &neg_i, 4U);
+            });
+            check_ac([&](auto& b) {
+                b[ac_kind_off] = static_cast<uint8_t>(cc::SoundKind::Count);
+            });
+            check_ac([&](auto& b) {
+                b[ac_uw_off] = 2U;
+            });
+        }
+
+        // 2b. Corrupt WorldEffectPool sub-section.
+        const size_t we_src_off = find_u64(0x8877665544332211ULL);
+        CC_CHECK(we_src_off >= 37U && we_src_off < base.size());
+        if (we_src_off >= 37U && we_src_off < base.size()) {
+            const size_t we_cnt_off = we_src_off - 5U;
+            const size_t we_kind_off = we_src_off - 1U;
+            const size_t we_rad_off = we_src_off + 44U;
+            const size_t we_colr_off = we_src_off + 52U;
+            const size_t we_maxage_off = we_src_off + 70U;
+
+            auto check_we = [&](auto mutator) {
+                auto bad = base;
+                mutator(bad);
+                patch_header_checksum(bad);
+                CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &err) == nullptr);
+            };
+            check_we([&](auto& b) {
+                const uint32_t over_cap = cc::kMaxWorldEffects + 1U;
+                std::memcpy(b.data() + we_cnt_off, &over_cap, 4U);
+            });
+            check_we([&](auto& b) {
+                b[we_kind_off] = static_cast<uint8_t>(cc::kWorldEffectKindCount);
+            });
+            check_we([&](auto& b) {
+                const float zero_r = 0.0f;
+                std::memcpy(b.data() + we_rad_off, &zero_r, 4U);
+            });
+            check_we([&](auto& b) {
+                const float bad_c = 1.5f;
+                std::memcpy(b.data() + we_colr_off, &bad_c, 4U);
+            });
+            check_we([&](auto& b) {
+                const uint16_t zero_age = 0U;
+                std::memcpy(b.data() + we_maxage_off, &zero_age, 2U);
+            });
+        }
+
+        // 2c. Corrupt WorldObjectPool header & entry fields.
+        // Header pattern: wo_cap=8 (u32), wo_cnt=1 (u32), wo_next_id=2 (u64), wo_free_top=7 (u32).
+        const uint8_t wo_hdr_pat[20] = {
+            8, 0, 0, 0,
+            1, 0, 0, 0,
+            2, 0, 0, 0, 0, 0, 0, 0,
+            7, 0, 0, 0
+        };
+        size_t wo_hdr_off = base.size();
+        for (size_t off = 32U; off + 20U <= base.size(); ++off) {
+            if (std::memcmp(base.data() + off, wo_hdr_pat, 20U) == 0) {
+                wo_hdr_off = off;
+                break;
+            }
+        }
+        CC_CHECK(wo_hdr_off < base.size());
+        if (wo_hdr_off < base.size()) {
+            auto check_wo = [&](auto mutator) {
+                auto bad = base;
+                mutator(bad);
+                patch_header_checksum(bad);
+                CC_CHECK(cc::deserialize_world(bad.data(), bad.size(), &err) == nullptr);
+            };
+            // wo_cnt > wo_cap (count = 9 > cap = 8)
+            check_wo([&](auto& b) {
+                const uint32_t bad_cnt = 9U;
+                std::memcpy(b.data() + wo_hdr_off + 4U, &bad_cnt, 4U);
+            });
+            // wo_cap != cfg.max_world_objects
+            check_wo([&](auto& b) {
+                const uint32_t bad_cap = 16U;
+                std::memcpy(b.data() + wo_hdr_off, &bad_cap, 4U);
+            });
+            // wo_cnt + wo_free_top != wo_cap
+            check_wo([&](auto& b) {
+                const uint32_t bad_ft = 6U;
+                std::memcpy(b.data() + wo_hdr_off + 16U, &bad_ft, 4U);
+            });
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2082,5 +2310,6 @@ int main() {
     CC_RUN_TEST(test_terrain_sculpt_toroidal_seam_adjacent_and_overflying_carrier_persistence);
     CC_RUN_TEST(test_milestone_d_courtship_traits_scores_and_counters_persistence);
     CC_RUN_TEST(test_biome_target_and_weather_fronts_persistence);
+    CC_RUN_TEST(test_persistence_io_errors_and_pool_corruptions);
     return cc_test::summary("test_persistence");
 }

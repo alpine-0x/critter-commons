@@ -134,7 +134,7 @@ export const WIRE_QUANT = (() => {
   return { invLen, invRad, invFreq, invWater, invAmp };
 })();
 
-function parseWorldInitConfig(dv) {
+export function parseWorldInitConfig(dv) {
   if (dv.byteLength < 104) return null;
   const topology = dv.getUint8(2);
   const cfgFlags = dv.getUint8(3);
@@ -206,7 +206,8 @@ function parseWorldInitConfig(dv) {
 }
 
 export class WorldClientState {
-  constructor(callbacks = {}) {
+  constructor(callbacks = {}, core = wasmCore) {
+    this._core = core;
     this.onWorldInit = callbacks.onWorldInit || null;
     this.onFrameDelta = callbacks.onFrameDelta || null;
     this.onFieldSnapshot = callbacks.onFieldSnapshot || null;
@@ -258,10 +259,10 @@ export class WorldClientState {
     this.entities = {
       has: (id) => {
         const n = Number(id) || 0;
-        return n > 0 && wasmCore.getEntityPose(n, performance.now(), this._poseTmp) !== null;
+        return n > 0 && this._core.getEntityPose(n, performance.now(), this._poseTmp) !== null;
       },
       getPose: (id, nowMs = performance.now(), out = [0, 0, 0, 0, 0, 0, 0]) =>
-        wasmCore.getEntityPose(id, nowMs, out),
+        this._core.getEntityPose(id, nowMs, out),
       clear: () => {},
       get size() {
         return this._owner.frameMeta.aliveCount || 0;
@@ -271,7 +272,7 @@ export class WorldClientState {
   }
 
   getEntityPose(id, nowMs = performance.now(), out = [0, 0, 0, 0, 0, 0, 0]) {
-    return wasmCore.getEntityPose(id, nowMs, out);
+    return this._core.getEntityPose(id, nowMs, out);
   }
 
   _syncMetaFromWasm(desc) {
@@ -333,7 +334,7 @@ export class WorldClientState {
   }
 
   decodeBinary(buffer, nowMs = performance.now()) {
-    if (!buffer || buffer.byteLength < 4 || !wasmCore.ready) return null;
+    if (!buffer || buffer.byteLength < 4 || !this._core.ready) return null;
     const dv = new DataView(buffer);
     const msgType = dv.getUint8(0);
     const version = dv.getUint8(1);
@@ -345,10 +346,10 @@ export class WorldClientState {
       if (!worldCfg) return null;
     }
 
-    const res = wasmCore.ingestBinary(buffer, nowMs);
+    const res = this._core.ingestBinary(buffer, nowMs);
     if (res === WASM_INGEST.INVALID) return null;
 
-    const desc = wasmCore.getFrameDesc();
+    const desc = this._core.getFrameDesc();
     if (res === WASM_INGEST.WORLD_INIT) {
       this.world = worldCfg;
       this._syncMetaFromWasm(desc);

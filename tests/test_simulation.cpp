@@ -23,12 +23,37 @@ void test_thread_pool_edge_cases() {
     pool.parallel_for(5, 5, 1, [&](size_t, size_t) { ++touched; });
     CC_CHECK_EQ(touched, 0);
 
+    // Reversed range (begin > end) must not invoke callback in either API.
+    pool.parallel_for(12, 5, 1, [&](size_t, size_t) { ++touched; });
+    pool.parallel_for_indexed(12, 5, 1, [&](uint32_t, size_t, size_t) { ++touched; });
+    CC_CHECK_EQ(touched, 0);
+
     pool.parallel_for(0, 1, 1, [&](size_t b, size_t e) {
         CC_CHECK_EQ(b, 0U);
         CC_CHECK_EQ(e, 1U);
         ++touched;
     });
     CC_CHECK_EQ(touched, 1);
+
+    // min_grain == 0 guard in both parallel_for and parallel_for_indexed.
+    {
+        std::vector<std::atomic<int>> grain0_visits(128);
+        for (auto& v : grain0_visits) v.store(0, std::memory_order_relaxed);
+        pool.parallel_for(0, 64, 0, [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                grain0_visits[i].fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        pool.parallel_for_indexed(64, 128, 0, [&](uint32_t slot, size_t b, size_t e) {
+            CC_CHECK(slot < pool.thread_count());
+            for (size_t i = b; i < e; ++i) {
+                grain0_visits[i].fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        for (size_t i = 0; i < 128; ++i) {
+            CC_CHECK_EQ(grain0_visits[i].load(std::memory_order_relaxed), 1);
+        }
+    }
 
     // Repeated stress bursts: every index visited exactly once.
     constexpr size_t kN = 10000;
@@ -97,6 +122,99 @@ void test_thread_pool_edge_cases() {
         expected_sum += n;
     }
     CC_CHECK_EQ(lval_sum.load(), expected_sum);
+
+    // parallel_for_indexed: disjoint per-slot accumulation & slot_idx in [0, thread_count()).
+    {
+        constexpr size_t kIdxN = 4096;
+        std::vector<uint64_t> slot_sums(pool.thread_count(), 0ULL);
+        std::vector<std::atomic<int>> idx_visits(kIdxN);
+        std::atomic<uint32_t> bad_slots{0};
+        for (auto& v : idx_visits) v.store(0, std::memory_order_relaxed);
+
+        pool.parallel_for_indexed(0, kIdxN, 16, [&](uint32_t slot_idx, size_t b, size_t e) {
+            if (slot_idx >= pool.thread_count()) {
+                bad_slots.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            uint64_t local = 0ULL;
+            for (size_t i = b; i < e; ++i) {
+                idx_visits[i].fetch_add(1, std::memory_order_relaxed);
+                local += static_cast<uint64_t>(i + 1U);
+            }
+            slot_sums[slot_idx] += local;
+        });
+        CC_CHECK_EQ(bad_slots.load(), 0U);
+        uint64_t total_slot_sum = 0ULL;
+        for (uint64_t s : slot_sums) {
+            total_slot_sum += s;
+        }
+        CC_CHECK_EQ(total_slot_sum, static_cast<uint64_t>(kIdxN) * (kIdxN + 1ULL) / 2ULL);
+        for (size_t i = 0; i < kIdxN; ++i) {
+            CC_CHECK_EQ(idx_visits[i].load(std::memory_order_relaxed), 1);
+        }
+
+        // Exception propagation inside parallel_for_indexed + subsequent pool health.
+        bool caught_idx = false;
+        try {
+            pool.parallel_for_indexed(0, 1000, 10, [&](uint32_t, size_t b, size_t) {
+                if (b >= 300 && b < 350) {
+                    throw std::runtime_error("indexed exception");
+                }
+            });
+        } catch (const std::runtime_error&) {
+            caught_idx = true;
+        }
+        CC_CHECK(caught_idx);
+
+        std::atomic<size_t> post_idx_sum{0};
+        pool.parallel_for_indexed(0, 200, 8, [&](uint32_t slot_idx, size_t b, size_t e) {
+            if (slot_idx < pool.thread_count()) {
+                post_idx_sum.fetch_add(e - b, std::memory_order_relaxed);
+            }
+        });
+        CC_CHECK_EQ(post_idx_sum.load(), 200U);
+    }
+
+    // requested_threads == 1 (single-thread inline path) & requested_threads == 0 (auto).
+    {
+        cc::ThreadPool pool1(1);
+        CC_CHECK_EQ(pool1.thread_count(), 1U);
+        uint64_t sum1 = 0ULL;
+        pool1.parallel_for(0, 100, 4, [&](size_t b, size_t e) {
+            CC_CHECK_EQ(b, 0U);
+            CC_CHECK_EQ(e, 100U);
+            sum1 += (e - b);
+        });
+        CC_CHECK_EQ(sum1, 100ULL);
+        pool1.parallel_for_indexed(0, 50, 0, [&](uint32_t slot_idx, size_t b, size_t e) {
+            CC_CHECK_EQ(slot_idx, 0U);
+            sum1 += (e - b);
+        });
+        CC_CHECK_EQ(sum1, 150ULL);
+
+        bool caught1 = false;
+        try {
+            pool1.parallel_for_indexed(0, 10, 1, [&](uint32_t, size_t, size_t) {
+                throw std::runtime_error("single-thread exception");
+            });
+        } catch (const std::runtime_error&) {
+            caught1 = true;
+        }
+        CC_CHECK(caught1);
+
+        cc::ThreadPool pool_auto(0);
+        CC_CHECK(pool_auto.thread_count() >= 1U);
+        std::atomic<size_t> auto_cnt{0};
+        std::atomic<uint32_t> auto_bad{0};
+        pool_auto.parallel_for_indexed(0, 256, 8, [&](uint32_t slot_idx, size_t b, size_t e) {
+            if (slot_idx >= pool_auto.thread_count()) {
+                auto_bad.fetch_add(1U, std::memory_order_relaxed);
+            }
+            auto_cnt.fetch_add(e - b, std::memory_order_relaxed);
+        });
+        CC_CHECK_EQ(auto_bad.load(), 0U);
+        CC_CHECK_EQ(auto_cnt.load(), 256U);
+    }
 }
 
 void verify_multithread_determinism(cc::Topology topology) {
@@ -1775,6 +1893,229 @@ void test_milestone_d_courtship_social_learning_and_cleaner_symbiosis() {
     }
 }
 
+void test_god_mode_inspection_and_live_climate_api() {
+    // 1. kill_entity_by_id, mutate_entity_by_id, find_species_member, spawn_archetype_at,
+    //    spawn_genome_at, rock rejection, and apply_live_climate.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = cc::Topology::Bounded;
+        cfg.seed = 31415ULL;
+        cfg.num_threads = 2;
+        cfg.max_entities = 256;
+        cfg.initial_entities = 0;
+        cfg.abiogenesis_floor = 0;
+        cfg.enable_micro_fauna = false;
+        cfg.sea_level = 0.35f;
+        cfg.terrain_height_scale = 40.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 0.90f;
+        cfg.dt = 1.0f / 60.0f;
+
+        cc::Simulation sim(cfg);
+
+        // Flatten an open patch and sculpt a rock patch for rock-rejection checks.
+        (void)sim.apply_terrain_sculpt_brush(256.0f, 256.0f, 160.0f, -40.0f);
+        (void)sim.apply_rock_brush(80.0f, 80.0f, 24.0f, true);
+        CC_CHECK(sim.fields().is_rock_at(80.0f, 80.0f));
+        CC_CHECK(!sim.fields().is_rock_at(256.0f, 256.0f));
+
+        // Missing IDs must return false cleanly without mutating state.
+        const uint64_t h_empty = sim.compute_state_hash();
+        CC_CHECK(!sim.kill_entity_by_id(0ULL));
+        CC_CHECK(!sim.kill_entity_by_id(999999ULL));
+        CC_CHECK(!sim.mutate_entity_by_id(0ULL, 1.0f, 1ULL));
+        CC_CHECK(!sim.mutate_entity_by_id(999999ULL, 1.0f, 1ULL));
+        CC_CHECK_EQ(sim.find_species_member(42U), cc::EntityHandle::kInvalidSlot);
+        CC_CHECK_EQ(sim.compute_state_hash(), h_empty);
+
+        // Spawn all 14 archetypes on open ground + verify rock & NaN rejections.
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        CC_CHECK(!sim.spawn_archetype_at(0U, 80.0f, 80.0f, 1ULL).is_valid());
+        CC_CHECK(!sim.spawn_archetype_at(0U, nan, 256.0f, 1ULL).is_valid());
+        for (uint32_t a = 0; a < cc::kArchetypeCount; ++a) {
+            const float sx = 180.0f + static_cast<float>(a % 7U) * 18.0f;
+            const float sy = 200.0f + static_cast<float>(a / 7U) * 24.0f;
+            const cc::EntityHandle h = sim.spawn_archetype_at(a, sx, sy, 100ULL + a);
+            CC_CHECK(h.is_valid());
+            const uint32_t idx = sim.entities().resolve_dense(h);
+            CC_CHECK(idx != cc::EntityHandle::kInvalidSlot);
+            CC_CHECK_EQ(sim.entities().species_id[idx], a + 1U);
+            CC_CHECK(std::isfinite(sim.entities().x[idx]) && std::isfinite(sim.entities().z[idx]));
+        }
+        CC_CHECK_EQ(sim.entities().count(), cc::kArchetypeCount);
+
+        // spawn_genome_at with custom preferred_species_id & generation + rock rejection.
+        const cc::Genome custom_g = cc::make_archetype_genome(0U);
+        CC_CHECK(!sim.spawn_genome_at(custom_g, 80.0f, 80.0f, 777U, 12U).is_valid());
+        const cc::EntityHandle hg1 = sim.spawn_genome_at(custom_g, 300.0f, 300.0f, 777U, 12U);
+        const cc::EntityHandle hg2 = sim.spawn_genome_at(custom_g, 315.0f, 300.0f, 777U, 12U);
+        CC_CHECK(hg1.is_valid() && hg2.is_valid());
+        const uint32_t ig1 = sim.entities().resolve_dense(hg1);
+        const uint32_t ig2 = sim.entities().resolve_dense(hg2);
+        CC_CHECK_EQ(sim.entities().species_id[ig1], 777U);
+        CC_CHECK_EQ(sim.entities().generation[ig1], 12U);
+        CC_CHECK(sim.phylogeny().find_species(777U) != nullptr);
+
+        // find_species_member picks highest-energy member and returns kInvalidSlot after extinction.
+        sim.entities_mut().energy[ig1] = 2.0f;
+        sim.entities_mut().energy[ig2] = 9.5f;
+        CC_CHECK_EQ(sim.find_species_member(777U), ig2);
+
+        // mutate_entity_by_id mutates alive entity and increments total_mutations.
+        const uint64_t id_g1 = sim.entities().id[ig1];
+        const uint64_t muts_before = sim.compute_stats().total_mutations;
+        CC_CHECK(sim.mutate_entity_by_id(id_g1, 2.0f, 55ULL));
+        CC_CHECK(sim.compute_stats().total_mutations > muts_before);
+
+        // kill_entity_by_id removes entity, increments total_deaths, and strictly conserves matter!
+        const double matter_before_kill = sim.compute_stats().total_matter;
+        const uint64_t deaths_before = sim.compute_stats().total_deaths;
+        const uint64_t id_g2 = sim.entities().id[sim.entities().resolve_dense(hg2)];
+        CC_CHECK(sim.kill_entity_by_id(id_g1));
+        CC_CHECK(!sim.kill_entity_by_id(id_g1)); // Second kill on dead ID returns false
+        CC_CHECK(sim.kill_entity_by_id(id_g2));
+        CC_CHECK_EQ(sim.compute_stats().total_deaths, deaths_before + 2ULL);
+        CC_CHECK_NEAR(sim.compute_stats().total_matter, matter_before_kill, 1e-4);
+        CC_CHECK_EQ(sim.find_species_member(777U), cc::EntityHandle::kInvalidSlot);
+
+        // apply_live_climate toggles & weather modes (including NaN & clamping safety).
+        cc::LiveClimateUpdate upd{};
+        upd.has_enable_ecology = true;
+        upd.enable_ecology = false;
+        upd.has_enable_reproduction = true;
+        upd.enable_reproduction = false;
+        upd.has_enable_social = true;
+        upd.enable_social = false;
+        upd.has_enable_weather = true;
+        upd.enable_weather = false;
+        upd.has_weather_mode = true;
+        upd.weather_mode = cc::WeatherMode::PinnedThunderstorm;
+        upd.has_weather_intensity = true;
+        upd.weather_intensity = 9.0f; // clamped to 3.0f
+        upd.has_abiogenesis_floor = true;
+        upd.abiogenesis_floor = 999999U; // clamped to max_entities
+        upd.has_base_temperature = true;
+        upd.base_temperature = nan; // ignored
+        sim.apply_live_climate(upd);
+
+        CC_CHECK(!sim.config().enable_ecology);
+        CC_CHECK(!sim.config().enable_reproduction);
+        CC_CHECK(!sim.config().enable_social);
+        CC_CHECK(!sim.config().enable_weather);
+        CC_CHECK(sim.config().weather_mode == cc::WeatherMode::PinnedThunderstorm);
+        CC_CHECK_NEAR(sim.config().weather_intensity, 3.0f, 1e-6f);
+        CC_CHECK_EQ(sim.config().abiogenesis_floor, cfg.max_entities);
+        CC_CHECK_NEAR(sim.config().base_temperature, cfg.base_temperature, 1e-6f);
+
+        cc::LiveClimateUpdate upd2{};
+        upd2.has_enable_ecology = true;
+        upd2.enable_ecology = true;
+        upd2.has_enable_reproduction = true;
+        upd2.enable_reproduction = true;
+        upd2.has_enable_social = true;
+        upd2.enable_social = true;
+        upd2.has_enable_weather = true;
+        upd2.enable_weather = true;
+        upd2.has_weather_mode = true;
+        upd2.weather_mode = cc::WeatherMode::PinnedSnowStorm;
+        upd2.has_weather_intensity = true;
+        upd2.weather_intensity = -2.0f; // clamped to 0.0f
+        sim.apply_live_climate(upd2);
+
+        CC_CHECK(sim.config().enable_ecology);
+        CC_CHECK(sim.config().enable_reproduction);
+        CC_CHECK(sim.config().enable_social);
+        CC_CHECK(sim.config().enable_weather);
+        CC_CHECK(sim.config().weather_mode == cc::WeatherMode::PinnedSnowStorm);
+        CC_CHECK_NEAR(sim.config().weather_intensity, 0.0f, 1e-6f);
+        sim.step_n(2);
+    }
+
+    // 2. cull_in_radius (Bounded vs Toroidal seam wrap + matter conservation) and
+    //    pick_entity_at (linear <= 64 & spatial_hash > 64 + miss + toroidal seam).
+    for (cc::Topology topo : {cc::Topology::Bounded, cc::Topology::Toroidal}) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 256.0f;
+        cfg.world_height = 256.0f;
+        cfg.grid_width = 16;
+        cfg.grid_height = 16;
+        cfg.spatial_cell_size = 32.0f;
+        cfg.topology = topo;
+        cfg.seed = 9876ULL;
+        cfg.num_threads = 1;
+        cfg.max_entities = 256;
+        cfg.initial_entities = 0;
+        cfg.sea_level = 0.0f;
+        cfg.terrain_height_scale = 16.0f;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.enable_micro_fauna = false;
+
+        cc::Simulation sim(cfg);
+        auto spawn_at = [&](float x, float y) {
+            cc::EntitySpawnDesc d{};
+            d.x = x;
+            d.y = y;
+            d.radius = 4.0f;
+            d.biomass = 1.25f;
+            d.flags = cc::kEntityFlagAlive;
+            return sim.spawn_entity(d);
+        };
+
+        const cc::EntityHandle h_left = spawn_at(6.0f, 128.0f);
+        const cc::EntityHandle h_right = spawn_at(252.0f, 128.0f); // 10 units from h_left across Toroidal seam!
+        const cc::EntityHandle h_far = spawn_at(128.0f, 128.0f);
+
+        // Invalid pick_entity_at queries return kInvalidSlot.
+        CC_CHECK_EQ(sim.pick_entity_at(6.0f, 128.0f, 0.0f), cc::EntityHandle::kInvalidSlot);
+        CC_CHECK_EQ(sim.pick_entity_at(6.0f, 128.0f, -5.0f), cc::EntityHandle::kInvalidSlot);
+        CC_CHECK_EQ(sim.pick_entity_at(std::numeric_limits<float>::quiet_NaN(), 128.0f, 10.0f), cc::EntityHandle::kInvalidSlot);
+        CC_CHECK_EQ(sim.pick_entity_at(200.0f, 200.0f, 12.0f), cc::EntityHandle::kInvalidSlot);
+
+        // Linear-path pick_entity_at (n <= 64).
+        CC_CHECK_EQ(sim.pick_entity_at(7.0f, 128.0f, 5.0f), sim.entities().resolve_dense(h_left));
+        if (topo == cc::Topology::Toroidal) {
+            CC_CHECK_EQ(sim.pick_entity_at(1.0f, 128.0f, 4.0f), sim.entities().resolve_dense(h_right));
+        } else {
+            CC_CHECK_EQ(sim.pick_entity_at(0.5f, 128.0f, 1.0f), cc::EntityHandle::kInvalidSlot);
+        }
+
+        // Invalid cull_in_radius returns 0.
+        CC_CHECK_EQ(sim.cull_in_radius(6.0f, 128.0f, 0.0f), 0U);
+        CC_CHECK_EQ(sim.cull_in_radius(6.0f, 128.0f, std::numeric_limits<float>::quiet_NaN()), 0U);
+
+        const double m0 = sim.compute_stats().total_matter;
+        const uint32_t culled = sim.cull_in_radius(6.0f, 128.0f, 14.0f);
+        if (topo == cc::Topology::Toroidal) {
+            CC_CHECK_EQ(culled, 2U);
+            CC_CHECK(!sim.entities().is_alive(h_left));
+            CC_CHECK(!sim.entities().is_alive(h_right));
+        } else {
+            CC_CHECK_EQ(culled, 1U);
+            CC_CHECK(!sim.entities().is_alive(h_left));
+            CC_CHECK(sim.entities().is_alive(h_right));
+        }
+        CC_CHECK(sim.entities().is_alive(h_far));
+        CC_CHECK_NEAR(sim.compute_stats().total_matter, m0, 1e-4);
+
+        // Spatial-hash path for pick_entity_at (n > 64): step once so spatial_hash is populated for >64 entities.
+        for (int k = 0; k < 70; ++k) {
+            (void)spawn_at(40.0f + static_cast<float>(k % 10) * 18.0f, 40.0f + static_cast<float>(k / 10) * 18.0f);
+        }
+        const cc::EntityHandle h_target = spawn_at(220.0f, 220.0f);
+        sim.step();
+        const uint32_t d_target = sim.entities().resolve_dense(h_target);
+        CC_CHECK(d_target != cc::EntityHandle::kInvalidSlot);
+        const uint32_t picked = sim.pick_entity_at(sim.entities().x[d_target], sim.entities().y[d_target], 8.0f);
+        CC_CHECK_EQ(picked, d_target);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1787,5 +2128,6 @@ int main() {
     CC_RUN_TEST(test_milestone_c_world_objects_carrying_shelter_and_conservation);
     CC_RUN_TEST(test_milestone_c_query_circle_carry_rock_and_egg_parent_death);
     CC_RUN_TEST(test_milestone_d_courtship_social_learning_and_cleaner_symbiosis);
+    CC_RUN_TEST(test_god_mode_inspection_and_live_climate_api);
     return cc_test::summary("test_simulation");
 }

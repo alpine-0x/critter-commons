@@ -58,8 +58,16 @@ run_invariants_and_js() {
             node --check "$js_file"
         done
         echo "[PASS] All web/js/*.js files parsed cleanly."
+
+        echo "==> JavaScript unit tests (node --test)"
+        node --test \
+            "$ROOT_DIR/tests/js/math3d.test.mjs" \
+            "$ROOT_DIR/tests/js/meshes3d.test.mjs" \
+            "$ROOT_DIR/tests/js/protocol.test.mjs" \
+            "$ROOT_DIR/tests/js/inspector_charts_renderer.test.mjs"
+        echo "[PASS] All JS unit tests passed."
     else
-        echo "[WARN] node not found; skipping JS syntax check."
+        echo "[WARN] node not found; skipping JS syntax check and JS unit tests."
     fi
 }
 
