@@ -81,7 +81,7 @@ HttpResp http_request(
     std::vector<uint8_t> raw;
     uint8_t tmp[4096];
     pollfd pfd{fd, POLLIN, 0};
-    while (::poll(&pfd, 1, 2000) > 0) {
+    while (::poll(&pfd, 1, 5000) > 0) {
         const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) break;
         raw.insert(raw.end(), tmp, tmp + n);
@@ -134,6 +134,8 @@ void test_http_static_and_persistence_endpoints() {
     cfg.grid_height = 32;
     cfg.initial_entities = 50;
     cfg.max_entities = 256;
+    cfg.initial_micro_fauna = 120;
+    cfg.max_micro_fauna = 256;
     cfg.num_threads = 2;
     cfg.seed = 777;
 
@@ -207,7 +209,7 @@ void test_http_static_and_persistence_endpoints() {
         std::vector<uint8_t> raw;
         uint8_t tmp[4096];
         pollfd pfd{hfd, POLLIN, 0};
-        while (::poll(&pfd, 1, 2000) > 0) {
+        while (::poll(&pfd, 1, 5000) > 0) {
             const ssize_t n = ::recv(hfd, tmp, sizeof(tmp), 0);
             if (n <= 0) break;
             raw.insert(raw.end(), tmp, tmp + n);
@@ -224,7 +226,9 @@ void test_http_static_and_persistence_endpoints() {
     const std::string status_body(r_status.body.begin(), r_status.body.end());
     CC_CHECK(status_body.find("\"tick\":5") != std::string::npos);
     CC_CHECK(status_body.find("\"paused\":true") != std::string::npos);
-    CC_CHECK(status_body.find("\"preset\":\"archipelago\"") != std::string::npos);
+    CC_CHECK(status_body.find("\"preset\":\"continent\"") != std::string::npos);
+    CC_CHECK(status_body.find("\"biome_target\":\"diverse\"") != std::string::npos);
+    CC_CHECK(status_body.find("\"weather_mode\":\"dynamic\"") != std::string::npos);
     CC_CHECK(status_body.find("\"origin\":\"multi\"") != std::string::npos);
 
     // 3. Download .ccworld -> verify valid binary -> upload back
@@ -271,6 +275,8 @@ void test_websocket_binary_stream_and_commands() {
     cfg.grid_height = 32;
     cfg.initial_entities = 40;
     cfg.max_entities = 256;
+    cfg.initial_micro_fauna = 120;
+    cfg.max_micro_fauna = 256;
     cfg.num_threads = 2;
     cfg.seed = 2025;
 
@@ -635,6 +641,8 @@ void test_paused_analytics_no_duplicate_spam() {
     cfg.grid_height = 32;
     cfg.initial_entities = 40;
     cfg.max_entities = 256;
+    cfg.initial_micro_fauna = 120;
+    cfg.max_micro_fauna = 256;
     cfg.num_threads = 2;
     cfg.seed = 4242;
 
@@ -1000,6 +1008,8 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
     cfg.grid_height = 32;
     cfg.initial_entities = 40;
     cfg.max_entities = 256;
+    cfg.initial_micro_fauna = 120;
+    cfg.max_micro_fauna = 256;
     cfg.num_threads = 2;
     cfg.seed = 4242;
     cfg.map_preset = cc::MapPreset::Archipelago;

@@ -88,6 +88,8 @@ struct SimStats {
     float global_temp_offset = 0.0f;
     float day_phase = 0.0f;
     float season_phase = 0.0f;
+    WeatherKind current_weather_kind = WeatherKind::Clear;
+    float mean_wind_speed = 0.0f;
     std::array<uint32_t, kCellTypeCount> cell_type_counts{};
 
     // Socialization telemetry
@@ -139,6 +141,12 @@ struct LiveClimateUpdate {
     bool enable_reproduction = true;
     bool has_enable_social = false;
     bool enable_social = true;
+    bool has_enable_weather = false;
+    bool enable_weather = true;
+    bool has_weather_mode = false;
+    WeatherMode weather_mode = WeatherMode::Dynamic;
+    bool has_weather_intensity = false;
+    float weather_intensity = 1.0f;
 };
 
 struct CellContact {

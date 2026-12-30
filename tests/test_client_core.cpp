@@ -158,6 +158,9 @@ void test_protocol_v4_round_trip_decode() {
     cfg.num_threads = 2;
     cfg.seed = 4242;
     cfg.map_preset = cc::MapPreset::RiverDelta;
+    cfg.biome_target = cc::BiomeTarget::Swamp;
+    cfg.weather_mode = cc::WeatherMode::PinnedRain;
+    cfg.weather_intensity = 1.25f;
     cfg.start_origin = cc::StartOrigin::MultiHabitat;
     cfg.sea_level = 0.40f;
     cfg.terrain_height_scale = 160.0f;
@@ -200,7 +203,9 @@ void test_protocol_v4_round_trip_decode() {
     CC_CHECK_EQ(desc->terrain_chunk_cols, 2U);
     CC_CHECK_EQ(desc->terrain_chunk_rows, 2U);
     CC_CHECK_EQ(desc->map_preset, static_cast<uint32_t>(cc::MapPreset::RiverDelta));
+    CC_CHECK_EQ(desc->biome_target, static_cast<uint32_t>(cc::BiomeTarget::Swamp));
     CC_CHECK_EQ(desc->start_origin, static_cast<uint32_t>(cc::StartOrigin::MultiHabitat));
+    CC_CHECK_NEAR(desc->weather_intensity, 1.25f, 1e-4f);
     CC_CHECK_EQ(desc->tex_dirty_mask, kWasmTexDirtyEco | kWasmTexDirtyPhero | kWasmTexDirtyHeight);
 
     uint32_t tex_w = 0U, tex_h = 0U;
@@ -248,6 +253,9 @@ void test_protocol_v4_round_trip_decode() {
     CC_CHECK_EQ(desc->world_epoch, 7U);
     CC_CHECK_EQ(desc->alive_count, static_cast<uint32_t>(snap0.entities.size()));
     CC_CHECK_EQ(desc->speed_x10, 15U);
+    CC_CHECK_EQ(desc->weather_kind, static_cast<uint32_t>(cc::WeatherKind::Rain));
+    CC_CHECK(desc->precip_intensity > 0.35f);
+    CC_CHECK(desc->cloud_cover > 0.50f);
 
     // Verify Near-AOI entity pose lookup
     float pose7[7] = {};
@@ -275,7 +283,7 @@ void test_protocol_v4_round_trip_decode() {
     CC_CHECK(desc->micro_count >= 1U);
     CC_CHECK_EQ(desc->world_obj_counts[1], 1U); // Egg is bucket 1
     CC_CHECK_EQ(desc->effect_counts[1], 0U);    // AcousticRing hidden unless kWasmOverlayAcoustics is set
-    CC_CHECK(desc->line_vert_count >= 10U);     // latches, social links, halo, vision cone, brush
+    CC_CHECK(desc->line_vert_count >= 120U);    // latches, social links, halo, vision cone, brush + 3D rain streaks
 
     cc_wasm_build_frame(
         50.0, vp.data(), eye, 0.5f, kWasmQualityPixel2x,

@@ -2020,6 +2020,51 @@ void test_milestone_d_courtship_traits_scores_and_counters_persistence() {
     }
 }
 
+void test_biome_target_and_weather_fronts_persistence() {
+    for (cc::BiomeTarget target : {cc::BiomeTarget::Volcanic, cc::BiomeTarget::Swamp, cc::BiomeTarget::Tundra}) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 1024.0f;
+        cfg.world_height = 1024.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.map_preset = cc::MapPreset::Continent;
+        cfg.biome_target = target;
+        cfg.enable_weather = true;
+        cfg.weather_mode = (target == cc::BiomeTarget::Volcanic)
+            ? cc::WeatherMode::PinnedThunderstorm
+            : cc::WeatherMode::Dynamic;
+        cfg.weather_intensity = 1.4f;
+        cfg.initial_entities = 24;
+        cfg.max_entities = 128;
+        cfg.initial_micro_fauna = 24;
+        cfg.max_micro_fauna = 128;
+        cfg.erosion_droplets = 256;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.num_threads = 2;
+        cfg.seed = 2026ULL + static_cast<uint64_t>(target);
+
+        cc::Simulation orig(cfg);
+        // Step enough ticks for dynamic weather fronts to spawn and move, or storm lightning to roll.
+        orig.step_n(220);
+
+        const auto bytes = cc::serialize_world(orig);
+        std::string err;
+        auto loaded = cc::deserialize_world(bytes.data(), bytes.size(), &err);
+        CC_CHECK(loaded != nullptr);
+        if (!loaded) {
+            continue;
+        }
+        CC_CHECK(loaded->config().biome_target == target);
+        CC_CHECK(loaded->config().weather_mode == cfg.weather_mode);
+        CC_CHECK_NEAR(loaded->config().weather_intensity, cfg.weather_intensity, 1e-6f);
+        CC_CHECK_EQ(loaded->compute_state_hash(), orig.compute_state_hash());
+
+        orig.step_n(40);
+        loaded->step_n(40);
+        CC_CHECK_EQ(loaded->compute_state_hash(), orig.compute_state_hash());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2036,5 +2081,6 @@ int main() {
     CC_RUN_TEST(test_terrain_sculpt_over_carrying_entity_and_world_objects_persistence);
     CC_RUN_TEST(test_terrain_sculpt_toroidal_seam_adjacent_and_overflying_carrier_persistence);
     CC_RUN_TEST(test_milestone_d_courtship_traits_scores_and_counters_persistence);
+    CC_RUN_TEST(test_biome_target_and_weather_fronts_persistence);
     return cc_test::summary("test_persistence");
 }

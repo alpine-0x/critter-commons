@@ -10,12 +10,13 @@
 
 namespace {
 
-constexpr std::array<cc::MapPreset, 5> kAllPresets = {
+constexpr std::array<cc::MapPreset, 6> kAllPresets = {
     cc::MapPreset::Archipelago,
     cc::MapPreset::RiverDelta,
     cc::MapPreset::VolcanicAtoll,
     cc::MapPreset::AlpineLakes,
     cc::MapPreset::CanyonOasis,
+    cc::MapPreset::Continent,
 };
 
 uint64_t hash_grid(const cc::FieldGrid& grid) {
@@ -191,14 +192,25 @@ void test_3d_math_and_config_validation() {
     const cc::Quat q_nan = cc::Quat{nan, 0.0f, 0.0f, 0.0f}.normalized();
     CC_CHECK_EQ(q_nan.w, 1.0f);
 
-    // Milestone 5 WorldConfig defaults and validation
+    // Default 4096x4096 WorldConfig & validation
     cc::WorldConfig cfg{};
+    CC_CHECK_NEAR(cfg.world_width, 4096.0f, 1e-5f);
+    CC_CHECK_NEAR(cfg.world_height, 4096.0f, 1e-5f);
+    CC_CHECK_EQ(cfg.grid_width, 256U);
+    CC_CHECK_EQ(cfg.grid_height, 256U);
     CC_CHECK(cfg.topology == cc::Topology::Bounded);
-    CC_CHECK(cfg.map_preset == cc::MapPreset::Archipelago);
+    CC_CHECK(cfg.map_preset == cc::MapPreset::Continent);
+    CC_CHECK(cfg.biome_target == cc::BiomeTarget::Diverse);
     CC_CHECK(cfg.start_origin == cc::StartOrigin::MultiHabitat);
+    CC_CHECK(cfg.enable_weather);
+    CC_CHECK(cfg.weather_mode == cc::WeatherMode::Dynamic);
+    CC_CHECK_NEAR(cfg.weather_intensity, 1.0f, 1e-6f);
     CC_CHECK_NEAR(cfg.sea_level, 0.42f, 1e-6f);
     CC_CHECK_NEAR(cfg.terrain_height_scale, 160.0f, 1e-6f);
-    CC_CHECK_EQ(cfg.initial_entities, 800U);
+    CC_CHECK_EQ(cfg.max_entities, 65536U);
+    CC_CHECK_EQ(cfg.initial_entities, 2000U);
+    CC_CHECK_EQ(cfg.max_micro_fauna, 6144U);
+    CC_CHECK_EQ(cfg.initial_micro_fauna, 2400U);
     CC_CHECK(!cfg.validate().has_value());
 
     cc::WorldConfig bad = cfg;
@@ -213,10 +225,19 @@ void test_3d_math_and_config_validation() {
     bad = cfg;
     bad.erosion_droplets = 5000000U;
     CC_CHECK(bad.validate().has_value());
+    bad = cfg;
+    bad.weather_intensity = 4.0f;
+    CC_CHECK(bad.validate().has_value());
+    bad = cfg;
+    bad.biome_target = static_cast<cc::BiomeTarget>(99U);
+    CC_CHECK(bad.validate().has_value());
+    bad = cfg;
+    bad.weather_mode = static_cast<cc::WeatherMode>(99U);
+    CC_CHECK(bad.validate().has_value());
 }
 
 void test_presets_determinism_biomes_normals_and_rivers() {
-    std::array<uint32_t, 7> global_biome_counts{};
+    std::array<uint32_t, cc::kBiomeTypeCount> global_biome_counts{};
     cc::ThreadPool pool4(4);
     cc::ThreadPool pool1(1);
 
@@ -268,7 +289,7 @@ void test_presets_determinism_biomes_normals_and_rivers() {
         CC_CHECK_EQ(hash_grid(g_mt), h1);
 
         // Inspect biomes, slopes, normals, and river flow directionality
-        std::array<uint32_t, 7> biome_counts{};
+        std::array<uint32_t, cc::kBiomeTypeCount> biome_counts{};
         uint32_t underwater_cells = 0;
         uint32_t terrestrial_cells = 0;
         float max_slope = 0.0f;
@@ -279,7 +300,7 @@ void test_presets_determinism_biomes_normals_and_rivers() {
 
         for (uint32_t i = 0; i < g_single.cell_count(); ++i) {
             const uint8_t b = g_single.biome()[i];
-            CC_CHECK(b < 7U);
+            CC_CHECK(b < cc::kBiomeTypeCount);
             ++biome_counts[b];
             ++global_biome_counts[b];
 
@@ -1269,6 +1290,118 @@ void test_milestone_c_tides_and_shelter_cover() {
     }
 }
 
+void test_biome_targets_and_weather_fronts() {
+    cc::ThreadPool pool4(4);
+    std::array<uint32_t, cc::kBiomeTypeCount> total_seen{};
+
+    // 1. Every BiomeTarget (Diverse + all 11 specific biomes) must generate deterministically
+    //    and make its requested biome strongly represented (>= 25% of cells) when specified.
+    for (uint8_t bt_u = 0U; bt_u <= static_cast<uint8_t>(cc::BiomeTarget::Volcanic); ++bt_u) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 2048.0f;
+        cfg.world_height = 2048.0f;
+        cfg.grid_width = 64;
+        cfg.grid_height = 64;
+        cfg.map_preset = cc::MapPreset::Continent;
+        cfg.biome_target = static_cast<cc::BiomeTarget>(bt_u);
+        cfg.seed = 7777ULL;
+        cfg.erosion_droplets = 600U;
+        CC_CHECK(!cfg.validate().has_value());
+
+        cc::FieldGrid g1;
+        cc::FieldGrid g4;
+        g1.init(cfg, nullptr);
+        g4.init(cfg, &pool4);
+        CC_CHECK_EQ(hash_grid(g1), hash_grid(g4));
+
+        std::array<uint32_t, cc::kBiomeTypeCount> counts{};
+        for (uint8_t b : g1.biome()) {
+            CC_CHECK(b < cc::kBiomeTypeCount);
+            ++counts[b];
+            ++total_seen[b];
+        }
+        if (bt_u > 0U) {
+            const uint32_t target_idx = static_cast<uint32_t>(bt_u - 1U);
+            const float frac = static_cast<float>(counts[target_idx]) / static_cast<float>(g1.cell_count());
+            CC_CHECK(frac >= 0.25f);
+        }
+    }
+    for (uint32_t b = 0U; b < cc::kBiomeTypeCount; ++b) {
+        CC_CHECK(total_seen[b] > 0U);
+    }
+
+    // 2. Dynamic moving weather fronts & pinned modes: determinism, wind/fog/precip physics & exact matter conservation.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 1024.0f;
+        cfg.world_height = 1024.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.map_preset = cc::MapPreset::Continent;
+        cfg.seed = 1337ULL;
+        cfg.dt = 1.0f / 60.0f;
+        cfg.enable_weather = true;
+        cfg.weather_mode = cc::WeatherMode::Dynamic;
+        cfg.weather_intensity = 1.5f;
+
+        cc::FieldGrid g1;
+        cc::FieldGrid g4;
+        g1.init(cfg, nullptr);
+        g4.init(cfg, &pool4);
+        const double matter0 = g1.compute_matter_summary().total();
+
+        bool saw_active_front = false;
+        for (uint64_t t = 1; t <= 420; ++t) {
+            g1.step(t, cfg.dt, nullptr);
+            g4.step(t, cfg.dt, &pool4);
+            for (const auto& f : g1.weather_state().fronts) {
+                if (f.active != 0U) saw_active_front = true;
+            }
+        }
+        CC_CHECK(saw_active_front);
+        CC_CHECK_EQ(hash_grid(g1), hash_grid(g4));
+        const double matter1 = g1.compute_matter_summary().total();
+        CC_CHECK_NEAR(matter1, matter0, 1e-2);
+    }
+
+    // 3. Pinned modes immediately affect weather samples, vision attenuation, and preserve matter conservation.
+    {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.seed = 909ULL;
+        cfg.enable_weather = true;
+        cfg.weather_intensity = 1.2f;
+
+        cfg.weather_mode = cc::WeatherMode::PinnedOvercastFog;
+        cc::FieldGrid fog_g;
+        fog_g.init(cfg);
+        const float fog_vis = fog_g.sample_vision_weather_scale(256.0f, 256.0f, 0.0f);
+        CC_CHECK(fog_vis < 0.80f);
+
+        cfg.weather_mode = cc::WeatherMode::PinnedClear;
+        cc::FieldGrid clear_g;
+        clear_g.init(cfg);
+        const float clear_vis = clear_g.sample_vision_weather_scale(256.0f, 256.0f, 0.0f);
+        CC_CHECK(clear_vis > 0.95f);
+
+        cfg.weather_mode = cc::WeatherMode::PinnedSnowStorm;
+        cc::FieldGrid snow_g;
+        snow_g.init(cfg);
+        const double snow_m0 = snow_g.compute_matter_summary().total();
+        for (uint64_t t = 1; t <= 40; ++t) {
+            snow_g.step(t, cfg.dt, nullptr);
+        }
+        const auto sw = snow_g.sample_weather(256.0f, 256.0f);
+        CC_CHECK(sw.precip > 0.40f);
+        CC_CHECK(sw.snow_frac > 0.50f);
+        CC_CHECK(sw.wind.length() > 5.0f);
+        CC_CHECK_NEAR(snow_g.compute_matter_summary().total(), snow_m0, 1e-2);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1279,5 +1412,6 @@ int main() {
     CC_RUN_TEST(test_cycles_open_ocean_curl_and_pheromones);
     CC_RUN_TEST(test_anisotropic_grid_rivers_and_moisture);
     CC_RUN_TEST(test_milestone_c_tides_and_shelter_cover);
+    CC_RUN_TEST(test_biome_targets_and_weather_fronts);
     return cc_test::summary("test_field_grid");
 }

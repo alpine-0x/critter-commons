@@ -520,7 +520,11 @@ void write_config(BinaryWriter& w, const WorldConfig& c) {
     w.write_u32(c.fk_cruise_stride_ticks);
 
     w.write_u8(static_cast<uint8_t>(c.map_preset));
+    w.write_u8(static_cast<uint8_t>(c.biome_target));
     w.write_u8(static_cast<uint8_t>(c.start_origin));
+    w.write_bool(c.enable_weather);
+    w.write_u8(static_cast<uint8_t>(c.weather_mode));
+    w.write_f32(c.weather_intensity);
     w.write_f32(c.sea_level);
     w.write_f32(c.terrain_height_scale);
     w.write_u32(c.erosion_droplets);
@@ -643,7 +647,9 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
     uint8_t topo_raw = 0;
     uint8_t det_raw = 0;
     uint8_t preset_raw = 0;
+    uint8_t biome_target_raw = 0;
     uint8_t origin_raw = 0;
+    uint8_t weather_mode_raw = 0;
     bool ok =
         r.read_finite_f32(c.world_width) &&
         r.read_finite_f32(c.world_height) &&
@@ -662,8 +668,12 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
         r.read_bool(c.enable_sim_lod) &&
         r.read_u32(c.brain_cruise_stride_ticks) &&
         r.read_u32(c.fk_cruise_stride_ticks) &&
-        r.read_u8(preset_raw) && preset_raw <= static_cast<uint8_t>(MapPreset::CanyonOasis) &&
+        r.read_u8(preset_raw) && preset_raw <= static_cast<uint8_t>(MapPreset::Continent) &&
+        r.read_u8(biome_target_raw) && biome_target_raw <= static_cast<uint8_t>(BiomeTarget::Volcanic) &&
         r.read_u8(origin_raw) && origin_raw <= static_cast<uint8_t>(StartOrigin::AquaticOrigin) &&
+        r.read_bool(c.enable_weather) &&
+        r.read_u8(weather_mode_raw) && weather_mode_raw <= static_cast<uint8_t>(WeatherMode::PinnedSnowStorm) &&
+        r.read_finite_f32(c.weather_intensity) &&
         r.read_finite_f32(c.sea_level) &&
         r.read_finite_f32(c.terrain_height_scale) &&
         r.read_u32(c.erosion_droplets) &&
@@ -694,7 +704,9 @@ bool read_config(BinaryReader& r, WorldConfig& c) {
     c.topology = static_cast<Topology>(topo_raw);
     c.determinism_mode = static_cast<DeterminismMode>(det_raw);
     c.map_preset = static_cast<MapPreset>(preset_raw);
+    c.biome_target = static_cast<BiomeTarget>(biome_target_raw);
     c.start_origin = static_cast<StartOrigin>(origin_raw);
+    c.weather_mode = static_cast<WeatherMode>(weather_mode_raw);
 
     for (int ch = 0; ch < 3; ++ch) {
         if (!r.read_finite_f32(c.pheromone_diffusion[ch]) ||
@@ -1185,6 +1197,31 @@ struct WorldPersistenceAccess {
         w.write_f32(fg.cycle_.tide_phase);
         w.write_f32(fg.cycle_.tide_offset_z);
 
+        w.write_u8(static_cast<uint8_t>(fg.weather_.global_kind));
+        w.write_f32(fg.weather_.base_wind_vx);
+        w.write_f32(fg.weather_.base_wind_vy);
+        w.write_f32(fg.weather_.mean_cloud_cover);
+        w.write_f32(fg.weather_.mean_precip);
+        w.write_f32(fg.weather_.mean_fog);
+        w.write_f32(fg.weather_.lightning_flash);
+        w.write_u64(fg.weather_.last_tick);
+        w.write_u64(fg.weather_.next_spawn_tick);
+        w.write_u32(fg.weather_.front_serial);
+        for (const WeatherFront& wf : fg.weather_.fronts) {
+            w.write_u8(static_cast<uint8_t>(wf.kind));
+            w.write_u8(wf.active);
+            w.write_f32(wf.cx);
+            w.write_f32(wf.cy);
+            w.write_f32(wf.vx);
+            w.write_f32(wf.vy);
+            w.write_f32(wf.rx);
+            w.write_f32(wf.ry);
+            w.write_f32(wf.angle);
+            w.write_f32(wf.peak_intensity);
+            w.write_u64(wf.start_tick);
+            w.write_u64(wf.duration_ticks);
+        }
+
         w.write_bytes(fg.rock_.data(), fg.rock_.size());
         w.write_bytes(fg.biome_.data(), fg.biome_.size());
         w.write_f32_vec(fg.elevation_);
@@ -1194,6 +1231,7 @@ struct WorldPersistenceAccess {
         w.write_f32_vec(fg.slope_);
         w.write_f32_vec(fg.moisture_);
         w.write_f32_vec(fg.river_flux_);
+        w.write_f32_vec(fg.geothermal_);
         w.write_f32_vec(fg.base_light_);
         w.write_f32_vec(fg.base_temperature_);
         w.write_f32_vec(fg.flow_vx_);
@@ -1697,6 +1735,39 @@ struct WorldPersistenceAccess {
             return fail("Invalid FieldGrid cycle state in .ccworld");
         }
 
+        uint8_t wk_raw = 0;
+        if (!r.read_u8(wk_raw) || wk_raw > static_cast<uint8_t>(WeatherKind::SnowStorm) ||
+            !r.read_finite_f32(fg.weather_.base_wind_vx) ||
+            !r.read_finite_f32(fg.weather_.base_wind_vy) ||
+            !r.read_finite_f32(fg.weather_.mean_cloud_cover) ||
+            !r.read_finite_f32(fg.weather_.mean_precip) ||
+            !r.read_finite_f32(fg.weather_.mean_fog) ||
+            !r.read_finite_f32(fg.weather_.lightning_flash) ||
+            !r.read_u64(fg.weather_.last_tick) ||
+            !r.read_u64(fg.weather_.next_spawn_tick) ||
+            !r.read_u32(fg.weather_.front_serial)) {
+            return fail("Invalid FieldGrid weather state in .ccworld");
+        }
+        fg.weather_.global_kind = static_cast<WeatherKind>(wk_raw);
+        for (WeatherFront& wf : fg.weather_.fronts) {
+            uint8_t fkind_raw = 0;
+            if (!r.read_u8(fkind_raw) || fkind_raw > static_cast<uint8_t>(WeatherKind::SnowStorm) ||
+                !r.read_u8(wf.active) || wf.active > 1U ||
+                !r.read_finite_f32(wf.cx) ||
+                !r.read_finite_f32(wf.cy) ||
+                !r.read_finite_f32(wf.vx) ||
+                !r.read_finite_f32(wf.vy) ||
+                !r.read_finite_f32(wf.rx) || wf.rx <= 0.0f ||
+                !r.read_finite_f32(wf.ry) || wf.ry <= 0.0f ||
+                !r.read_finite_f32(wf.angle) ||
+                !r.read_finite_f32(wf.peak_intensity) || wf.peak_intensity < 0.0f || wf.peak_intensity > 1.001f ||
+                !r.read_u64(wf.start_tick) ||
+                !r.read_u64(wf.duration_ticks) || wf.duration_ticks == 0ULL) {
+                return fail("Invalid FieldGrid weather front in .ccworld");
+            }
+            wf.kind = static_cast<WeatherKind>(fkind_raw);
+        }
+
         fg.rock_.resize(ncells);
         if (!r.read_bytes(fg.rock_.data(), ncells)) {
             return fail("Truncated FieldGrid rock mask in .ccworld");
@@ -1719,7 +1790,7 @@ struct WorldPersistenceAccess {
             return fail("Truncated FieldGrid biome layer in .ccworld");
         }
         for (uint8_t bm : fg.biome_) {
-            if (bm > static_cast<uint8_t>(BiomeType::Alpine)) {
+            if (bm > static_cast<uint8_t>(BiomeType::Volcanic)) {
                 return fail("Invalid FieldGrid biome ID in .ccworld");
             }
         }
@@ -1731,6 +1802,7 @@ struct WorldPersistenceAccess {
             !r.read_finite_f32_vec(fg.slope_, ncells, true) ||
             !r.read_finite_f32_vec(fg.moisture_, ncells, true) ||
             !r.read_finite_f32_vec(fg.river_flux_, ncells, true) ||
+            !r.read_finite_f32_vec(fg.geothermal_, ncells, true) ||
             !r.read_finite_f32_vec(fg.base_light_, ncells, true) ||
             !r.read_finite_f32_vec(fg.base_temperature_, ncells) ||
             !r.read_finite_f32_vec(fg.flow_vx_, ncells) ||

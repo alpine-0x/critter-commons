@@ -153,6 +153,21 @@ struct WasmFrameDescriptor {
     uint32_t line_vert_count;                          // +328
     const WasmHerdLabel* herd_labels_ptr;              // +332
     uint32_t herd_label_count;                         // +336
+    uint32_t biome_target;                             // +340
+    uint32_t weather_kind;                             // +344
+    uint32_t weather_mode_flags;                       // +348 (bits 0..6 mode, bit 7 enable_weather)
+    float weather_intensity;                           // +352
+    float cloud_cover;                                 // +356
+    float precip_intensity;                            // +360
+    float snow_frac;                                   // +364
+    float fog_density;                                 // +368
+    float lightning_flash;                             // +372
+    float wind_vx;                                     // +376
+    float wind_vy;                                     // +380
+    float front_x;                                     // +384
+    float front_y;                                     // +388
+    float front_radius;                                // +392
+    uint32_t front_kind;                               // +396 (255 = none)
 };
 
 #if defined(__wasm32__)
@@ -169,6 +184,11 @@ static_assert(offsetof(WasmFrameDescriptor, effect_inst_ptr) == 304U, "effect_in
 static_assert(offsetof(WasmFrameDescriptor, line_vert_ptr) == 324U, "line_vert_ptr offset");
 static_assert(offsetof(WasmFrameDescriptor, herd_labels_ptr) == 332U, "herd_labels_ptr offset");
 static_assert(offsetof(WasmFrameDescriptor, herd_label_count) == 336U, "herd_label_count offset");
+static_assert(offsetof(WasmFrameDescriptor, biome_target) == 340U, "biome_target offset");
+static_assert(offsetof(WasmFrameDescriptor, weather_kind) == 344U, "weather_kind offset");
+static_assert(offsetof(WasmFrameDescriptor, cloud_cover) == 356U, "cloud_cover offset");
+static_assert(offsetof(WasmFrameDescriptor, wind_vx) == 376U, "wind_vx offset");
+static_assert(offsetof(WasmFrameDescriptor, front_kind) == 396U, "front_kind offset");
 #endif
 
 CC_WASM_EXPORT int32_t cc_wasm_init(uint32_t max_entities);

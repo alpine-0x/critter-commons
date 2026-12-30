@@ -284,6 +284,9 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
     obj_entries = [e for e in parse_cpp_enum_entries(wo_hpp, "ObjectKind") if e[0] != "Count"]
     biome_entries = [e for e in parse_cpp_enum_entries(field_hpp, "BiomeType") if e[0] != "Count"]
     preset_entries = [e for e in parse_cpp_enum_entries(types_hpp, "MapPreset") if e[0] != "Count"]
+    biome_target_entries = [e for e in parse_cpp_enum_entries(types_hpp, "BiomeTarget") if e[0] != "Count"]
+    weather_kind_entries = [e for e in parse_cpp_enum_entries(types_hpp, "WeatherKind") if e[0] != "Count"]
+    weather_mode_entries = [e for e in parse_cpp_enum_entries(types_hpp, "WeatherMode") if e[0] != "Count"]
     origin_entries = [e for e in parse_cpp_enum_entries(types_hpp, "StartOrigin") if e[0] != "Count"]
 
     def count_js_string_array(var_name: str) -> int:
@@ -311,6 +314,9 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
         ("ObjectKind vs WORLD_OBJECT_KIND", len(obj_entries), js_wo_count),
         ("BiomeType vs BIOME_NAMES", len(biome_entries), count_js_string_array("BIOME_NAMES")),
         ("MapPreset vs MAP_PRESETS", len(preset_entries), count_js_object_array("MAP_PRESETS")),
+        ("BiomeTarget vs BIOME_TARGETS", len(biome_target_entries), count_js_object_array("BIOME_TARGETS")),
+        ("WeatherKind vs WEATHER_NAMES", len(weather_kind_entries), count_js_string_array("WEATHER_NAMES")),
+        ("WeatherMode vs WEATHER_MODES", len(weather_mode_entries), count_js_object_array("WEATHER_MODES")),
         ("StartOrigin vs START_ORIGINS", len(origin_entries), count_js_object_array("START_ORIGINS")),
     ]:
         if cpp_n != js_n:

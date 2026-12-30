@@ -1172,7 +1172,9 @@ MultiVisionReading Simulation::compute_entity_vision(
     const uint32_t bp_cnt_i = bp_i.count;
     const Quat q_inv = root_orient.conjugate();
 
-    const float max_range = eye_base_range * (is_dormant ? 0.25f : 1.0f);
+    const float eye_wd = fields_.sample_effective_water_depth(px, py);
+    const float weather_vis = fields_.sample_vision_weather_scale(px, py, eye_wd);
+    const float max_range = eye_base_range * (is_dormant ? 0.25f : 1.0f) * weather_vis;
     float best_primary_dist = max_range + 1.0f;
     float best_threat_dist = max_range + 1.0f;
     float best_mate_dist = max_range + 1.0f;
@@ -1774,7 +1776,11 @@ bool Simulation::evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState
     // so live inspection works identically before step(), after step(), and right after .ccworld reload.
     const SocialSenseSample soc = compute_entity_social_sensors(dense_idx);
     const MultiVisionReading mv = compute_entity_vision(dense_idx, root_pos, q_root, soc.kin_density);
-    const Vec2 flow = fields_.sample_flow(px, py);
+    const float wdepth_d = fields_.sample_effective_water_depth(px, py);
+    Vec2 flow = fields_.sample_flow(px, py);
+    if (config_.enable_weather && wdepth_d <= 0.0f && fields_.sample_river_flux(px, py) < 0.05f) {
+        flow += fields_.sample_wind(px, py, pz) * 0.35f;
+    }
     const std::array<Vec2, 3> pgrad = {{
         fields_.sample_pheromone_gradient(0, px, py),
         fields_.sample_pheromone_gradient(1, px, py),
@@ -1783,7 +1789,6 @@ bool Simulation::evaluate_entity_brain_debug(uint32_t dense_idx, BrainDebugState
     const PhysiologyTraits& tr = pool_.traits[dense_idx];
     const float depth_scale = std::max(config_.terrain_height_scale, 1.0f);
     const float core_rz = std::max(0.5f, pool_.blueprint[dense_idx].segments[0].radius_y);
-    const float wdepth_d = fields_.sample_effective_water_depth(px, py);
     const float sea_z_d = fields_.effective_sea_level_z();
     const float terr_z_d = sea_z_d - wdepth_d;
     const bool is_underwater = (pz < sea_z_d);
@@ -1936,6 +1941,68 @@ void Simulation::step() {
     } else {
         fields_.update_cycle_only(tick_);
     }
+    // Deterministic storm thunder & sky-to-terrain visual lightning bolts (zero matter change).
+    if (config_.enable_weather && config_.weather_intensity > 0.05f) {
+        const WeatherState& ws = fields_.weather_state();
+        for (size_t fi = 0; fi < ws.fronts.size(); ++fi) {
+            const WeatherFront& wf = ws.fronts[fi];
+            if (wf.active == 0U || wf.kind != WeatherKind::Thunderstorm) {
+                continue;
+            }
+            const float eff_str = wf.peak_intensity * config_.weather_intensity;
+            if (eff_str < 0.55f) {
+                continue;
+            }
+            Rng l_rng(derive_seed(config_.seed, tick_, 0x424F4C54ULL ^ (static_cast<uint64_t>(fi) << 32U)));
+            const float bolt_prob = std::clamp(0.012f * eff_str, 0.002f, 0.045f);
+            if (l_rng.next_f32() < bolt_prob) {
+                const float r_frac = std::sqrt(l_rng.uniform_f32(0.0f, 0.55f));
+                const float theta = l_rng.uniform_f32(0.0f, kTwoPi);
+                const float lx = std::cos(theta) * r_frac * std::min(wf.rx, 0.45f * config_.world_width);
+                const float ly = std::sin(theta) * r_frac * std::min(wf.ry, 0.45f * config_.world_height);
+                const float ca = std::cos(wf.angle);
+                const float sa = std::sin(wf.angle);
+                const float sx = apply_topology_coord(wf.cx + lx * ca - ly * sa, config_.world_width, config_.topology);
+                const float sy = apply_topology_coord(wf.cy + lx * sa + ly * ca, config_.world_height, config_.topology);
+                const float gnd_z = std::max(fields_.sample_height(sx, sy), fields_.effective_sea_level_z());
+                const float sky_z = gnd_z + std::max(75.0f, 0.65f * config_.terrain_height_scale);
+
+                fields_.trigger_lightning_flash(0.95f);
+
+                AcousticEvent thunder{};
+                thunder.x = sx;
+                thunder.y = sy;
+                thunder.z = gnd_z + 10.0f;
+                thunder.intensity = 1.15f;
+                thunder.radius = 900.0f;
+                thunder.pitch = 0.08f;
+                thunder.kind = SoundKind::Alarm;
+                thunder.is_underwater = 0U;
+                (void)acoustics_.emit(thunder);
+
+                if (world_effects_.count() + kWorldEffectVisualReserve < world_effects_.capacity()) {
+                    WorldEffectDesc bolt{};
+                    bolt.kind = WorldEffectKind::ElectricPulse;
+                    bolt.x = sx;
+                    bolt.y = sy;
+                    bolt.z = sky_z;
+                    bolt.vx = sx;
+                    bolt.vy = sy;
+                    bolt.vz = gnd_z;
+                    bolt.radius = 4.5f;
+                    bolt.max_radius = 12.0f;
+                    bolt.color_r = 0.88f;
+                    bolt.color_g = 0.94f;
+                    bolt.color_b = 1.00f;
+                    bolt.payload = 0.0f;
+                    bolt.max_age_ticks = 14U;
+                    bolt.flags = kWorldEffectFlagHasEndpoint;
+                    (void)world_effects_.spawn(bolt);
+                }
+                break;
+            }
+        }
+    }
     const float new_sea_z = fields_.effective_sea_level_z();
     if (new_sea_z != prev_sea_z) {
         const uint32_t post_cnt = pool_.count();
@@ -2067,6 +2134,12 @@ void Simulation::phase1_parallel_compute() {
             const float detr = fields_.sample_detritus(px, py) * inv_area;
             const float wdepth = fields_.sample_effective_water_depth(px, py);
             const Vec2 flow = fields_.sample_flow(px, py);
+            const Vec2 wind_here = (config_.enable_weather && wdepth <= 0.0f)
+                ? fields_.sample_wind(px, py, pz)
+                : Vec2{0.0f, 0.0f};
+            const Vec2 sensed_flow = (config_.enable_weather && wdepth <= 0.0f && fields_.sample_river_flux(px, py) < 0.05f)
+                ? (flow + wind_here * 0.35f)
+                : flow;
             const float p0 = fields_.sample_pheromone(0, px, py);
             const float p1 = fields_.sample_pheromone(1, px, py);
             const float p2 = fields_.sample_pheromone(2, px, py);
@@ -2082,8 +2155,8 @@ void Simulation::phase1_parallel_compute() {
             pool_.sensed_water_depth[i] = std::clamp(wdepth / depth_scale, -2.0f, 2.0f);
             const float core_rz_i = pool_.core_rz_cached[i];
             pool_.sensed_slope_fwd[i] = compute_forward_slope(px, py, pz, core_rz_i, cos_a, sin_a, look_ahead, pool_.touched_rock[i]);
-            pool_.sensed_flow_x[i] = flow.x;
-            pool_.sensed_flow_y[i] = flow.y;
+            pool_.sensed_flow_x[i] = sensed_flow.x;
+            pool_.sensed_flow_y[i] = sensed_flow.y;
             pool_.sensed_pheromone_0[i] = p0;
             pool_.sensed_pheromone_1[i] = p1;
             pool_.sensed_pheromone_2[i] = p2;
@@ -3068,7 +3141,10 @@ void Simulation::phase1_parallel_compute() {
                         const int8_t seg_side = body_i.segment_side[k];
                         const bool is_tail_stab = (seg_side == 0 && pose.local_mid().x < -0.5f);
                         const float local_updraft = pool_.sensed_updraft[i];
-                        const Vec3 v_air{0.0f, 0.0f, local_updraft * 34.0f * config_.aero_updraft_scale};
+                        const Vec2 aero_wind = config_.enable_weather
+                            ? fields_.sample_wind(px, py, pz)
+                            : Vec2{0.0f, 0.0f};
+                        const Vec3 v_air{aero_wind.x, aero_wind.y, local_updraft * 34.0f * config_.aero_updraft_scale};
                         const Vec3 v_wing_rel = (v_torso + w_world.cross(r_mid)) - v_air;
                         const float v_fwd = std::max(0.0f, v_wing_rel.dot(q_root.forward()));
                         const float vn_air = v_wing_rel.dot(n_wing);
@@ -3189,11 +3265,17 @@ void Simulation::phase1_parallel_compute() {
                 pool_.cached_prop_burn[i] = m_burn;
             }
 
-            // Ambient water/river current coupling (spores ride currents strongly; land creatures feel weak runoff).
+            // Ambient water/river current coupling (spores ride currents & aerial winds strongly; land creatures feel weak runoff).
             const float flow_env = is_spore ? 1.5f : (0.10f + 0.90f * water_blend);
             const float flow_couple = flow_drag * flow_env;
             f_tot.x += (flow.x - v_torso.x) * flow_couple * m;
             f_tot.y += (flow.y - v_torso.y) * flow_couple * m;
+            if (is_spore && config_.enable_weather && water_blend < 0.5f) {
+                const Vec2 sp_wind = fields_.sample_wind(px, py, pz);
+                const float wind_couple = 0.65f * (1.0f - water_blend);
+                f_tot.x += (sp_wind.x - v_torso.x) * wind_couple * m;
+                f_tot.y += (sp_wind.y - v_torso.y) * wind_couple * m;
+            }
 
             // Sticky silk web elastic tether force when webbed by BioLauncher (param=0).
             if (pool_.web_ticks[i] > 0U) {
@@ -4912,12 +4994,17 @@ void Simulation::phase2_ordered_commit() {
 
             const float moist_here = fields_.sample_moisture(nx, ny);
             const BiomeType biome_here = fields_.sample_biome(nx, ny);
-            if (water_blend_now > 0.25f || moist_here > 0.68f) {
-                const float rehyd = 0.28f * water_blend_now + 0.14f * std::max(0.0f, moist_here - 0.55f);
+            const LocalWeatherSample lw_here = fields_.sample_weather(nx, ny);
+            const float liquid_rain = lw_here.precip * (1.0f - 0.65f * lw_here.snow_frac);
+            if (water_blend_now > 0.25f || moist_here > 0.68f || liquid_rain > 0.10f) {
+                const float rain_rehyd = 0.24f * liquid_rain * (1.0f - 0.45f * shelter_here);
+                const float rehyd = 0.28f * water_blend_now + 0.14f * std::max(0.0f, moist_here - 0.55f) + rain_rehyd;
                 pool_.hydration[i] = std::min(1.0f, pool_.hydration[i] + rehyd * dt);
             } else if (config_.desiccation_rate > 0.0f) {
-                const float dryness = std::max(0.0f, 0.58f - moist_here) +
-                                      (biome_here == BiomeType::Desert ? 0.22f : 0.0f);
+                const float biome_dry = (biome_here == BiomeType::Desert)
+                    ? 0.22f
+                    : ((biome_here == BiomeType::Savanna || biome_here == BiomeType::Volcanic) ? 0.12f : 0.0f);
+                const float dryness = std::max(0.0f, 0.58f - moist_here) + biome_dry + 0.30f * lw_here.drought;
                 const float heat = std::clamp((pool_.sensed_temperature[i] - 20.0f) / 22.0f, 0.0f, 1.5f);
                 const float skin_vuln = 1.0f - 0.72f * tr.aquatic_terrestrial;
                 const float dorm_mod = dormant ? 0.30f : 1.0f;
@@ -7417,12 +7504,17 @@ void Simulation::phase2_fast_parallel_commit() {
 
                     const float moist_here = fields_.sample_moisture(nx, ny);
                     const BiomeType biome_here = fields_.sample_biome(nx, ny);
-                    if (water_blend_now > 0.25f || moist_here > 0.68f) {
-                        const float rehyd = 0.28f * water_blend_now + 0.14f * std::max(0.0f, moist_here - 0.55f);
+                    const LocalWeatherSample lw_here = fields_.sample_weather(nx, ny);
+                    const float liquid_rain = lw_here.precip * (1.0f - 0.65f * lw_here.snow_frac);
+                    if (water_blend_now > 0.25f || moist_here > 0.68f || liquid_rain > 0.10f) {
+                        const float rain_rehyd = 0.24f * liquid_rain * (1.0f - 0.45f * shelter_here);
+                        const float rehyd = 0.28f * water_blend_now + 0.14f * std::max(0.0f, moist_here - 0.55f) + rain_rehyd;
                         pool_.hydration[i] = std::min(1.0f, pool_.hydration[i] + rehyd * dt);
                     } else if (config_.desiccation_rate > 0.0f) {
-                        const float dryness = std::max(0.0f, 0.58f - moist_here) +
-                                              (biome_here == BiomeType::Desert ? 0.22f : 0.0f);
+                        const float biome_dry = (biome_here == BiomeType::Desert)
+                            ? 0.22f
+                            : ((biome_here == BiomeType::Savanna || biome_here == BiomeType::Volcanic) ? 0.12f : 0.0f);
+                        const float dryness = std::max(0.0f, 0.58f - moist_here) + biome_dry + 0.30f * lw_here.drought;
                         const float heat = std::clamp((pool_.sensed_temperature[i] - 20.0f) / 22.0f, 0.0f, 1.5f);
                         const float skin_vuln = 1.0f - 0.72f * tr.aquatic_terrestrial;
                         const float dorm_mod = dormant ? 0.30f : 1.0f;
@@ -9995,6 +10087,8 @@ SimStats Simulation::compute_stats() const noexcept {
     stats.global_temp_offset = fields_.cycle_state().global_temp_offset;
     stats.day_phase = fields_.cycle_state().day_phase;
     stats.season_phase = fields_.cycle_state().season_phase;
+    stats.current_weather_kind = fields_.weather_state().global_kind;
+    stats.mean_wind_speed = std::hypot(fields_.weather_state().base_wind_vx, fields_.weather_state().base_wind_vy);
     return stats;
 }
 
@@ -10212,6 +10306,16 @@ void Simulation::apply_live_climate(const LiveClimateUpdate& upd) {
     }
     if (upd.has_enable_social) {
         config_.enable_social = upd.enable_social;
+    }
+    if (upd.has_enable_weather) {
+        config_.enable_weather = upd.enable_weather;
+    }
+    if (upd.has_weather_mode &&
+        static_cast<uint8_t>(upd.weather_mode) <= static_cast<uint8_t>(WeatherMode::PinnedSnowStorm)) {
+        config_.weather_mode = upd.weather_mode;
+    }
+    if (upd.has_weather_intensity && std::isfinite(upd.weather_intensity)) {
+        config_.weather_intensity = std::clamp(upd.weather_intensity, 0.0f, 3.0f);
     }
     fields_.sync_live_config(config_, tick_);
 }

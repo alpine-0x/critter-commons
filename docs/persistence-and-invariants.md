@@ -6,7 +6,7 @@ Read this document when adding or modifying fields in `EntityPool`, `WorldConfig
 
 - **`.ccworld`**: Magic `CCWD` (`0x44574343U`), `kWorldFormatVersion = 3U`.
   - Fixed 32-byte header + little-endian payload + FNV-1a 64-bit integrity checksum.
-  - Serializes: `WorldConfig` (including `determinism_mode`, `perception_stride_ticks`, `field_step_interval_ticks`, `enable_sim_lod`, `brain_cruise_stride_ticks`, `fk_cruise_stride_ticks`), simulation tick & telemetry counters, `EntityPool` (including slot generations, free-list metadata, `BrainGenome`, and Q3.12 `int16_t live_weights_q[192]` in `BrainRuntimeState`), `MicroFaunaPool`, `FieldGrid` (heightfield, rock, base temp, dynamic matter/pheromone layers — derived layers recomputed via `recompute_derived_layers_for_load()`), and `PhylogenyTracker`.
+  - Serializes: `WorldConfig` (including `biome_target`, `enable_weather`, `weather_mode`, `weather_intensity`, `determinism_mode`, `perception_stride_ticks`, `field_step_interval_ticks`, `enable_sim_lod`, `brain_cruise_stride_ticks`, `fk_cruise_stride_ticks`), simulation tick & telemetry counters, `EntityPool` (including slot generations, free-list metadata, `BrainGenome`, and Q3.12 `int16_t live_weights_q[192]` in `BrainRuntimeState`), `MicroFaunaPool`, `FieldGrid` (heightfield, rock, base temp, geothermal, dynamic matter/pheromone layers, and `WeatherState` with up to 3 active `WeatherFront`s — derived layers recomputed via `recompute_derived_layers_for_load()`), and `PhylogenyTracker`.
   - Uses `friend struct WorldPersistenceAccess` in `EntityPool`, `FieldGrid`, and `Simulation` to save/restore internal state without breaking encapsulation.
   - Round-trip invariant: in `DeterminismMode::StrictBitwise`, `save_world` → `load_world` → `step_n(K)` must produce the **exact same `compute_state_hash()`** as continuing directly.
 - **`.ccgenome`**: Magic `CCGN` (`0x4E474343U`), `kGenomeFormatVersion = 3U`.
@@ -46,7 +46,7 @@ Read this document when adding or modifying fields in `EntityPool`, `WorldConfig
 3. `src/simulation.cpp`: Update `build_sensor_inputs()` (if sensor) or actuator handling in Phase 1/2 (if output).
 4. `tests/test_gp_vm.cpp`: Add unit tests for new opcode/register, NaN/Inf safety, and disassembly.
 
-### E. Changing Enums (`OrganType`, `BiomeType`, `MapPreset`, `StartOrigin`, `ArchetypeKind`)
+### E. Changing Enums (`OrganType`, `BiomeType`, `BiomeTarget`, `MapPreset`, `WeatherKind`, `WeatherMode`, `StartOrigin`, `ArchetypeKind`)
 1. C++ definitions: `include/cc/types.hpp`, `include/cc/field_grid.hpp`, `include/cc/morphology.hpp`.
 2. C++ tables/switches: `organ_spec()` / `organ_type_name()` / `archetype_name()` in `src/morphology.cpp`, `WorldConfig::validate()` in `include/cc/config.hpp`, `src/field_grid.cpp`, `src/main.cpp`, `src/server.cpp`.
-3. Frontend tables: `CELL_NAMES`, `CELL_COLORS`, `BIOME_NAMES`, `MAP_PRESETS`, `START_ORIGINS` in `web/js/protocol.js` (verified by `scripts/check_invariants.py`), plus rendering/meshes in `web/js/renderer.js` and `web/js/inspector.js`.
+3. Frontend tables: `CELL_NAMES`, `CELL_COLORS`, `BIOME_NAMES`, `BIOME_TARGETS`, `MAP_PRESETS`, `WEATHER_NAMES`, `WEATHER_MODES`, `START_ORIGINS` in `web/js/protocol.js` (verified by `scripts/check_invariants.py`), plus rendering/meshes in `web/js/renderer.js` and `web/js/inspector.js`.

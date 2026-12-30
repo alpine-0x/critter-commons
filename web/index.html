@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="brand-dot" id="conn-dot" title="WebSocket Connection"></span>
         <h1>Critter Commons 3D</h1>
-        <span class="badge" id="topo-badge">ARCHIPELAGO</span>
+        <span class="badge" id="topo-badge">CONTINENT</span>
       </div>
 
       <div class="transport">
@@ -333,7 +333,24 @@
                 <span>Abiogenesis Floor (<strong id="kv-abio">0</strong>)</span>
                 <input id="k-abio" type="range" min="0" max="300" step="5" value="0" />
               </label>
+              <label class="knob">
+                <span>Weather Mode</span>
+                <select id="k-weather-mode" class="select">
+                  <option value="dynamic" selected>Dynamic Fronts</option>
+                  <option value="clear">Clear Skies</option>
+                  <option value="fog">Overcast / Fog</option>
+                  <option value="rain">Rain</option>
+                  <option value="storm">Thunderstorm</option>
+                  <option value="drought">Heatwave / Drought</option>
+                  <option value="snow">Snow / Blizzard</option>
+                </select>
+              </label>
+              <label class="knob">
+                <span>Weather Intensity (<strong id="kv-weather-inten">1.0</strong>x)</span>
+                <input id="k-weather-inten" type="range" min="0" max="2.5" step="0.1" value="1" />
+              </label>
               <div class="toggle-row">
+                <label><input id="k-weather-enable" type="checkbox" checked /> Enable Weather</label>
                 <label><input id="k-ecology" type="checkbox" checked /> Enable Ecology</label>
                 <label><input id="k-repro" type="checkbox" checked /> Enable Reproduction</label>
                 <label><input id="k-social" type="checkbox" checked /> Enable Socialization</label>
@@ -353,13 +370,30 @@
           <div class="card">
             <div class="card-hdr"><span>Generate New 3D World</span></div>
             <div class="form-grid">
-              <label>Map Preset
+              <label>Landform Preset
                 <select id="nw-preset" class="select">
-                  <option value="archipelago" selected>Archipelago</option>
+                  <option value="continent" selected>Continent</option>
+                  <option value="archipelago">Archipelago</option>
                   <option value="river_delta">River Delta</option>
                   <option value="volcanic_atoll">Volcanic Atoll</option>
                   <option value="alpine_lakes">Alpine Lakes</option>
                   <option value="canyon_oasis">Canyon Oasis</option>
+                </select>
+              </label>
+              <label>Target Biome
+                <select id="nw-biome" class="select">
+                  <option value="diverse" selected>Diverse (All Biomes)</option>
+                  <option value="deep_sea">Deep Sea</option>
+                  <option value="shallows_reef">Shallows Reef</option>
+                  <option value="beach_marsh">Beach / Marsh</option>
+                  <option value="meadow">Meadow</option>
+                  <option value="forest">Forest</option>
+                  <option value="desert">Desert</option>
+                  <option value="alpine">Alpine</option>
+                  <option value="swamp">Swamp</option>
+                  <option value="savanna">Savanna</option>
+                  <option value="tundra">Tundra</option>
+                  <option value="volcanic">Volcanic</option>
                 </select>
               </label>
               <label>Origin Mode
@@ -369,9 +403,9 @@
                 </select>
               </label>
               <label>Seed <input id="nw-seed" type="number" value="42" min="0" /></label>
-              <label>Initial Entities <input id="nw-entities" type="number" value="800" min="0" max="100000" /></label>
-              <label>World Size <input id="nw-size" type="number" value="2048" min="512" max="16384" step="256" /></label>
-              <label>Grid Size <input id="nw-grid" type="number" value="128" min="32" max="1024" step="16" /></label>
+              <label>Initial Entities <input id="nw-entities" type="number" value="2000" min="0" max="100000" /></label>
+              <label>World Size <input id="nw-size" type="number" value="4096" min="512" max="16384" step="256" /></label>
+              <label>Grid Size <input id="nw-grid" type="number" value="256" min="32" max="1024" step="16" /></label>
               <label>Topology
                 <select id="nw-topo" class="select">
                   <option value="bounded" selected>Bounded (Natural Basin)</option>

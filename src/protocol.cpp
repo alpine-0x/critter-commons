@@ -245,6 +245,11 @@ FrameSnapshot capture_frame_snapshot(
     snap.world_width = cfg.world_width;
     snap.world_height = cfg.world_height;
     snap.max_z_wire = max_z_wire;
+    snap.base_temperature = cfg.base_temperature;
+    snap.enable_weather = cfg.enable_weather;
+    snap.weather_mode = cfg.weather_mode;
+    snap.weather_intensity = cfg.weather_intensity;
+    snap.weather = sim.fields().weather_state();
     snap.topology = cfg.topology;
 
     const EntityPool& pool = sim.entities();
@@ -922,7 +927,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
     w.u8(sim_flags);
     w.u8(snap.speed_x10);
 
-    // Frame metadata (44 bytes)
+    // Frame metadata (44 bytes: [4..47])
     w.u64(snap.tick);
     w.u32(seq);
     w.u32(snap.world_epoch);
@@ -933,6 +938,57 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
     w.f32(snap.season_phase);
     w.u32(total_ents);
     w.f32(snap.sea_level_z);
+
+    // Live camera-local weather & primary synoptic front metadata (28 bytes: [48..75])
+    const float w_sample_x = view.has_view ? cam_x : (0.5f * snap.world_width);
+    const float w_sample_y = view.has_view ? cam_y : (0.5f * snap.world_height);
+    const LocalWeatherSample lw = FieldGrid::evaluate_weather_at(
+        snap.weather,
+        w_sample_x,
+        w_sample_y,
+        snap.world_width,
+        snap.world_height,
+        snap.topology,
+        snap.weather_intensity,
+        snap.enable_weather,
+        snap.weather_mode,
+        snap.base_temperature + snap.global_temp_offset,
+        false
+    );
+    const uint8_t weather_mode_flags = static_cast<uint8_t>(
+        (static_cast<uint8_t>(snap.weather_mode) & 0x7FU) | (snap.enable_weather ? 0x80U : 0U)
+    );
+    // Pick strongest active synoptic front for cloud-shadow / radar footprint rendering.
+    uint8_t primary_front_kind = 255U;
+    float primary_fx = 0.5f * snap.world_width;
+    float primary_fy = 0.5f * snap.world_height;
+    float primary_frad = 0.0f;
+    float best_front_peak = -1.0f;
+    if (snap.enable_weather) {
+        for (const WeatherFront& wf : snap.weather.fronts) {
+            if (wf.active != 0U && wf.peak_intensity > best_front_peak) {
+                best_front_peak = wf.peak_intensity;
+                primary_front_kind = static_cast<uint8_t>(wf.kind);
+                primary_fx = apply_topology_coord(wf.cx, snap.world_width, snap.topology);
+                primary_fy = apply_topology_coord(wf.cy, snap.world_height, snap.topology);
+                primary_frad = 0.5f * (wf.rx + wf.ry);
+            }
+        }
+    }
+    const float max_world_dim = std::max(snap.world_width, snap.world_height);
+    w.u8(static_cast<uint8_t>(lw.kind));                                 // [48]
+    w.u8(weather_mode_flags);                                            // [49]
+    w.u8(quant_u8(lw.cloud_cover, 0.0f, 1.0f));                          // [50]
+    w.u8(quant_u8(snap.weather.lightning_flash, 0.0f, 1.0f));            // [51]
+    w.f32(lw.wind.x);                                                    // [52..55]
+    w.f32(lw.wind.y);                                                    // [56..59]
+    w.f32(lw.precip);                                                    // [60..63]
+    w.f32(lw.fog);                                                       // [64..67]
+    w.u8(quant_u8(lw.snow_frac, 0.0f, 1.0f));                            // [68]
+    w.u8(primary_front_kind);                                            // [69]
+    w.u16(quant_u16(primary_fx, 0.0f, snap.world_width));                // [70..71]
+    w.u16(quant_u16(primary_fy, 0.0f, snap.world_height));               // [72..73]
+    w.u16(quant_u16(primary_frad, 0.0f, max_world_dim));                 // [74..75]
 
     // Section A: Removed Near-AOI Slots (4 bytes each)
     w.u32(static_cast<uint32_t>(removed_slots.size()));
@@ -1163,7 +1219,8 @@ std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epo
     w.f32(cfg.terrain_height_scale);                 // [36..39]
     w.u8(static_cast<uint8_t>(cfg.map_preset));      // [40]
     w.u8(static_cast<uint8_t>(cfg.start_origin));    // [41]
-    w.u16(0U);                                       // [42..43]
+    w.u8(static_cast<uint8_t>(cfg.biome_target));    // [42]
+    w.u8(static_cast<uint8_t>((static_cast<uint8_t>(cfg.weather_mode) & 0x7FU) | (cfg.enable_weather ? 0x80U : 0U))); // [43]
     w.f32(cfg.eye_vision_range);                     // [44..47]
     w.f32(cfg.eye_half_fov);                         // [48..51]
     w.f32(cfg.base_temperature);                     // [52..55]
@@ -1178,7 +1235,7 @@ std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epo
     w.u32(static_cast<uint32_t>(cfg.day_length_ticks));    // [88..91]
     w.u32(static_cast<uint32_t>(cfg.season_length_ticks)); // [92..95]
     w.f32(max_flow);                                 // [96..99]
-    w.u32(0U);                                       // [100..103]
+    w.f32(cfg.weather_intensity);                    // [100..103]
 
     write_terrain_layers(w, fg, elev_max, max_flow);
     return std::move(w.buf);
@@ -1546,7 +1603,9 @@ std::string encode_inspector_json(const Simulation& sim, uint64_t entity_id) {
     const Quat q_root = Quat::from_euler_yxz(pool.yaw[idx], pool.pitch[idx], pool.roll[idx]);
     const Vec3 root_pos{pool.x[idx], pool.y[idx], pool.z[idx]};
     const bool is_dormant = (pool.flags[idx] & kEntityFlagDormant) != 0U;
-    const float max_range = sim.config().eye_vision_range * (is_dormant ? 0.25f : 1.0f);
+    const float eye_wd = sim.fields().sample_effective_water_depth(pool.x[idx], pool.y[idx]);
+    const float weather_vis = sim.fields().sample_vision_weather_scale(pool.x[idx], pool.y[idx], eye_wd);
+    const float max_range = sim.config().eye_vision_range * (is_dormant ? 0.25f : 1.0f) * weather_vis;
     uint64_t target_id = 0ULL;
     if (vis.target_class == VisionTargetClass::Creature &&
         vis.target_dense < pool.count() &&
@@ -1698,6 +1757,8 @@ std::string encode_analytics_json(
        << ",\"temp_off\":" << safe_num(st.global_temp_offset)
        << ",\"day_phase\":" << safe_num(st.day_phase)
        << ",\"season_phase\":" << safe_num(st.season_phase)
+       << ",\"weather_kind\":" << static_cast<uint32_t>(st.current_weather_kind)
+       << ",\"wind_speed\":" << safe_num(st.mean_wind_speed)
        << ",\"habitat\":["
        << st.habitat_aquatic << ","
        << st.habitat_amphibious << ","

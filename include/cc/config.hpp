@@ -16,10 +16,10 @@ enum class DeterminismMode : uint8_t {
 
 struct WorldConfig {
     // Spatial dimensions
-    float world_width = 2048.0f;
-    float world_height = 2048.0f;
-    uint32_t grid_width = 128;
-    uint32_t grid_height = 128;
+    float world_width = 4096.0f;
+    float world_height = 4096.0f;
+    uint32_t grid_width = 256;
+    uint32_t grid_height = 256;
     float spatial_cell_size = 32.0f;
     Topology topology = Topology::Bounded;
 
@@ -27,8 +27,8 @@ struct WorldConfig {
     uint64_t seed = 42;
     float dt = 1.0f / 60.0f;
     uint32_t num_threads = 0; // 0 = auto (hardware_concurrency)
-    uint32_t max_entities = 16384;
-    uint32_t initial_entities = 800;
+    uint32_t max_entities = 65536;
+    uint32_t initial_entities = 2000;
     DeterminismMode determinism_mode = DeterminismMode::FastParallel;
     uint32_t perception_stride_ticks = 4;    // Staggered 15 Hz unified vision/social/audio/micro scan
     uint32_t field_step_interval_ticks = 4;  // 15 Hz conservative FieldGrid transport & biology
@@ -37,8 +37,12 @@ struct WorldConfig {
     uint32_t fk_cruise_stride_ticks = 2;     // 30 Hz cached body-frame CPG force evaluation when cruising
 
     // Terrain, 3D world & biome generation
-    MapPreset map_preset = MapPreset::Archipelago;
+    MapPreset map_preset = MapPreset::Continent;
+    BiomeTarget biome_target = BiomeTarget::Diverse;
     StartOrigin start_origin = StartOrigin::MultiHabitat;
+    bool enable_weather = true;
+    WeatherMode weather_mode = WeatherMode::Dynamic;
+    float weather_intensity = 1.0f;      // [0, 3] global multiplier on wind, precipitation & front vigor
     float sea_level = 0.42f;             // Normalized [0, 1] water surface level
     float terrain_height_scale = 160.0f; // World Z units at normalized elevation 1.0
     uint32_t erosion_droplets = 12000;   // Hydraulic erosion droplets at 128x128 reference scale
@@ -149,8 +153,8 @@ struct WorldConfig {
     float aero_updraft_scale = 1.0f;              // Global thermal & ridge updraft velocity multiplier
     float wing_energy_cost = 0.045f;              // Energy/sec per reference Wing at full flapping drive
     bool enable_micro_fauna = true;               // Lightweight non-GP swarm tier (insects, beetles, zooplankton)
-    uint32_t max_micro_fauna = 2048;              // Pre-allocated MicroFaunaPool capacity
-    uint32_t initial_micro_fauna = 900;           // Initial micro-fauna seeded across air/land/water
+    uint32_t max_micro_fauna = 6144;              // Pre-allocated MicroFaunaPool capacity
+    uint32_t initial_micro_fauna = 2400;          // Initial micro-fauna seeded across air/land/water
     float micro_eat_energy_scale = 22.0f;         // ATP energy gained per unit micro-fauna biomass eaten
 
     // Milestone C: Interactive world objects (carcasses, eggs, food caches), tides & shelter cover
@@ -204,11 +208,20 @@ struct WorldConfig {
             fk_cruise_stride_ticks == 0 || fk_cruise_stride_ticks > 8U) {
             return "multi-rate stride parameters must be in valid positive ranges";
         }
-        if (static_cast<uint8_t>(map_preset) > static_cast<uint8_t>(MapPreset::CanyonOasis)) {
+        if (static_cast<uint8_t>(map_preset) > static_cast<uint8_t>(MapPreset::Continent)) {
             return "map_preset must be a valid MapPreset";
+        }
+        if (static_cast<uint8_t>(biome_target) > static_cast<uint8_t>(BiomeTarget::Volcanic)) {
+            return "biome_target must be a valid BiomeTarget";
         }
         if (static_cast<uint8_t>(start_origin) > static_cast<uint8_t>(StartOrigin::AquaticOrigin)) {
             return "start_origin must be a valid StartOrigin";
+        }
+        if (static_cast<uint8_t>(weather_mode) > static_cast<uint8_t>(WeatherMode::PinnedSnowStorm)) {
+            return "weather_mode must be a valid WeatherMode";
+        }
+        if (!is_nonneg(weather_intensity) || weather_intensity > 3.0f) {
+            return "weather_intensity must be finite and in [0, 3]";
         }
         if (!std::isfinite(sea_level) || sea_level < 0.0f || sea_level > 1.0f) {
             return "sea_level must be finite and in [0, 1]";

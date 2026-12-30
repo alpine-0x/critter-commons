@@ -149,8 +149,40 @@ const char* preset_to_str(MapPreset p) noexcept {
         case MapPreset::VolcanicAtoll: return "volcanic_atoll";
         case MapPreset::AlpineLakes: return "alpine_lakes";
         case MapPreset::CanyonOasis: return "canyon_oasis";
+        case MapPreset::Continent: return "continent";
     }
-    return "archipelago";
+    return "continent";
+}
+
+const char* biome_target_to_str(BiomeTarget b) noexcept {
+    switch (b) {
+        case BiomeTarget::Diverse: return "diverse";
+        case BiomeTarget::DeepSea: return "deep_sea";
+        case BiomeTarget::ShallowsReef: return "shallows_reef";
+        case BiomeTarget::BeachMarsh: return "beach_marsh";
+        case BiomeTarget::Meadow: return "meadow";
+        case BiomeTarget::Forest: return "forest";
+        case BiomeTarget::Desert: return "desert";
+        case BiomeTarget::Alpine: return "alpine";
+        case BiomeTarget::Swamp: return "swamp";
+        case BiomeTarget::Savanna: return "savanna";
+        case BiomeTarget::Tundra: return "tundra";
+        case BiomeTarget::Volcanic: return "volcanic";
+    }
+    return "diverse";
+}
+
+const char* weather_mode_to_str(WeatherMode m) noexcept {
+    switch (m) {
+        case WeatherMode::Dynamic: return "dynamic";
+        case WeatherMode::PinnedClear: return "clear";
+        case WeatherMode::PinnedOvercastFog: return "fog";
+        case WeatherMode::PinnedRain: return "rain";
+        case WeatherMode::PinnedThunderstorm: return "storm";
+        case WeatherMode::PinnedDroughtHeatwave: return "drought";
+        case WeatherMode::PinnedSnowStorm: return "snow";
+    }
+    return "dynamic";
 }
 
 const char* origin_to_str(StartOrigin o) noexcept {
@@ -168,6 +200,36 @@ bool parse_map_preset_str(const std::string& raw, MapPreset& out) noexcept {
     if (s == "volcanic_atoll" || s == "volcanicatoll" || s == "2") { out = MapPreset::VolcanicAtoll; return true; }
     if (s == "alpine_lakes" || s == "alpinelakes" || s == "3") { out = MapPreset::AlpineLakes; return true; }
     if (s == "canyon_oasis" || s == "canyonoasis" || s == "4") { out = MapPreset::CanyonOasis; return true; }
+    if (s == "continent" || s == "5") { out = MapPreset::Continent; return true; }
+    return false;
+}
+
+bool parse_biome_target_str(const std::string& raw, BiomeTarget& out) noexcept {
+    const std::string s = ascii_lower(raw);
+    if (s == "diverse" || s == "auto" || s == "0") { out = BiomeTarget::Diverse; return true; }
+    if (s == "deep_sea" || s == "deepsea" || s == "1") { out = BiomeTarget::DeepSea; return true; }
+    if (s == "shallows_reef" || s == "shallowsreef" || s == "reef" || s == "2") { out = BiomeTarget::ShallowsReef; return true; }
+    if (s == "beach_marsh" || s == "beachmarsh" || s == "marsh" || s == "3") { out = BiomeTarget::BeachMarsh; return true; }
+    if (s == "meadow" || s == "4") { out = BiomeTarget::Meadow; return true; }
+    if (s == "forest" || s == "5") { out = BiomeTarget::Forest; return true; }
+    if (s == "desert" || s == "6") { out = BiomeTarget::Desert; return true; }
+    if (s == "alpine" || s == "7") { out = BiomeTarget::Alpine; return true; }
+    if (s == "swamp" || s == "8") { out = BiomeTarget::Swamp; return true; }
+    if (s == "savanna" || s == "9") { out = BiomeTarget::Savanna; return true; }
+    if (s == "tundra" || s == "10") { out = BiomeTarget::Tundra; return true; }
+    if (s == "volcanic" || s == "11") { out = BiomeTarget::Volcanic; return true; }
+    return false;
+}
+
+bool parse_weather_mode_str(const std::string& raw, WeatherMode& out) noexcept {
+    const std::string s = ascii_lower(raw);
+    if (s == "dynamic" || s == "0") { out = WeatherMode::Dynamic; return true; }
+    if (s == "clear" || s == "pinned_clear" || s == "1") { out = WeatherMode::PinnedClear; return true; }
+    if (s == "fog" || s == "overcast" || s == "overcast_fog" || s == "2") { out = WeatherMode::PinnedOvercastFog; return true; }
+    if (s == "rain" || s == "pinned_rain" || s == "3") { out = WeatherMode::PinnedRain; return true; }
+    if (s == "storm" || s == "thunderstorm" || s == "4") { out = WeatherMode::PinnedThunderstorm; return true; }
+    if (s == "drought" || s == "heatwave" || s == "drought_heatwave" || s == "5") { out = WeatherMode::PinnedDroughtHeatwave; return true; }
+    if (s == "snow" || s == "blizzard" || s == "snow_storm" || s == "6") { out = WeatherMode::PinnedSnowStorm; return true; }
     return false;
 }
 
@@ -341,6 +403,10 @@ std::string SimServer::build_status_json() {
        << ",\"grid_height\":" << cfg.grid_height
        << ",\"topology\":\"" << (cfg.topology == Topology::Toroidal ? "toroidal" : "bounded") << "\""
        << ",\"preset\":\"" << preset_to_str(cfg.map_preset) << "\""
+       << ",\"biome_target\":\"" << biome_target_to_str(cfg.biome_target) << "\""
+       << ",\"weather_mode\":\"" << weather_mode_to_str(cfg.weather_mode) << "\""
+       << ",\"enable_weather\":" << (cfg.enable_weather ? "true" : "false")
+       << ",\"weather_intensity\":" << cfg.weather_intensity
        << ",\"origin\":\"" << origin_to_str(cfg.start_origin) << "\""
        << ",\"sea_level\":" << cfg.sea_level
        << ",\"terrain_height_scale\":" << cfg.terrain_height_scale
@@ -738,6 +804,23 @@ void SimServer::process_command_locked(
         if (get_json_bool(obj, "enable_ecology", b)) { upd.has_enable_ecology = true; upd.enable_ecology = b; }
         if (get_json_bool(obj, "enable_reproduction", b)) { upd.has_enable_reproduction = true; upd.enable_reproduction = b; }
         if (get_json_bool(obj, "enable_social", b)) { upd.has_enable_social = true; upd.enable_social = b; }
+        if (get_json_bool(obj, "enable_weather", b)) { upd.has_enable_weather = true; upd.enable_weather = b; }
+        std::string wm_str;
+        if (get_json_str(obj, "weather_mode", wm_str)) {
+            WeatherMode wm{};
+            if (parse_weather_mode_str(wm_str, wm)) {
+                upd.has_weather_mode = true;
+                upd.weather_mode = wm;
+            }
+        } else if (get_json_num(obj, "weather_mode", v)) {
+            const long idx = std::clamp(std::lround(v), 0L, 6L);
+            upd.has_weather_mode = true;
+            upd.weather_mode = static_cast<WeatherMode>(idx);
+        }
+        if (get_json_num(obj, "weather_intensity", v)) {
+            upd.has_weather_intensity = true;
+            upd.weather_intensity = static_cast<float>(v);
+        }
         sim_->apply_live_climate(upd);
         if (std::abs(sim_->config().current_strength - old_flow) > 1e-4f) {
             terrain_changed = true;
@@ -788,8 +871,35 @@ void SimServer::process_command_locked(
                 cfg.map_preset = p;
             }
         } else if (get_json_num(obj, "preset", v)) {
-            const long idx = std::clamp(std::lround(v), 0L, 4L);
+            const long idx = std::clamp(std::lround(v), 0L, 5L);
             cfg.map_preset = static_cast<MapPreset>(idx);
+        }
+        std::string bt_str;
+        if (get_json_str(obj, "biome_target", bt_str)) {
+            BiomeTarget bt{};
+            if (parse_biome_target_str(bt_str, bt)) {
+                cfg.biome_target = bt;
+            }
+        } else if (get_json_num(obj, "biome_target", v)) {
+            const long idx = std::clamp(std::lround(v), 0L, 11L);
+            cfg.biome_target = static_cast<BiomeTarget>(idx);
+        }
+        std::string wm_str;
+        if (get_json_str(obj, "weather_mode", wm_str)) {
+            WeatherMode wm{};
+            if (parse_weather_mode_str(wm_str, wm)) {
+                cfg.weather_mode = wm;
+            }
+        } else if (get_json_num(obj, "weather_mode", v)) {
+            const long idx = std::clamp(std::lround(v), 0L, 6L);
+            cfg.weather_mode = static_cast<WeatherMode>(idx);
+        }
+        bool ew = true;
+        if (get_json_bool(obj, "enable_weather", ew)) {
+            cfg.enable_weather = ew;
+        }
+        if (get_json_num(obj, "weather_intensity", v)) {
+            cfg.weather_intensity = static_cast<float>(std::clamp(v, 0.0, 3.0));
         }
         if (get_json_str(obj, "origin", origin_str)) {
             StartOrigin o{};

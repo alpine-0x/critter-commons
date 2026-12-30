@@ -58,6 +58,7 @@ uniform mat4 u_viewProj;
 out vec3 v_worldPos;
 out vec2 v_uv;
 out vec4 v_meta; // biomeNorm, moisture, riverFlux, slope
+flat out uint v_biome;
 
 void main() {
   v_worldPos = a_pos;
@@ -65,11 +66,13 @@ void main() {
   float v = float((a_uvPacked >> 16u) & 0xFFFFu) / 65535.0;
   v_uv = vec2(u, v);
 
-  float biome = float(a_metaPacked & 0xFFu) / 6.0;
+  uint biomeId = a_metaPacked & 0xFFu;
+  float biome = float(biomeId) / 10.0;
   float moist = float((a_metaPacked >> 8u) & 0xFFu) / 255.0;
   float river = float((a_metaPacked >> 16u) & 0xFFu) / 255.0;
   float slope = float((a_metaPacked >> 24u) & 0xFFu) / 255.0;
   v_meta = vec4(biome, moist, river, slope);
+  v_biome = biomeId;
 
   gl_Position = u_viewProj * vec4(a_pos, 1.0);
 }
@@ -77,10 +80,12 @@ void main() {
 
 const TERRAIN_FS = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec3 v_worldPos;
 in vec2 v_uv;
 in vec4 v_meta;
+flat in uint v_biome;
 
 uniform vec3 u_camPos;
 uniform vec3 u_sunDir;
@@ -92,6 +97,9 @@ uniform float u_heightScale;
 uniform float u_time;
 uniform vec4 u_ovFlags;     // biomeOn, nutrientOn, tempOn, pheroOn
 uniform vec2 u_fogStartEnd;
+uniform vec4 u_weather;     // cloudCover, precip, snowFrac, drought
+uniform vec4 u_windFront;   // windX, windY, frontX, frontY
+uniform float u_frontRad;
 uniform sampler2D u_ecoTex;   // r=plant, g=nutrient, b=detritus, a=temp
 uniform sampler2D u_pheroTex; // r=ph0, g=ph1, b=ph2
 
@@ -150,8 +158,13 @@ void main() {
   vec3 forestCol  = mix(vec3(0.12, 0.30, 0.14), vec3(0.18, 0.37, 0.17), step(0.5, nMacro));
   vec3 cliffRock  = mix(vec3(0.25, 0.27, 0.30), vec3(0.39, 0.39, 0.38), step(0.48, nMicro));
   vec3 alpineSnow = vec3(0.86, 0.90, 0.94);
+  vec3 swampCol   = mix(vec3(0.14, 0.24, 0.14), vec3(0.22, 0.34, 0.17), step(0.46, nMicro));
+  vec3 savannaCol = mix(vec3(0.66, 0.54, 0.24), vec3(0.56, 0.44, 0.20), step(0.52, nMacro));
+  vec3 tundraCol  = mix(vec3(0.44, 0.48, 0.49), vec3(0.58, 0.62, 0.64), step(0.56, nMicro));
+  vec3 volcanicCol = mix(vec3(0.14, 0.13, 0.14), vec3(0.24, 0.21, 0.21), step(0.52, nMicro));
 
   vec3 albedo;
+  float emberGlow = 0.0;
   if (waterDepth > 0.0) {
     float shallowT = 1.0 - smoothstep(2.0, 26.0, waterDepth);
     albedo = mix(deepBed, reefSand, step(0.45, shallowT));
@@ -164,16 +177,53 @@ void main() {
     vec3 shore = mix(wetSand, drySand, step(0.02, relH));
     albedo = mix(shore, biomeLand, beachT);
 
-    float alpineT = smoothstep(0.52, 0.74, relH);
-    albedo = mix(albedo, cliffRock * 1.05, alpineT * 0.8);
-    if (relH > 0.72 && slope < 0.32) {
-      albedo = mix(albedo, alpineSnow, 0.88);
+    // Authoritative 11-biome Pixel-3D surface palettes
+    if (v_biome == 7u) {
+      // Swamp: dark peat, olive moss & duckweed flats
+      albedo = mix(swampCol, vec3(0.18, 0.38, 0.19), clamp(plant * 0.55, 0.0, 0.55));
+    } else if (v_biome == 8u) {
+      // Savanna: warm ochre grassland & terracotta soil
+      albedo = mix(savannaCol, vec3(0.44, 0.50, 0.20), clamp(plant * 0.45, 0.0, 0.45));
+    } else if (v_biome == 9u) {
+      // Tundra: permafrost slate, lichen amber & frost patches
+      vec3 lichen = vec3(0.50, 0.44, 0.30);
+      albedo = mix(tundraCol, lichen, step(0.66, nMacro) * 0.45);
+      albedo = mix(albedo, alpineSnow, step(0.76, nMicro) * 0.42);
+    } else if (v_biome == 10u) {
+      // Volcanic: charcoal basalt, dark ash & subtle geothermal ember fissures
+      albedo = volcanicCol;
+      float crack = smoothstep(0.78, 0.94, vnoise(qxy * 0.11 + vec2(3.1, 7.4)));
+      emberGlow = crack * smoothstep(0.14, 0.52, slope) * (0.65 + 0.35 * sin(u_time * 2.2 + nMacro * 6.28));
+    } else if (v_biome == 6u) {
+      float alpineT = smoothstep(0.42, 0.70, relH);
+      albedo = mix(albedo, cliffRock * 1.08, max(0.55, alpineT * 0.85));
+      if (relH > 0.62 && slope < 0.36) {
+        albedo = mix(albedo, alpineSnow, 0.88);
+      }
+    } else {
+      float alpineT = smoothstep(0.52, 0.74, relH);
+      albedo = mix(albedo, cliffRock * 1.05, alpineT * 0.8);
+      if (relH > 0.72 && slope < 0.32) {
+        albedo = mix(albedo, alpineSnow, 0.88);
+      }
     }
   }
 
-  // Steep terrace cliff faces
+  // Steep terrace cliff faces (preserve volcanic dark basalt on volcanic slopes)
   if (slope > 0.24) {
-    albedo = mix(albedo, cliffRock, clamp((slope - 0.24) * 2.5, 0.0, 0.92));
+    vec3 slopeCol = (v_biome == 10u) ? (volcanicCol * 0.85) : cliffRock;
+    albedo = mix(albedo, slopeCol, clamp((slope - 0.24) * 2.5, 0.0, 0.92));
+  }
+
+  // Weather surface effects: rain wetness darkening & blizzard snow dusting
+  if (waterDepth <= 0.0 && u_ovFlags.x > 0.5) {
+    float rainWet = u_weather.y * (1.0 - u_weather.z);
+    albedo *= (1.0 - 0.18 * rainWet);
+    float snowCov = u_weather.y * u_weather.z * (1.0 - clamp(slope * 1.8, 0.0, 0.85));
+    if (snowCov > 0.06) {
+      float frostMask = step(1.0 - snowCov * 0.95, nMicro * 0.65 + nMacro * 0.35);
+      albedo = mix(albedo, alpineSnow, frostMask * clamp(snowCov * 1.15, 0.0, 0.82));
+    }
   }
 
   // River bed & stream channel
@@ -215,11 +265,23 @@ void main() {
     albedo = mix(albedo, pCol * 1.35, pMag);
   }
 
-  // 3-Band Cel Lighting
+  // 3-Band Cel Lighting + Drifting Cloud & Synoptic Front Shadows
   float ndl = dot(N, u_sunDir);
   float cel = ndl > 0.36 ? 1.08 : (ndl > -0.04 ? 0.84 : 0.58);
+  vec2 cloudDrift = v_worldPos.xy * 0.0024 - u_windFront.xy * (u_time * 0.0018);
+  float cloudPatch = vnoise(cloudDrift) * 0.65 + vnoise(cloudDrift * 2.1 + vec2(4.2, 1.9)) * 0.35;
+  float cloudShad = smoothstep(0.85 - u_weather.x * 0.78, 0.98 - u_weather.x * 0.45, cloudPatch) * u_weather.x * 0.38;
+  float frontShad = 0.0;
+  if (u_frontRad > 10.0) {
+    float fd = length(v_worldPos.xy - u_windFront.zw) / u_frontRad;
+    frontShad = (1.0 - smoothstep(0.25, 1.05, fd)) * u_weather.x * 0.22;
+  }
+  float sunVisW = clamp(1.0 - cloudShad - frontShad, 0.45, 1.0);
   vec3 hemi = mix(vec3(0.16, 0.19, 0.22), u_skyColor * 0.78, N.z * 0.5 + 0.5);
-  vec3 lit = albedo * (hemi + u_sunColor * (cel * 0.86));
+  vec3 lit = albedo * (hemi + u_sunColor * (cel * 0.86 * sunVisW));
+  if (emberGlow > 0.01 && u_ovFlags.x > 0.5) {
+    lit += vec3(0.95, 0.32, 0.06) * (emberGlow * 0.75);
+  }
 
   if (waterDepth > 0.0) {
     float depthAbs = 1.0 - exp(-waterDepth * 0.022);
@@ -247,6 +309,7 @@ uniform float u_seaZ;
 uniform float u_heightScale;
 uniform float u_time;
 uniform float u_detail;
+uniform float u_windSpeed;
 uniform sampler2D u_heightTex;
 
 out vec3 v_worldPos;
@@ -280,9 +343,10 @@ void main() {
   float tz = sampleTerrZ(a_uv);
   float depth = max(0.0, u_seaZ - tz);
   float atten = smoothstep(0.0, 6.0, depth);
-  float w1 = sin(a_pos.x * 0.045 + u_time * 1.45 + a_pos.y * 0.021);
-  float w2 = cos(a_pos.y * 0.058 - u_time * 1.15 + a_pos.x * 0.017);
-  float wave = (w1 * 0.55 + w2 * 0.45) * 0.45 * atten * u_detail;
+  float chop = 1.0 + clamp(u_windSpeed * 0.045, 0.0, 1.6);
+  float w1 = sin(a_pos.x * 0.045 + u_time * (1.45 * chop) + a_pos.y * 0.021);
+  float w2 = cos(a_pos.y * 0.058 - u_time * (1.15 * chop) + a_pos.x * 0.017);
+  float wave = (w1 * 0.55 + w2 * 0.45) * 0.45 * chop * atten * u_detail;
 
   vec3 wp = vec3(a_pos.x, a_pos.y, u_seaZ + wave);
   v_worldPos = wp;
@@ -791,6 +855,7 @@ uniform mat4 u_viewProj;
 uniform float u_time;
 uniform float u_swayAmp;
 uniform float u_swayFreq;
+uniform vec2 u_windVec;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
@@ -811,6 +876,10 @@ void main() {
 
   vec3 rotP = vec3(lp.x * c - lp.y * s, lp.x * s + lp.y * c, lp.z) * a_flPosScale.w;
   vec3 rotN = normalize(vec3(a_normal.x * c - a_normal.y * s, a_normal.x * s + a_normal.y * c, a_normal.z));
+
+  // Directional wind lean on terrestrial canopy/shrubs
+  float windLean = lp.z * lp.z * u_swayAmp * a_flPosScale.w * 0.14;
+  rotP.xy += u_windVec * windLean;
 
   v_worldPos = a_flPosScale.xyz + rotP;
   v_normal = rotN;
@@ -1373,14 +1442,14 @@ export class WorldRenderer {
     // Dual-Mode Camera (Orthographic Isometric default + Perspective Chase)
     this.projectionMode = 'ortho';
     this.camera = {
-      targetX: 1024,
-      targetY: 1024,
+      targetX: 2048,
+      targetY: 2048,
       targetZ: 68,
       yaw: 0.785398,    // 45 deg isometric azimuth
       pitch: 0.61548,   // ~35.264 deg canonical isometric elevation
-      distance: 1500,
+      distance: 2600,
       fov: (45 * Math.PI) / 180,
-      eye: [1024, 1024, 900],
+      eye: [2048, 2048, 1500],
     };
 
     this.viewMat = mat4Create();
@@ -1491,11 +1560,12 @@ export class WorldRenderer {
 
     this.uTerrain = this._getUniforms(this.terrainProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
-      'u_seaZ', 'u_heightScale', 'u_time', 'u_ovFlags', 'u_fogStartEnd', 'u_ecoTex', 'u_pheroTex',
+      'u_seaZ', 'u_heightScale', 'u_time', 'u_ovFlags', 'u_fogStartEnd',
+      'u_weather', 'u_windFront', 'u_frontRad', 'u_ecoTex', 'u_pheroTex',
     ]);
     this.uWater = this._getUniforms(this.waterProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
-      'u_seaZ', 'u_heightScale', 'u_time', 'u_detail', 'u_fogStartEnd', 'u_heightTex',
+      'u_seaZ', 'u_heightScale', 'u_time', 'u_detail', 'u_windSpeed', 'u_fogStartEnd', 'u_heightTex',
     ]);
     this.uCreature = this._getUniforms(this.creatureProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
@@ -1504,7 +1574,7 @@ export class WorldRenderer {
     this.uShadow = this._getUniforms(this.shadowProg, ['u_viewProj']);
     this.uFlora = this._getUniforms(this.floraProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
-      'u_seaZ', 'u_time', 'u_swayAmp', 'u_swayFreq', 'u_floraKind', 'u_fogStartEnd',
+      'u_seaZ', 'u_time', 'u_swayAmp', 'u_swayFreq', 'u_windVec', 'u_floraKind', 'u_fogStartEnd',
     ]);
     this.uMicro = this._getUniforms(this.microProg, [
       'u_viewProj', 'u_camPos', 'u_sunDir', 'u_sunColor', 'u_skyColor', 'u_horizonColor',
@@ -2267,6 +2337,46 @@ export class WorldRenderer {
       lerp(0.14, 0.88, sunVis) - sunsetT * 0.08,
     ];
 
+    // Weather-driven atmospheric modulation (overcast, storms, heat haze, snow mist & lightning)
+    const wCloud = clamp(meta.cloudCover || 0, 0, 1);
+    const wPrecip = clamp(meta.precipIntensity || 0, 0, 1);
+    const wSnow = clamp(meta.snowFrac || 0, 0, 1);
+    const wFog = clamp(meta.fogDensity || 0, 0, 1);
+    const wFlash = clamp(meta.lightningFlash || 0, 0, 1);
+    const wDrought = (meta.weatherKind === 4) ? 0.85 : 0.0;
+    const wVx = meta.windVx || 0;
+    const wVy = meta.windVy || 0;
+    const wSpd = Math.hypot(wVx, wVy);
+
+    // Dim direct sun under clouds/storms; brighten momentarily on lightning bolts
+    const sunDim = clamp(1.0 - 0.52 * wCloud - 0.18 * wPrecip, 0.28, 1.0);
+    sunColor[0] = clamp(sunColor[0] * sunDim + wDrought * 0.18 + wFlash * 0.72, 0, 1.5);
+    sunColor[1] = clamp(sunColor[1] * sunDim + wDrought * 0.06 + wFlash * 0.78, 0, 1.5);
+    sunColor[2] = clamp(sunColor[2] * sunDim - wDrought * 0.12 + wFlash * 0.95, 0, 1.5);
+
+    const stormSlate = [lerp(0.14, 0.36, sunVis), lerp(0.18, 0.42, sunVis), lerp(0.24, 0.50, sunVis)];
+    const snowMist = [lerp(0.28, 0.78, sunVis), lerp(0.32, 0.83, sunVis), lerp(0.38, 0.90, sunVis)];
+    const heatHaze = [lerp(0.22, 0.84, sunVis), lerp(0.18, 0.68, sunVis), lerp(0.12, 0.44, sunVis)];
+    const overcastMix = clamp(wCloud * 0.65 + wFog * 0.35, 0, 0.85);
+    const snowMix = clamp(wSnow * wPrecip * 0.85, 0, 0.85);
+
+    for (let c = 0; c < 3; ++c) {
+      skyColor[c] = lerp(skyColor[c], stormSlate[c], overcastMix);
+      horizonColor[c] = lerp(horizonColor[c], stormSlate[c] * 1.08, overcastMix);
+      if (snowMix > 0.01) {
+        skyColor[c] = lerp(skyColor[c], snowMist[c], snowMix);
+        horizonColor[c] = lerp(horizonColor[c], snowMist[c], snowMix);
+      }
+      if (wDrought > 0.01) {
+        skyColor[c] = lerp(skyColor[c], heatHaze[c], 0.35 * wDrought);
+        horizonColor[c] = lerp(horizonColor[c], heatHaze[c], 0.48 * wDrought);
+      }
+      if (wFlash > 0.01) {
+        skyColor[c] = clamp(skyColor[c] + wFlash * 0.42, 0, 1);
+        horizonColor[c] = clamp(horizonColor[c] + wFlash * 0.38, 0, 1);
+      }
+    }
+
     if (!world || !wasmCore.ready) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, pxW, pxH);
@@ -2305,8 +2415,9 @@ export class WorldRenderer {
     this._rebuildWaterMesh(world);
 
     const timeSec = (now - this._startMs) * 0.001;
-    const fogStart = Math.max(900, this.camera.distance * 1.15);
-    const fogEnd = Math.max(2800, this.camera.distance * 3.1 + desc.worldWidth * 0.85);
+    const fogPull = clamp(1.0 - 0.52 * wFog - 0.16 * wPrecip, 0.35, 1.0);
+    const fogStart = Math.max(320, this.camera.distance * 1.15 * fogPull);
+    const fogEnd = Math.max(fogStart + 600, (this.camera.distance * 3.1 + desc.worldWidth * 0.85) * fogPull);
     let drawCalls = 0;
 
     // Bind offscreen virtual-pixel FBO for 7 scene passes
@@ -2346,6 +2457,9 @@ export class WorldRenderer {
         this.overlays.phero ? 1 : 0
       );
       gl.uniform2f(this.uTerrain.u_fogStartEnd, fogStart, fogEnd);
+      gl.uniform4f(this.uTerrain.u_weather, wCloud, wPrecip, wSnow, wDrought);
+      gl.uniform4f(this.uTerrain.u_windFront, wVx, wVy, desc.frontX || 0, desc.frontY || 0);
+      gl.uniform1f(this.uTerrain.u_frontRad, desc.frontKind !== 255 ? (desc.frontRadius || 0) : 0.0);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.ecoTex);
@@ -2390,12 +2504,17 @@ export class WorldRenderer {
         gl.uniform1f(this.uFlora.u_time, timeSec);
         gl.uniform2f(this.uFlora.u_fogStartEnd, fogStart, fogEnd);
 
+        const windAmpScale = 1.0 + clamp(wSpd * 0.055, 0.0, 2.2);
+        const windFreqScale = 1.0 + clamp(wSpd * 0.025, 0.0, 1.1);
         const floraConfigs = [
-          { swayAmp: 0.045, swayFreq: 1.4, cull: true },
-          { swayAmp: 0.085, swayFreq: 2.1, cull: false },
-          { swayAmp: 0.160, swayFreq: 1.8, cull: false },
-          { swayAmp: 0.000, swayFreq: 0.0, cull: true },
+          { swayAmp: 0.045 * windAmpScale, swayFreq: 1.4 * windFreqScale, cull: true, useWind: true },
+          { swayAmp: 0.085 * windAmpScale, swayFreq: 2.1 * windFreqScale, cull: false, useWind: true },
+          { swayAmp: 0.160, swayFreq: 1.8, cull: false, useWind: false },
+          { swayAmp: 0.000, swayFreq: 0.0, cull: true, useWind: false },
         ];
+        const wNorm = wSpd > 0.1 ? Math.min(wSpd / 18.0, 2.2) : 0.0;
+        const windDirX = wSpd > 0.1 ? (wVx / wSpd) * wNorm : 0.0;
+        const windDirY = wSpd > 0.1 ? (wVy / wSpd) * wNorm : 0.0;
         for (let k = 0; k < 4; ++k) {
           const cnt = desc.floraCounts[k];
           if (cnt === 0) continue;
@@ -2405,6 +2524,7 @@ export class WorldRenderer {
           gl.uniform1i(this.uFlora.u_floraKind, k);
           gl.uniform1f(this.uFlora.u_swayAmp, cfg.swayAmp);
           gl.uniform1f(this.uFlora.u_swayFreq, cfg.swayFreq);
+          gl.uniform2f(this.uFlora.u_windVec, cfg.useWind ? windDirX : 0.0, cfg.useWind ? windDirY : 0.0);
           drawCalls += this._drawInstancedSlice(this.floraMeshes[k], desc.floraInstPtr, desc.floraOffsets[k], cnt, 8);
         }
         gl.enable(gl.CULL_FACE);
@@ -2544,6 +2664,7 @@ export class WorldRenderer {
       gl.uniform1f(this.uWater.u_heightScale, desc.terrainHeightScale);
       gl.uniform1f(this.uWater.u_time, timeSec);
       gl.uniform1f(this.uWater.u_detail, this.qualityCfg.waterDetail);
+      gl.uniform1f(this.uWater.u_windSpeed, wSpd);
       gl.uniform2f(this.uWater.u_fogStartEnd, fogStart, fogEnd);
 
       gl.activeTexture(gl.TEXTURE0);

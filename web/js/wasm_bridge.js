@@ -126,6 +126,21 @@ export class WasmClientCore {
       lineVertCount: 0,
       herdLabelsPtr: 0,
       herdLabelCount: 0,
+      biomeTarget: 0,
+      weatherKind: 0,
+      weatherModeFlags: 0x80,
+      weatherIntensity: 1.0,
+      cloudCover: 0.08,
+      precipIntensity: 0.0,
+      snowFrac: 0.0,
+      fogDensity: 0.0,
+      lightningFlash: 0.0,
+      windVx: 0.0,
+      windVy: 0.0,
+      frontX: 0.0,
+      frontY: 0.0,
+      frontRadius: 0.0,
+      frontKind: 255,
     };
     this._herdPool = [];
   }
@@ -293,6 +308,21 @@ export class WasmClientCore {
     d.lineVertCount = u32[b32 + 82];
     d.herdLabelsPtr = u32[b32 + 83];
     d.herdLabelCount = u32[b32 + 84];
+    d.biomeTarget = u32[b32 + 85];
+    d.weatherKind = u32[b32 + 86];
+    d.weatherModeFlags = u32[b32 + 87];
+    d.weatherIntensity = f32[b32 + 88];
+    d.cloudCover = f32[b32 + 89];
+    d.precipIntensity = f32[b32 + 90];
+    d.snowFrac = f32[b32 + 91];
+    d.fogDensity = f32[b32 + 92];
+    d.lightningFlash = f32[b32 + 93];
+    d.windVx = f32[b32 + 94];
+    d.windVy = f32[b32 + 95];
+    d.frontX = f32[b32 + 96];
+    d.frontY = f32[b32 + 97];
+    d.frontRadius = f32[b32 + 98];
+    d.frontKind = u32[b32 + 99];
     return d;
   }
 

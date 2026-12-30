@@ -5,13 +5,13 @@ Read this document when modifying core simulation logic, physics, terrain/ecolog
 ## 1. Module Dependency Graph
 
 ```text
-types.hpp (Vec2, Vec3, Quat, Mat3, Topology, MapPreset, StartOrigin, EntityHandle, StateHasher)
+types.hpp (Vec2, Vec3, Quat, Mat3, Topology, MapPreset, BiomeTarget, WeatherKind, WeatherMode, StartOrigin, EntityHandle, StateHasher)
  ├── rng.hpp (SplitMix64, derive_seed, Xoshiro256++)
  ├── config.hpp (WorldConfig + validate())
  ├── thread_pool.hpp (persistent zero-alloc spin-then-park fork-join ThreadPool)
  ├── spatial_hash.hpp (sparse active-cell parallel CSR XY broadphase + 2D ray traversal)
  ├── micro_fauna.hpp + acoustics.hpp (parallel micro-fauna & coarse L1-resident lock-free acoustic field)
- ├── field_grid.hpp (3D eroded heightfield, biomes, rivers, flow, atomic nutrients/plants/detritus, sparse 16x16 pheromones)
+ ├── field_grid.hpp (3D eroded heightfield, 11 biomes + geothermal, biome-targeted procedural generator, rivers, flow, synoptic weather fronts & wind, atomic nutrients/plants/detritus, sparse 16x16 pheromones)
  └── morphology.hpp (24-segment 3D tree, 40 B SegmentPose CPG FK, 14 archetypes)
       ├── brain.hpp (plastic CTRNN brain with Q3.12 live_weights_q & Padé fast math)
       │    └── genetics.hpp (Genome, mutation, crossover, zero-copy genetic distance, PhylogenyTracker)
@@ -70,7 +70,7 @@ All tests use the zero-dependency header `tests/test_framework.hpp` (`CC_CHECK`,
 | `test_rng` | SplitMix64, `derive_seed`, Xoshiro256++ ranges/floats/normals |
 | `test_entity_pool` | Generational handles, swap-and-pop despawn, SoA sync, zero-alloc invariants |
 | `test_spatial_hash` | Toroidal & Bounded CSR queries, large radii, duplicate-free determinism |
-| `test_field_grid` | 5 map presets, erosion, biomes, rivers, flow, matter conservation, terrain sculpt brush |
+| `test_field_grid` | 6 map presets (`Continent` default), 11 biome targets, erosion, rivers, geothermal, synoptic weather fronts, flow, matter conservation, terrain sculpt brush |
 | `test_morphology` | 24-segment sanitization, bilateral mirroring, 3D CoM/inertia, CPG FK, sever/prune, 8 archetypes |
 | `test_gp_vm` | 31 opcodes, Q8.8 immediates, read-only sensors, step budget, NaN/div0 safety, disassembler |
 | `test_genetics_and_speciation` | Blueprint/trait/GP mutation & crossover, symmetric distance, `PhylogenyTracker` clades |

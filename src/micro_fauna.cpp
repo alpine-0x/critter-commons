@@ -438,8 +438,9 @@ void MicroFaunaPool::phase1_parallel_compute(
                 const float cruise_spd = 18.0f;
                 const float fwd_x = std::cos(cur_yaw + jitter_ang * 0.25f);
                 const float fwd_y = std::sin(cur_yaw + jitter_ang * 0.25f);
-                float tx = fwd_x * cruise_spd + steer_x;
-                float ty = fwd_y * cruise_spd + steer_y;
+                const Vec2 wind = config.enable_weather ? fields.sample_wind(px, py, pz) : Vec2{0.0f, 0.0f};
+                float tx = fwd_x * cruise_spd + steer_x + wind.x * 0.28f;
+                float ty = fwd_y * cruise_spd + steer_y + wind.y * 0.28f;
                 const float spd = std::hypot(tx, ty);
                 if (spd > 28.0f) {
                     const float s = 28.0f / spd;

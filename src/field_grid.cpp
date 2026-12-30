@@ -189,6 +189,10 @@ constexpr float kAltitudeTempLapse = 14.0f; // degC cooling from sea level to ma
         case BiomeType::Forest:       return 1.00f;
         case BiomeType::Desert:       return 0.24f;
         case BiomeType::Alpine:       return 0.32f;
+        case BiomeType::Swamp:        return 1.08f;
+        case BiomeType::Savanna:      return 0.70f;
+        case BiomeType::Tundra:       return 0.36f;
+        case BiomeType::Volcanic:     return 0.42f;
     }
     return 0.60f;
 }
@@ -202,6 +206,10 @@ constexpr float kAltitudeTempLapse = 14.0f; // degC cooling from sea level to ma
         case BiomeType::Forest:       return 1.15f;
         case BiomeType::Desert:       return 0.45f;
         case BiomeType::Alpine:       return 0.55f;
+        case BiomeType::Swamp:        return 1.18f;
+        case BiomeType::Savanna:      return 0.84f;
+        case BiomeType::Tundra:       return 0.58f;
+        case BiomeType::Volcanic:     return 0.76f;
     }
     return 0.80f;
 }
@@ -218,8 +226,35 @@ constexpr float kAltitudeTempLapse = 14.0f; // degC cooling from sea level to ma
         case MapPreset::VolcanicAtoll: return 0.35f;
         case MapPreset::AlpineLakes:   return 0.40f;
         case MapPreset::CanyonOasis:   return 0.10f;
+        case MapPreset::Continent:     return 0.32f;
     }
     return 0.34f;
+}
+
+struct BiomeProfile {
+    float sea_bias = 0.0f;
+    float relief_scale = 1.0f;
+    float temp_offset = 0.0f;
+    float moisture_offset = 0.0f;
+    float geothermal_boost = 0.0f;
+};
+
+[[nodiscard]] inline BiomeProfile biome_profile(BiomeTarget target) noexcept {
+    switch (target) {
+        case BiomeTarget::Diverse:      return { 0.00f, 1.00f,   0.0f,  0.00f, 0.00f};
+        case BiomeTarget::DeepSea:      return {-0.26f, 0.78f,  -1.5f,  0.12f, 0.32f};
+        case BiomeTarget::ShallowsReef: return {-0.08f, 0.36f,   3.5f,  0.15f, 0.05f};
+        case BiomeTarget::BeachMarsh:   return { 0.03f, 0.26f,   2.0f,  0.16f, 0.00f};
+        case BiomeTarget::Meadow:       return { 0.15f, 0.48f,  -1.5f, -0.02f, 0.00f};
+        case BiomeTarget::Forest:       return { 0.18f, 0.66f,  -1.0f,  0.34f, 0.00f};
+        case BiomeTarget::Desert:       return { 0.20f, 0.66f,   8.0f, -0.40f, 0.00f};
+        case BiomeTarget::Alpine:       return { 0.38f, 1.12f, -12.5f,  0.06f, 0.00f};
+        case BiomeTarget::Swamp:        return { 0.08f, 0.24f,   4.0f,  0.48f, 0.00f};
+        case BiomeTarget::Savanna:      return { 0.17f, 0.48f,   8.5f, -0.14f, 0.00f};
+        case BiomeTarget::Tundra:       return { 0.15f, 0.40f, -13.5f,  0.02f, 0.00f};
+        case BiomeTarget::Volcanic:     return { 0.22f, 1.02f,   5.5f, -0.10f, 0.82f};
+    }
+    return {};
 }
 
 [[nodiscard]] inline float elevation_temp_cooling(float elev_z, float sea_z, float h_scale) noexcept {
@@ -238,26 +273,94 @@ constexpr float kAltitudeTempLapse = 14.0f; // degC cooling from sea level to ma
     float land_span,
     float moisture_val,
     float flux_val,
-    float base_temp
+    float base_temp,
+    float slope_val,
+    float geothermal_val,
+    BiomeTarget target
 ) noexcept {
     if (z < sea_z) {
         const float depth_norm = (sea_z - z) / sea_span;
-        return (depth_norm > 0.28f) ? BiomeType::DeepSea : BiomeType::ShallowsReef;
+        const float deep_thresh = (target == BiomeTarget::ShallowsReef) ? 0.42f : 0.28f;
+        return (depth_norm > deep_thresh) ? BiomeType::DeepSea : BiomeType::ShallowsReef;
     }
     const float alt_norm = (z - sea_z) / land_span;
-    if (alt_norm > 0.66f || base_temp < 4.5f) {
+
+    // Geothermal / basalt volcanic zones
+    const float volc_thresh = (target == BiomeTarget::Volcanic) ? 0.30f : 0.56f;
+    if (geothermal_val > volc_thresh && alt_norm > (target == BiomeTarget::Volcanic ? 0.04f : 0.10f)) {
+        return BiomeType::Volcanic;
+    }
+
+    // High-altitude peaks, cold highlands, or deeply frozen terrain (e.g. freeze brush)
+    if (alt_norm > 0.64f || (base_temp < 2.2f && alt_norm > 0.26f) ||
+        (base_temp < -10.0f && target != BiomeTarget::Tundra)) {
         return BiomeType::Alpine;
     }
-    if (alt_norm < 0.085f || (alt_norm < 0.16f && (moisture_val > 0.62f || flux_val > 0.22f))) {
+
+    // Sub-arctic / cold permafrost lowlands
+    const float tundra_temp_cap = (target == BiomeTarget::Tundra) ? 10.5f : 8.2f;
+    if (base_temp < tundra_temp_cap && alt_norm >= (target == BiomeTarget::Tundra ? 0.03f : 0.07f)) {
+        return BiomeType::Tundra;
+    }
+
+    // Coastal beaches, estuaries, and salt marshes
+    const float beach_alt = (target == BiomeTarget::BeachMarsh) ? 0.24f : 0.075f;
+    if (alt_norm < beach_alt) {
+        if (target == BiomeTarget::Swamp && alt_norm >= 0.03f && moisture_val > 0.60f && slope_val < 0.34f) {
+            return BiomeType::Swamp;
+        }
         return BiomeType::BeachMarsh;
     }
-    if (moisture_val < 0.34f && flux_val < 0.16f) {
+
+    // Low-gradient flooded bayous & cypress swamps
+    const bool swamp_match = (target == BiomeTarget::Swamp)
+        ? (alt_norm < 0.40f && moisture_val > 0.58f && slope_val < 0.36f)
+        : (alt_norm < 0.27f && moisture_val > 0.68f && slope_val < 0.28f && base_temp >= 11.0f &&
+           target != BiomeTarget::Forest);
+    if (swamp_match) {
+        return BiomeType::Swamp;
+    }
+
+    // Secondary wet coastal marsh band
+    if (alt_norm < 0.15f && (moisture_val > 0.62f || flux_val > 0.22f) && target != BiomeTarget::Forest) {
+        return BiomeType::BeachMarsh;
+    }
+
+    // Arid deserts
+    const float desert_moist = (target == BiomeTarget::Desert) ? 0.38f : 0.31f;
+    if (moisture_val < desert_moist && flux_val < 0.16f) {
         return BiomeType::Desert;
     }
-    if (moisture_val > 0.57f) {
+
+    // Warm seasonal grasslands / acacia savannas
+    const bool savanna_match = (target == BiomeTarget::Savanna)
+        ? (base_temp > 16.5f && moisture_val >= 0.22f && moisture_val <= 0.62f && alt_norm < 0.56f)
+        : (base_temp > 21.0f && moisture_val >= 0.31f && moisture_val <= 0.54f && alt_norm < 0.46f &&
+           target != BiomeTarget::Meadow);
+    if (savanna_match) {
+        return BiomeType::Savanna;
+    }
+
+    // Moist temperate & tropical woodlands
+    const float forest_moist = (target == BiomeTarget::Forest) ? 0.46f : 0.57f;
+    if (moisture_val > forest_moist) {
         return BiomeType::Forest;
     }
+
     return BiomeType::Meadow;
+}
+
+[[nodiscard]] inline WeatherKind pinned_mode_to_kind(WeatherMode mode) noexcept {
+    switch (mode) {
+        case WeatherMode::PinnedClear:           return WeatherKind::Clear;
+        case WeatherMode::PinnedOvercastFog:     return WeatherKind::OvercastFog;
+        case WeatherMode::PinnedRain:            return WeatherKind::Rain;
+        case WeatherMode::PinnedThunderstorm:    return WeatherKind::Thunderstorm;
+        case WeatherMode::PinnedDroughtHeatwave: return WeatherKind::DroughtHeatwave;
+        case WeatherMode::PinnedSnowStorm:       return WeatherKind::SnowStorm;
+        case WeatherMode::Dynamic:               return WeatherKind::Clear;
+    }
+    return WeatherKind::Clear;
 }
 
 } // namespace
@@ -341,6 +444,7 @@ void FieldGrid::init(const WorldConfig& config, ThreadPool* pool) {
     biome_.assign(n, static_cast<uint8_t>(BiomeType::ShallowsReef));
     base_light_.assign(n, 0.0f);
     base_temperature_.assign(n, config.base_temperature);
+    geothermal_.assign(n, 0.0f);
     flow_vx_.assign(n, 0.0f);
     flow_vy_.assign(n, 0.0f);
 
@@ -368,10 +472,12 @@ void FieldGrid::init(const WorldConfig& config, ThreadPool* pool) {
     }
 
     recompute_normals_and_slopes(pool);
+    compute_geothermal_field(pool);
     compute_base_temperature(pool);
     recompute_rivers_moisture_and_biomes();
     recompute_rock_and_base_light();
     generate_hybrid_flow(pool);
+    init_weather();
     update_cycle(0);
 
     // Initialize dynamic sunlight, temperature, nutrients, and biome-matched plant biomass.
@@ -443,22 +549,69 @@ void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h, ThreadPo
         {0.68f + rng.uniform_f32(-0.06f, 0.06f), 0.64f + rng.uniform_f32(-0.06f, 0.06f), rng.uniform_f32(0.11f, 0.15f), 0.40f},
     }};
 
+    // Continent tectonic plate seeds, mountain spine orientation, inland sea & offshore barrier islands.
+    const float cont_cx = 0.50f + rng.uniform_f32(-0.07f, 0.07f);
+    const float cont_cy = 0.50f + rng.uniform_f32(-0.07f, 0.07f);
+    const float spine_angle = rng.uniform_f32(-0.75f, 0.75f);
+    const float spine_cos = std::cos(spine_angle);
+    const float spine_sin = std::sin(spine_angle);
+    const float spine_shift = rng.uniform_f32(-0.10f, 0.10f);
+    const float inland_cx = cont_cx + rng.uniform_f32(-0.16f, 0.16f);
+    const float inland_cy = cont_cy + rng.uniform_f32(-0.14f, 0.14f);
+    const float inland_r = rng.uniform_f32(0.09f, 0.15f);
+
+    // Biome-specific micro-habitat refugia seeds (oases, calderas, waterholes, seamounts).
+    const std::array<LakeSeed, 3> refugia_pockets = {{
+        {0.34f + rng.uniform_f32(-0.08f, 0.08f), 0.42f + rng.uniform_f32(-0.08f, 0.08f), rng.uniform_f32(0.08f, 0.13f), 0.34f},
+        {0.66f + rng.uniform_f32(-0.08f, 0.08f), 0.58f + rng.uniform_f32(-0.08f, 0.08f), rng.uniform_f32(0.07f, 0.12f), 0.30f},
+        {0.50f + rng.uniform_f32(-0.12f, 0.12f), 0.28f + rng.uniform_f32(-0.06f, 0.06f), rng.uniform_f32(0.06f, 0.10f), 0.28f},
+    }};
+
+    const BiomeProfile bp = biome_profile(config_.biome_target);
+    const float sea_norm = config_.sea_level;
+    const float world_scale_blend = std::clamp(
+        (std::min(config_.world_width, config_.world_height) - 1024.0f) / 3072.0f,
+        0.0f,
+        1.0f
+    );
+
     auto gen_rows = [&](size_t y_beg, size_t y_end) {
         for (size_t yu = y_beg; yu < y_end; ++yu) {
             const uint32_t y = static_cast<uint32_t>(yu);
             const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
             const float dy = 2.0f * v - 1.0f;
+            const float wy = v * config_.world_height;
 
             for (uint32_t x = 0; x < width_; ++x) {
             const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
             const float dx = 2.0f * u - 1.0f;
+            const float wx = u * config_.world_width;
             const float r = std::sqrt(dx * dx + dy * dy);
             const float edge_dist = std::min({u, 1.0f - u, v, 1.0f - v});
             const size_t idx = static_cast<size_t>(y) * width_ + x;
 
-            const float macro = domain_warped_fbm(u, v, 3.2f, 5, 0.55f, terrain_seed);
-            const float ridge = domain_warped_ridged(u, v, 3.6f, 4, 0.45f, detail_seed);
-            const float micro = (fbm_2d(u * 10.0f, v * 10.0f, 3, derive_seed(detail_seed, 9ULL, 0x9999ULL)) - 0.5f) * 0.07f;
+            const float macro_uv = domain_warped_fbm(u, v, 3.2f, 5, 0.55f, terrain_seed);
+            const float ridge_uv = domain_warped_ridged(u, v, 3.6f, 4, 0.45f, detail_seed);
+            const float micro_uv = (fbm_2d(u * 10.0f, v * 10.0f, 3, derive_seed(detail_seed, 9ULL, 0x9999ULL)) - 0.5f) * 0.07f;
+
+            // Multi-scale world-space noise layers so 4096x4096+ maps develop finer coves,
+            // tectonic sub-ranges, dunes, bommies & crags instead of stretching 2048 shapes.
+            const float ws_tectonic = domain_warped_fbm(
+                wx / 1450.0f, wy / 1450.0f, 1.0f, 4, 0.48f, derive_seed(terrain_seed, 301ULL, 0x7EC7ULL)
+            );
+            const float ws_ridge = domain_warped_ridged(
+                wx / 640.0f, wy / 640.0f, 1.0f, 4, 0.42f, derive_seed(detail_seed, 302ULL, 0x81D6ULL)
+            );
+            const float ws_meso = fbm_2d(
+                wx / 260.0f, wy / 260.0f, 3, derive_seed(detail_seed, 303ULL, 0x3E50ULL)
+            ) - 0.5f;
+            const float ws_crag = fbm_2d(
+                wx / 90.0f, wy / 90.0f, 2, derive_seed(detail_seed, 304ULL, 0xC8A6ULL)
+            ) - 0.5f;
+
+            const float macro = macro_uv * (1.0f - 0.35f * world_scale_blend) + ws_tectonic * (0.35f * world_scale_blend);
+            const float ridge = ridge_uv * (1.0f - 0.40f * world_scale_blend) + ws_ridge * (0.40f * world_scale_blend);
+            const float micro = micro_uv + (0.045f * ws_meso + 0.025f * ws_crag) * world_scale_blend;
 
             float h = 0.5f;
 
@@ -563,6 +716,163 @@ void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h, ThreadPo
                     h = canyon_floor + (terraced + border_mesa - canyon_floor) * canyon_wall + micro * 0.7f;
                     break;
                 }
+
+                case MapPreset::Continent: {
+                    // Multi-plate continental landmass with indented bays/peninsulas, tectonic mountain spine,
+                    // rain-shadow interior basins, an inland sea/lake, and offshore reef barrier islands.
+                    const float cu = (u - cont_cx) / 0.42f;
+                    const float cv = (v - cont_cy) / 0.40f;
+                    const float cr = std::sqrt(cu * cu + cv * cv) + (macro - 0.5f) * 0.44f + ws_meso * 0.12f;
+                    const float ocean_frame = smoothstep_range(0.02f, 0.13f, edge_dist);
+                    const float cont_plate = (1.0f - smoothstep_range(0.42f, 1.04f, cr)) * ocean_frame;
+
+                    // Offshore barrier islands & reef shelf around the continental margin.
+                    float barrier = 0.0f;
+                    for (size_t k = 1; k < islands.size(); ++k) {
+                        const IslandSeed& isl = islands[k];
+                        const float ix = (u - isl.cx) / (isl.rx * 0.75f);
+                        const float iy = (v - isl.cy) / (isl.ry * 0.75f);
+                        const float g = std::exp(-(ix * ix + iy * iy) * 2.1f) * (isl.peak * 0.55f);
+                        barrier = std::max(barrier, g);
+                    }
+                    barrier *= ocean_frame;
+
+                    // Interior tectonic mountain spine running across the continent (generates real rain shadows).
+                    const float rot_x = (u - cont_cx) * spine_cos - (v - cont_cy) * spine_sin;
+                    const float rot_y = (u - cont_cx) * spine_sin + (v - cont_cy) * spine_cos;
+                    const float spine_d = std::abs(rot_x - spine_shift + (macro - 0.5f) * 0.12f);
+                    const float spine_len = 1.0f - smoothstep_range(0.18f, 0.42f, std::abs(rot_y));
+                    const float spine_lift = std::exp(-(spine_d * spine_d) / (2.0f * 0.085f * 0.085f)) *
+                                             spine_len * (0.12f + 0.18f * ridge) * cont_plate;
+
+                    // Interior lowland basin / inland lake so freshwater habitats thrive deep inland.
+                    const float ld = std::hypot(u - inland_cx, v - inland_cy) / inland_r;
+                    const float inland_basin = (1.0f - smoothstep_range(0.22f, 1.15f, ld + ws_meso * 0.25f)) *
+                                               0.20f * smoothstep_range(0.35f, 0.80f, cont_plate);
+
+                    const float base_shelf = 0.12f + 0.14f * ws_tectonic * ocean_frame;
+                    const float plate_body = cont_plate * (0.28f + 0.18f * macro + 0.10f * ridge);
+                    const float barrier_body = barrier * (0.58f + 0.26f * macro);
+                    const float land_body = std::max(plate_body, barrier_body);
+                    h = base_shelf + land_body + spine_lift - inland_basin + micro * (0.4f + 0.6f * ocean_frame);
+                    break;
+                }
+            }
+
+            // Apply biome-targeted procedural landform shaping when a specific biome is requested.
+            if (config_.biome_target != BiomeTarget::Diverse) {
+                float shaped = sea_norm + (h - sea_norm) * bp.relief_scale + bp.sea_bias;
+                switch (config_.biome_target) {
+                    case BiomeTarget::DeepSea: {
+                        // Abyssal trenches + pelagic seamounts with rare rocky islets.
+                        const float seamount = std::pow(std::clamp(ridge, 0.0f, 1.0f), 3.6f) * 0.38f;
+                        const float trench = smoothstep_range(0.58f, 0.88f, ws_tectonic) * 0.14f;
+                        shaped = std::min(shaped, sea_norm - 0.10f) - trench + seamount + 0.04f * ws_meso;
+                        break;
+                    }
+                    case BiomeTarget::ShallowsReef: {
+                        // Sunlit continental shelf + cellular coral bommies & tidal sand channels.
+                        const float bommies = std::pow(std::clamp(ws_ridge, 0.0f, 1.0f), 2.0f) * 0.11f;
+                        const float channel = (1.0f - smoothstep_range(0.02f, 0.10f, std::abs(ws_meso))) * 0.08f;
+                        shaped = sea_norm - 0.055f + (h - 0.5f) * 0.22f + bommies - channel + 0.02f * ws_crag;
+                        break;
+                    }
+                    case BiomeTarget::BeachMarsh: {
+                        // Barrier sandbars, salt marshes & tidal lagoons hovering right around sea level.
+                        const float sandbar = 0.055f * std::sin(wx / 170.0f + macro * 5.0f);
+                        const float tidal_cut = (1.0f - smoothstep_range(0.02f, 0.09f, std::abs(ws_meso))) * 0.085f;
+                        shaped = sea_norm + 0.045f + (h - 0.5f) * 0.18f + sandbar - tidal_cut + 0.02f * ws_crag;
+                        break;
+                    }
+                    case BiomeTarget::Meadow: {
+                        // Gentle pastoral hills with meandering creek valleys & occasional ponds.
+                        const float rolling = (macro - 0.5f) * 0.18f + ws_meso * 0.05f;
+                        float pond = 0.0f;
+                        for (const LakeSeed& pk : refugia_pockets) {
+                            const float d = std::hypot(u - pk.cx, v - pk.cy) / (pk.r * 0.85f);
+                            pond = std::max(pond, (1.0f - smoothstep_range(0.25f, 1.05f, d)) * 0.24f);
+                        }
+                        shaped = sea_norm + 0.18f + (h - 0.5f) * 0.30f + rolling - pond;
+                        break;
+                    }
+                    case BiomeTarget::Forest: {
+                        // Undulating forested ridges, sheltered valleys & headwater creeks.
+                        const float hills = (macro - 0.45f) * 0.22f + ridge * 0.16f + ws_meso * 0.06f;
+                        const float creek = (1.0f - smoothstep_range(0.015f, 0.08f, std::abs(ws_tectonic - 0.5f))) * 0.16f;
+                        shaped = sea_norm + 0.21f + (h - 0.5f) * 0.36f + hills - creek;
+                        break;
+                    }
+                    case BiomeTarget::Desert: {
+                        // Wind-sculpted barchan dune waves, sandstone mesa steps & sunken oasis pools.
+                        const float dune_phase = wx / 68.0f + wy / 175.0f + macro * 4.5f;
+                        const float dunes = 0.045f * std::sin(dune_phase) + 0.022f * std::sin(dune_phase * 2.1f + 0.8f);
+                        const float raw_mesa = sea_norm + 0.20f + (h - 0.5f) * 0.36f + 0.14f * ridge;
+                        const float mesa = std::floor(raw_mesa * 8.0f) / 8.0f * 0.35f + raw_mesa * 0.65f;
+                        float oasis = 0.0f;
+                        for (size_t k = 0; k < 2; ++k) {
+                            const LakeSeed& pk = refugia_pockets[k];
+                            const float d = std::hypot(u - pk.cx, v - pk.cy) / (pk.r * 0.78f);
+                            oasis = std::max(oasis, (1.0f - smoothstep_range(0.20f, 1.05f, d)) * 0.32f);
+                        }
+                        shaped = mesa + dunes - oasis + 0.02f * ws_crag;
+                        break;
+                    }
+                    case BiomeTarget::Alpine: {
+                        // Glaciated mountain ridges, cirques & emerald glacial tarn lakes.
+                        float tarn = 0.0f;
+                        for (const LakeSeed& pk : refugia_pockets) {
+                            const float d = std::hypot(u - pk.cx, v - pk.cy) / (pk.r * 0.90f);
+                            tarn = std::max(tarn, (1.0f - smoothstep_range(0.20f, 1.05f, d)) * 0.42f);
+                        }
+                        shaped = sea_norm + 0.34f + (h - 0.5f) * 0.38f + 0.26f * ridge - tarn + 0.04f * ws_crag;
+                        break;
+                    }
+                    case BiomeTarget::Swamp: {
+                        // Low alluvial bayou flats crisscrossed by sinuous channels & cypress hummocks.
+                        const float bayou_field = domain_warped_fbm(wx / 320.0f, wy / 320.0f, 1.0f, 3, 0.75f, derive_seed(terrain_seed, 515ULL, 0x5A3FULL));
+                        const float channel = (1.0f - smoothstep_range(0.015f, 0.075f, std::abs(bayou_field - 0.5f))) * 0.14f;
+                        const float hummock = std::max(0.0f, ws_crag) * 0.09f;
+                        shaped = sea_norm + 0.085f + (h - 0.5f) * 0.14f + hummock - channel;
+                        break;
+                    }
+                    case BiomeTarget::Savanna: {
+                        // Broad sunlit plateaus punctuated by steep granite kopjes & scattered waterholes.
+                        const float kopje = std::pow(std::clamp(ws_ridge, 0.0f, 1.0f), 3.4f) * 0.24f;
+                        float waterhole = 0.0f;
+                        for (const LakeSeed& pk : refugia_pockets) {
+                            const float d = std::hypot(u - pk.cx, v - pk.cy) / (pk.r * 0.72f);
+                            waterhole = std::max(waterhole, (1.0f - smoothstep_range(0.22f, 1.05f, d)) * 0.26f);
+                        }
+                        shaped = sea_norm + 0.17f + (h - 0.5f) * 0.22f + kopje - waterhole + 0.03f * ws_meso;
+                        break;
+                    }
+                    case BiomeTarget::Tundra: {
+                        // Permafrost moraine flats dotted with thermokarst kettle ponds.
+                        const float kettle = smoothstep_range(-0.18f, -0.34f, ws_meso) * 0.22f;
+                        const float moraine = ridge * 0.12f + (macro - 0.5f) * 0.14f;
+                        shaped = sea_norm + 0.15f + (h - 0.5f) * 0.22f + moraine - kettle + 0.025f * ws_crag;
+                        break;
+                    }
+                    case BiomeTarget::Volcanic: {
+                        // Shield caldera ridges, stepped basalt lava terraces, fissure rifts & crater pools.
+                        const float raw_v = sea_norm + 0.20f + (h - 0.45f) * 0.42f + 0.26f * ridge;
+                        const float basalt_steps = std::floor(raw_v * 9.0f) / 9.0f * 0.32f + raw_v * 0.68f;
+                        const float rift = (1.0f - smoothstep_range(0.015f, 0.065f, std::abs(ws_tectonic - 0.5f))) * 0.18f;
+                        float crater = 0.0f;
+                        for (size_t k = 0; k < 2; ++k) {
+                            const LakeSeed& pk = refugia_pockets[k];
+                            const float d = std::hypot(u - pk.cx, v - pk.cy) / (pk.r * 0.85f);
+                            const float rim = std::exp(-((d - 0.85f) * (d - 0.85f)) / 0.14f) * 0.16f;
+                            const float bowl = (1.0f - smoothstep_range(0.18f, 0.78f, d)) * 0.30f;
+                            crater += rim - bowl;
+                        }
+                        shaped = basalt_steps + crater - rift + 0.04f * ws_crag;
+                        break;
+                    }
+                    case BiomeTarget::Diverse:
+                        break;
+                }
+                h = shaped;
             }
 
             norm_h[idx] = std::clamp(h, 0.02f, 0.98f);
@@ -576,17 +886,83 @@ void FieldGrid::generate_preset_heightfield(std::vector<float>& norm_h, ThreadPo
     }
 }
 
+void FieldGrid::compute_geothermal_field(ThreadPool* pool) {
+    const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+    geothermal_.assign(n, 0.0f);
+    if (n == 0U) {
+        return;
+    }
+
+    const uint64_t geo_seed = derive_seed(config_.seed, 251ULL, 0x6E07ULL);
+    const BiomeProfile bp = biome_profile(config_.biome_target);
+    const float sea_z = base_sea_level_z();
+    const float h_scale = std::max(config_.terrain_height_scale, 1e-4f);
+    const float land_span = std::max(h_scale - sea_z, 1e-4f);
+
+    auto geo_rows = [&](size_t y_beg, size_t y_end) {
+        for (size_t yu = y_beg; yu < y_end; ++yu) {
+            const uint32_t y = static_cast<uint32_t>(yu);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_);
+            const float wy = v * config_.world_height;
+            const float dy = 2.0f * v - 1.0f;
+
+            for (uint32_t x = 0; x < width_; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width_);
+                const float wx = u * config_.world_width;
+                const float dx = 2.0f * u - 1.0f;
+                const size_t idx = static_cast<size_t>(y) * width_ + x;
+
+                const float hotspot_n = domain_warped_ridged(
+                    wx / 720.0f + 1.3f, wy / 720.0f + 2.7f, 1.0f, 3, 0.35f, geo_seed
+                );
+                const float vent_n = fbm_2d(wx / 220.0f, wy / 220.0f, 3, derive_seed(geo_seed, 19ULL, 0xF12EULL));
+                const float z = elevation_[idx];
+                const float alt_norm = std::max(0.0f, (z - sea_z) / land_span);
+
+                float g = 0.0f;
+                if (config_.biome_target == BiomeTarget::Volcanic) {
+                    g = std::clamp(0.42f + 0.52f * hotspot_n + 0.25f * slope_[idx] + 0.20f * (vent_n - 0.5f), 0.0f, 1.0f);
+                } else {
+                    // VolcanicAtoll naturally hosts volcanic caldera/central vent geothermal activity.
+                    if (config_.map_preset == MapPreset::VolcanicAtoll) {
+                        const float r = std::sqrt(dx * dx + dy * dy);
+                        const float ring = std::exp(-((r - 0.44f) * (r - 0.44f)) / (2.0f * 0.14f * 0.14f));
+                        const float core = std::exp(-(r * r) / (2.0f * 0.12f * 0.12f));
+                        g = std::max(g, (0.48f * ring + 0.65f * core) * (0.65f + 0.55f * hotspot_n));
+                    }
+                    // Natural rare volcanic hotspots on high steep tectonic peaks & deep-sea vents.
+                    if (z >= sea_z) {
+                        const float peak_hot = smoothstep_range(0.68f, 0.90f, hotspot_n) *
+                                               smoothstep_range(0.28f, 0.65f, alt_norm);
+                        g = std::max(g, peak_hot * (0.72f + 0.35f * slope_[idx]));
+                    } else {
+                        const float vent_hot = smoothstep_range(0.74f, 0.92f, hotspot_n) * (0.55f + 0.45f * bp.geothermal_boost);
+                        g = std::max(g, vent_hot);
+                    }
+                }
+                geothermal_[idx] = std::clamp(g, 0.0f, 1.0f);
+            }
+        }
+    };
+    if (pool != nullptr && height_ >= 32U) {
+        pool->parallel_for(0, height_, 8U, geo_rows);
+    } else {
+        geo_rows(0, height_);
+    }
+}
+
 void FieldGrid::apply_hydraulic_erosion(std::vector<float>& norm_h) {
     if (config_.erosion_droplets == 0U || width_ < 4U || height_ < 4U) {
         return;
     }
 
     // Scale droplet count proportionally to grid cell count relative to 128x128 so erosion
-    // intensity stays physically consistent across small test grids and full-size worlds.
+    // intensity stays physically consistent across small test grids and full-size 256x256+ worlds.
     const uint64_t cells = static_cast<uint64_t>(width_) * static_cast<uint64_t>(height_);
     const uint64_t scaled = (static_cast<uint64_t>(config_.erosion_droplets) * cells) / (128ULL * 128ULL);
+    const uint64_t max_droplets = std::min<uint64_t>(static_cast<uint64_t>(config_.erosion_droplets) * 4ULL, 64000ULL);
     const uint32_t droplets = static_cast<uint32_t>(
-        std::clamp<uint64_t>(scaled, std::min<uint64_t>(config_.erosion_droplets, 256ULL), config_.erosion_droplets)
+        std::clamp<uint64_t>(scaled, std::min<uint64_t>(config_.erosion_droplets, 256ULL), std::max<uint64_t>(config_.erosion_droplets, max_droplets))
     );
 
     const int w = static_cast<int>(width_);
@@ -920,10 +1296,13 @@ void FieldGrid::compute_base_temperature(ThreadPool* pool) {
                 const float preset_temp_offset = (config_.map_preset == MapPreset::CanyonOasis)
                     ? 5.5f
                     : ((config_.map_preset == MapPreset::AlpineLakes) ? -4.0f : 0.0f);
+                const BiomeProfile bp = biome_profile(config_.biome_target);
+                const float lat_scale = (config_.biome_target == BiomeTarget::Diverse) ? 1.0f : 0.42f;
+                const float geo_heat = (idx < geothermal_.size()) ? (geothermal_[idx] * 9.5f) : 0.0f;
 
                 base_temperature_[idx] = std::clamp(
-                    config_.base_temperature + preset_temp_offset +
-                    config_.temp_lat_gradient * lat_term + temp_noise - elev_cool,
+                    config_.base_temperature + preset_temp_offset + bp.temp_offset +
+                    config_.temp_lat_gradient * lat_scale * lat_term + temp_noise + geo_heat - elev_cool,
                     -40.0f,
                     80.0f
                 );
@@ -1131,27 +1510,32 @@ void FieldGrid::recompute_rivers_moisture_and_biomes() {
         1e-4f
     });
     const float ambient_m = preset_ambient_moisture(config_.map_preset);
+    const BiomeProfile bp = biome_profile(config_.biome_target);
 
     for (size_t i = 0; i < n; ++i) {
         const float z = elevation_[i];
+        const float geo = (i < geothermal_.size()) ? geothermal_[i] : 0.0f;
         if (z < sea_z) {
             moisture_[i] = 1.0f;
             biome_[i] = static_cast<uint8_t>(
-                classify_biome(z, sea_z, sea_span, land_span, 1.0f, river_flux_[i], base_temperature_[i])
+                classify_biome(z, sea_z, sea_span, land_span, 1.0f, river_flux_[i], base_temperature_[i], slope_[i], geo, config_.biome_target)
             );
             continue;
         }
 
         const float water_prox = std::exp(-dist_water[i] / decay_len);
         const float river_boost = 0.58f * std::clamp(river_flux_[i] * 1.55f, 0.0f, 1.0f);
-        const float m = std::clamp(
-            0.38f * water_prox + river_boost + 0.42f * orographic[i] + ambient_m * 0.45f,
-            0.03f,
-            1.0f
-        );
+        float raw_m = 0.38f * water_prox + river_boost + 0.42f * orographic[i] + ambient_m * 0.45f + bp.moisture_offset;
+        // Gently center moisture distribution for intermediate-moisture target biomes so refugia stay distinct.
+        if (config_.biome_target == BiomeTarget::Meadow) {
+            raw_m = 0.50f * raw_m + 0.50f * 0.46f;
+        } else if (config_.biome_target == BiomeTarget::Savanna) {
+            raw_m = 0.55f * raw_m + 0.45f * 0.40f;
+        }
+        const float m = std::clamp(raw_m, 0.03f, 1.0f);
         moisture_[i] = m;
         biome_[i] = static_cast<uint8_t>(
-            classify_biome(z, sea_z, sea_span, land_span, m, river_flux_[i], base_temperature_[i])
+            classify_biome(z, sea_z, sea_span, land_span, m, river_flux_[i], base_temperature_[i], slope_[i], geo, config_.biome_target)
         );
     }
 }
@@ -1168,13 +1552,14 @@ void FieldGrid::recompute_biomes_and_canopy_light() noexcept {
 
     for (size_t i = 0; i < n; ++i) {
         const float z = elevation_[i];
+        const float geo = (i < geothermal_.size()) ? geothermal_[i] : 0.0f;
         const BiomeType b = classify_biome(
-            z, sea_z, sea_span, land_span, moisture_[i], river_flux_[i], base_temperature_[i]
+            z, sea_z, sea_span, land_span, moisture_[i], river_flux_[i], base_temperature_[i], slope_[i], geo, config_.biome_target
         );
         biome_[i] = static_cast<uint8_t>(b);
         if (z >= sea_z) {
             const float aspect_light = 0.75f + 0.25f * std::clamp(normal_z_[i], 0.0f, 1.0f);
-            const float canopy_scale = (b == BiomeType::Forest) ? 0.88f : 1.0f;
+            const float canopy_scale = (b == BiomeType::Forest || b == BiomeType::Swamp) ? 0.88f : 1.0f;
             base_light_[i] = std::clamp(aspect_light * canopy_scale, 0.50f, 1.0f);
             sunlight_[i] = base_light_[i] * cycle_.global_sunlight;
         }
@@ -1212,7 +1597,7 @@ void FieldGrid::recompute_rock_and_base_light() {
             // Terrestrial sunlight modulated gently by terrain normal and canopy cover.
             const float aspect_light = 0.75f + 0.25f * std::clamp(normal_z_[i], 0.0f, 1.0f);
             const BiomeType b = static_cast<BiomeType>(biome_[i]);
-            const float canopy_scale = (b == BiomeType::Forest) ? 0.88f : 1.0f;
+            const float canopy_scale = (b == BiomeType::Forest || b == BiomeType::Swamp) ? 0.88f : 1.0f;
             base_light_[i] = std::clamp(aspect_light * canopy_scale, 0.50f, 1.0f);
         }
     }
@@ -1486,7 +1871,541 @@ void FieldGrid::generate_hybrid_flow(ThreadPool* pool) {
 
 void FieldGrid::recompute_derived_layers_for_load() {
     recompute_normals_and_slopes();
+    compute_geothermal_field();
     recompute_rivers_moisture_and_biomes();
+}
+
+void FieldGrid::init_weather() noexcept {
+    weather_ = WeatherState{};
+    weather_.last_tick = 0ULL;
+    weather_.front_serial = 0U;
+    weather_.lightning_flash = 0.0f;
+
+    const float inten = std::clamp(config_.weather_intensity, 0.0f, 3.0f);
+    const float base_ang = 0.42f;
+    const float base_spd = (config_.enable_weather ? 7.5f : 0.0f) * std::min(inten, 2.0f);
+    weather_.base_wind_vx = std::cos(base_ang) * base_spd;
+    weather_.base_wind_vy = std::sin(base_ang) * base_spd;
+
+    Rng rng(derive_seed(config_.seed, 0x57544852ULL, 1ULL));
+    weather_.next_spawn_tick = 120ULL + static_cast<uint64_t>(rng.range_u32(180U));
+
+    if (!config_.enable_weather) {
+        weather_.global_kind = WeatherKind::Clear;
+        weather_.mean_cloud_cover = 0.06f;
+        weather_.mean_precip = 0.0f;
+        weather_.mean_fog = 0.0f;
+        return;
+    }
+
+    if (config_.weather_mode != WeatherMode::Dynamic) {
+        step_weather_one_tick(0ULL);
+    } else {
+        update_weather_summaries();
+    }
+}
+
+void FieldGrid::update_weather_summaries() noexcept {
+    if (!config_.enable_weather) {
+        weather_.global_kind = WeatherKind::Clear;
+        weather_.mean_cloud_cover = 0.06f;
+        weather_.mean_precip = 0.0f;
+        weather_.mean_fog = 0.0f;
+        return;
+    }
+
+    const float inten = std::clamp(config_.weather_intensity, 0.0f, 3.0f);
+    if (config_.weather_mode != WeatherMode::Dynamic) {
+        const WeatherKind pk = pinned_mode_to_kind(config_.weather_mode);
+        weather_.global_kind = pk;
+        const float eff = std::clamp(0.80f * inten, 0.0f, 1.0f);
+        switch (pk) {
+            case WeatherKind::Clear:
+                weather_.mean_cloud_cover = 0.08f;
+                weather_.mean_precip = 0.0f;
+                weather_.mean_fog = 0.0f;
+                break;
+            case WeatherKind::OvercastFog:
+                weather_.mean_cloud_cover = std::clamp(0.10f + 0.78f * eff, 0.0f, 1.0f);
+                weather_.mean_precip = 0.0f;
+                weather_.mean_fog = std::clamp(0.82f * eff, 0.0f, 1.0f);
+                break;
+            case WeatherKind::Rain:
+                weather_.mean_cloud_cover = std::clamp(0.12f + 0.82f * eff, 0.0f, 1.0f);
+                weather_.mean_precip = std::clamp(0.76f * eff, 0.0f, 1.0f);
+                weather_.mean_fog = std::clamp(0.26f * eff, 0.0f, 1.0f);
+                break;
+            case WeatherKind::Thunderstorm:
+                weather_.mean_cloud_cover = std::clamp(0.14f + 0.86f * eff, 0.0f, 1.0f);
+                weather_.mean_precip = std::clamp(0.95f * eff, 0.0f, 1.0f);
+                weather_.mean_fog = std::clamp(0.42f * eff, 0.0f, 1.0f);
+                break;
+            case WeatherKind::DroughtHeatwave:
+                weather_.mean_cloud_cover = 0.03f;
+                weather_.mean_precip = 0.0f;
+                weather_.mean_fog = std::clamp(0.10f * eff, 0.0f, 1.0f);
+                break;
+            case WeatherKind::SnowStorm:
+                weather_.mean_cloud_cover = std::clamp(0.12f + 0.84f * eff, 0.0f, 1.0f);
+                weather_.mean_precip = std::clamp(0.80f * eff, 0.0f, 1.0f);
+                weather_.mean_fog = std::clamp(0.58f * eff, 0.0f, 1.0f);
+                break;
+        }
+        return;
+    }
+
+    // Dynamic fronts: integrate area-weighted coverage across the world.
+    const float world_area = std::max(1.0f, config_.world_width * config_.world_height);
+    float cloud = 0.08f;
+    float precip = 0.0f;
+    float fog = 0.0f;
+    WeatherKind dom_kind = WeatherKind::Clear;
+    float best_score = 0.04f;
+
+    for (const WeatherFront& f : weather_.fronts) {
+        if (f.active == 0U || f.peak_intensity <= 1e-4f) {
+            continue;
+        }
+        const uint64_t age = (weather_.last_tick >= f.start_tick) ? (weather_.last_tick - f.start_tick) : 0ULL;
+        const float u_age = static_cast<float>(age) / static_cast<float>(std::max<uint64_t>(1ULL, f.duration_ticks));
+        const float env = smoothstep_range(0.0f, 0.14f, u_age) * (1.0f - smoothstep_range(0.84f, 1.0f, u_age));
+        const float area_frac = std::clamp((0.55f * kPi * f.rx * f.ry) / world_area, 0.05f, 1.0f);
+        const float s = std::clamp(env * f.peak_intensity * inten, 0.0f, 1.0f);
+        const float cov = s * area_frac;
+        if (cov > best_score) {
+            best_score = cov;
+            dom_kind = f.kind;
+        }
+        switch (f.kind) {
+            case WeatherKind::Clear:
+                break;
+            case WeatherKind::OvercastFog:
+                cloud += 0.78f * cov;
+                fog += 0.85f * cov;
+                break;
+            case WeatherKind::Rain:
+                cloud += 0.86f * cov;
+                precip += 0.76f * cov;
+                fog += 0.28f * cov;
+                break;
+            case WeatherKind::Thunderstorm:
+                cloud += 0.96f * cov;
+                precip += 0.98f * cov;
+                fog += 0.44f * cov;
+                break;
+            case WeatherKind::DroughtHeatwave:
+                cloud *= (1.0f - 0.55f * cov);
+                fog += 0.08f * cov;
+                break;
+            case WeatherKind::SnowStorm:
+                cloud += 0.88f * cov;
+                precip += 0.82f * cov;
+                fog += 0.62f * cov;
+                break;
+        }
+    }
+
+    weather_.global_kind = dom_kind;
+    weather_.mean_cloud_cover = std::clamp(cloud, 0.02f, 1.0f);
+    weather_.mean_precip = std::clamp(precip, 0.0f, 1.0f);
+    weather_.mean_fog = std::clamp(fog, 0.0f, 1.0f);
+}
+
+void FieldGrid::step_weather_one_tick(uint64_t tick) noexcept {
+    const float dt = std::max(config_.dt, 1e-4f);
+    const float inten = std::clamp(config_.weather_intensity, 0.0f, 3.0f);
+    weather_.last_tick = tick;
+    weather_.lightning_flash = std::max(0.0f, weather_.lightning_flash - dt * 2.8f);
+
+    if (!config_.enable_weather) {
+        weather_.base_wind_vx = 0.0f;
+        weather_.base_wind_vy = 0.0f;
+        for (WeatherFront& f : weather_.fronts) {
+            f.active = 0U;
+        }
+        update_weather_summaries();
+        return;
+    }
+
+    // Smoothly rotating prevailing synoptic wind driven by season + gentle slow meander.
+    const float wind_ang = 0.42f + kTwoPi * cycle_.season_phase +
+                           0.35f * std::sin(static_cast<float>(tick % 125664ULL) * 0.0005f);
+    float wind_spd = (6.5f + 3.0f * std::cos(kTwoPi * cycle_.season_phase)) * std::min(inten, 2.2f);
+    if (config_.weather_mode == WeatherMode::PinnedThunderstorm) {
+        wind_spd = 26.0f * std::min(inten, 2.0f);
+    } else if (config_.weather_mode == WeatherMode::PinnedSnowStorm) {
+        wind_spd = 22.0f * std::min(inten, 2.0f);
+    } else if (config_.weather_mode == WeatherMode::PinnedRain) {
+        wind_spd = 14.0f * std::min(inten, 2.0f);
+    } else if (config_.weather_mode == WeatherMode::PinnedClear) {
+        wind_spd = 5.0f * std::min(inten, 1.5f);
+    }
+    weather_.base_wind_vx = std::cos(wind_ang) * wind_spd;
+    weather_.base_wind_vy = std::sin(wind_ang) * wind_spd;
+
+    if (config_.weather_mode != WeatherMode::Dynamic) {
+        const WeatherKind pk = pinned_mode_to_kind(config_.weather_mode);
+        const float max_dim = std::max(config_.world_width, config_.world_height);
+        for (size_t i = 1; i < weather_.fronts.size(); ++i) {
+            weather_.fronts[i].active = 0U;
+        }
+        WeatherFront& pf = weather_.fronts[0];
+        if (pk == WeatherKind::Clear || inten <= 1e-4f) {
+            pf.active = 0U;
+        } else {
+            pf.kind = pk;
+            pf.active = 1U;
+            pf.cx = 0.5f * config_.world_width;
+            pf.cy = 0.5f * config_.world_height;
+            pf.vx = weather_.base_wind_vx;
+            pf.vy = weather_.base_wind_vy;
+            pf.rx = 1.45f * max_dim;
+            pf.ry = 1.45f * max_dim;
+            pf.angle = wind_ang;
+            pf.peak_intensity = std::clamp(0.85f, 0.0f, 1.0f);
+            pf.start_tick = 0ULL;
+            pf.duration_ticks = 1000000ULL;
+        }
+        update_weather_summaries();
+        return;
+    }
+
+    // Dynamic synoptic fronts: advect active fronts and retire expired/exited ones.
+    const bool toroidal = (config_.topology == Topology::Toroidal);
+    for (WeatherFront& f : weather_.fronts) {
+        if (f.active == 0U) {
+            continue;
+        }
+        f.cx += f.vx * dt;
+        f.cy += f.vy * dt;
+        if (toroidal) {
+            f.cx = wrap_coord(f.cx, config_.world_width);
+            f.cy = wrap_coord(f.cy, config_.world_height);
+        }
+        const uint64_t age = (tick >= f.start_tick) ? (tick - f.start_tick) : 0ULL;
+        const bool out_of_bounds = !toroidal && (
+            f.cx < -f.rx * 1.25f || f.cx > config_.world_width + f.rx * 1.25f ||
+            f.cy < -f.ry * 1.25f || f.cy > config_.world_height + f.ry * 1.25f
+        );
+        if (age >= f.duration_ticks || out_of_bounds) {
+            f.active = 0U;
+        }
+    }
+
+    // Deterministically spawn a new moving front when due.
+    if (tick >= weather_.next_spawn_tick && inten > 0.01f) {
+        size_t free_slot = weather_.fronts.size();
+        for (size_t i = 0; i < weather_.fronts.size(); ++i) {
+            if (weather_.fronts[i].active == 0U) {
+                free_slot = i;
+                break;
+            }
+        }
+        Rng rng(derive_seed(config_.seed, static_cast<uint64_t>(weather_.front_serial++), 0x57544852ULL));
+        if (free_slot < weather_.fronts.size()) {
+            const float season_wave = std::sin(kTwoPi * cycle_.season_phase);
+            // Relative weights: OvercastFog, Rain, Thunderstorm, DroughtHeatwave, SnowStorm
+            std::array<float, 5> w = {1.1f, 1.8f, 1.1f, 0.7f, 0.45f};
+            if (season_wave < -0.25f) {
+                w[0] += 0.6f; // fog
+                w[4] += 1.6f; // snowstorm in winter
+                w[3] *= 0.25f;
+            } else if (season_wave > 0.25f) {
+                w[2] += 0.9f; // summer thunderstorms
+                w[3] += 1.0f; // summer heatwaves
+                w[4] *= 0.15f;
+            }
+            switch (config_.biome_target) {
+                case BiomeTarget::Tundra:
+                case BiomeTarget::Alpine:
+                    w[4] += 2.6f;
+                    w[0] += 0.9f;
+                    w[3] *= 0.1f;
+                    break;
+                case BiomeTarget::Desert:
+                case BiomeTarget::Savanna:
+                case BiomeTarget::Volcanic:
+                    w[3] += 2.2f;
+                    w[2] += 0.5f;
+                    w[4] *= 0.05f;
+                    break;
+                case BiomeTarget::Swamp:
+                case BiomeTarget::Forest:
+                case BiomeTarget::BeachMarsh:
+                    w[0] += 1.0f;
+                    w[1] += 1.6f;
+                    w[2] += 0.9f;
+                    w[3] *= 0.25f;
+                    break;
+                case BiomeTarget::DeepSea:
+                case BiomeTarget::ShallowsReef:
+                    w[1] += 1.1f;
+                    w[2] += 1.2f;
+                    break;
+                case BiomeTarget::Diverse:
+                case BiomeTarget::Meadow:
+                    break;
+            }
+            if (config_.map_preset == MapPreset::AlpineLakes) {
+                w[4] += 1.2f;
+            } else if (config_.map_preset == MapPreset::CanyonOasis) {
+                w[3] += 1.2f;
+            }
+
+            float wsum = 0.0f;
+            for (float v : w) wsum += v;
+            float pick = rng.uniform_f32(0.0f, std::max(wsum, 1e-4f));
+            WeatherKind chosen = WeatherKind::Rain;
+            static constexpr std::array<WeatherKind, 5> kKinds = {
+                WeatherKind::OvercastFog,
+                WeatherKind::Rain,
+                WeatherKind::Thunderstorm,
+                WeatherKind::DroughtHeatwave,
+                WeatherKind::SnowStorm,
+            };
+            for (size_t k = 0; k < kKinds.size(); ++k) {
+                pick -= w[k];
+                if (pick <= 0.0f || k + 1 == kKinds.size()) {
+                    chosen = kKinds[k];
+                    break;
+                }
+            }
+
+            const float max_dim = std::max(config_.world_width, config_.world_height);
+            const float rx = max_dim * rng.uniform_f32(0.24f, 0.46f);
+            const float ry = rx * rng.uniform_f32(0.62f, 0.92f);
+            const float dir_ang = wind_ang + rng.uniform_f32(-0.55f, 0.55f);
+            const float dir_x = std::cos(dir_ang);
+            const float dir_y = std::sin(dir_ang);
+            // Scale front transit speed mildly with world size so storms traverse across the map naturally.
+            const float size_speed_scale = std::clamp(max_dim / 2048.0f, 0.45f, 2.2f);
+            const float base_front_spd = (chosen == WeatherKind::Thunderstorm || chosen == WeatherKind::SnowStorm)
+                ? rng.uniform_f32(28.0f, 46.0f)
+                : rng.uniform_f32(16.0f, 30.0f);
+            const float front_spd = base_front_spd * size_speed_scale;
+
+            // Spawn slightly upwind of the map center or edge so the front sweeps cleanly across the world.
+            const float perp_x = -dir_y;
+            const float perp_y = dir_x;
+            const float lateral_off = rng.uniform_f32(-0.36f, 0.36f) * std::min(config_.world_width, config_.world_height);
+            const float entry_dist = 0.52f * max_dim + 0.35f * rx;
+            float sx = 0.5f * config_.world_width - dir_x * entry_dist + perp_x * lateral_off;
+            float sy = 0.5f * config_.world_height - dir_y * entry_dist + perp_y * lateral_off;
+            if (toroidal) {
+                sx = wrap_coord(sx, config_.world_width);
+                sy = wrap_coord(sy, config_.world_height);
+            }
+
+            WeatherFront& nf = weather_.fronts[free_slot];
+            nf.kind = chosen;
+            nf.active = 1U;
+            nf.cx = sx;
+            nf.cy = sy;
+            nf.vx = dir_x * front_spd;
+            nf.vy = dir_y * front_spd;
+            nf.rx = rx;
+            nf.ry = ry;
+            nf.angle = dir_ang;
+            nf.peak_intensity = rng.uniform_f32(0.58f, 1.0f);
+            nf.start_tick = tick;
+            nf.duration_ticks = 2200ULL + static_cast<uint64_t>(rng.range_u32(2600U));
+        }
+        weather_.next_spawn_tick = tick + 480ULL + static_cast<uint64_t>(rng.range_u32(960U));
+    }
+
+    update_weather_summaries();
+}
+
+void FieldGrid::step_weather(uint64_t tick) noexcept {
+    if (!config_.enable_weather || config_.weather_mode != WeatherMode::Dynamic) {
+        if (tick > weather_.last_tick) {
+            const uint64_t steps = std::min<uint64_t>(tick - weather_.last_tick, 256ULL);
+            const uint64_t start_t = tick - steps + 1ULL;
+            for (uint64_t t = start_t; t <= tick; ++t) {
+                step_weather_one_tick(t);
+            }
+        } else {
+            step_weather_one_tick(tick);
+        }
+        return;
+    }
+
+    if (tick <= weather_.last_tick) {
+        update_weather_summaries();
+        return;
+    }
+    const uint64_t delta = tick - weather_.last_tick;
+    if (delta <= 512ULL) {
+        for (uint64_t t = weather_.last_tick + 1ULL; t <= tick; ++t) {
+            step_weather_one_tick(t);
+        }
+    } else {
+        // Large tick jump (e.g., standalone test stepping straight to tick 10000): step at bounded cost.
+        const uint64_t start_t = tick - 255ULL;
+        weather_.last_tick = start_t - 1ULL;
+        for (uint64_t t = start_t; t <= tick; ++t) {
+            step_weather_one_tick(t);
+        }
+    }
+}
+
+void FieldGrid::trigger_lightning_flash(float intensity) noexcept {
+    if (!std::isfinite(intensity) || intensity <= 0.0f) {
+        return;
+    }
+    weather_.lightning_flash = std::max(weather_.lightning_flash, std::clamp(intensity, 0.0f, 1.0f));
+}
+
+LocalWeatherSample FieldGrid::evaluate_weather_at(
+    const WeatherState& ws,
+    float wx,
+    float wy,
+    float world_w,
+    float world_h,
+    Topology topology,
+    float weather_intensity,
+    bool enable_weather,
+    WeatherMode weather_mode,
+    float local_temp_c,
+    bool cold_biome
+) noexcept {
+    LocalWeatherSample out{};
+    out.kind = WeatherKind::Clear;
+    out.cloud_cover = 0.08f;
+    out.wind = {ws.base_wind_vx, ws.base_wind_vy};
+
+    if (!enable_weather) {
+        out.cloud_cover = 0.05f;
+        out.wind = {0.0f, 0.0f};
+        return out;
+    }
+
+    const float inten = std::clamp(weather_intensity, 0.0f, 3.0f);
+    if (inten <= 1e-4f) {
+        return out;
+    }
+
+    const bool is_pinned = (weather_mode != WeatherMode::Dynamic);
+    float best_strength = 0.08f;
+
+    for (const WeatherFront& f : ws.fronts) {
+        if (f.active == 0U || f.peak_intensity <= 1e-4f || f.rx <= 1e-3f || f.ry <= 1e-3f) {
+            continue;
+        }
+        float w_space = 1.0f;
+        float lx = 0.0f;
+        float ly = 0.0f;
+        if (!is_pinned) {
+            const float dx = shortest_delta(f.cx, wx, world_w, topology);
+            const float dy = shortest_delta(f.cy, wy, world_h, topology);
+            const float ca = std::cos(f.angle);
+            const float sa = std::sin(f.angle);
+            lx = dx * ca + dy * sa;
+            ly = -dx * sa + dy * ca;
+            const float nx = lx / f.rx;
+            const float ny = ly / f.ry;
+            const float d2 = nx * nx + ny * ny;
+            if (d2 >= 1.0f) {
+                continue;
+            }
+            const float fall = 1.0f - d2;
+            w_space = fall * fall;
+        }
+
+        float env = 1.0f;
+        if (!is_pinned) {
+            const uint64_t age = (ws.last_tick >= f.start_tick) ? (ws.last_tick - f.start_tick) : 0ULL;
+            const float u_age = static_cast<float>(age) / static_cast<float>(std::max<uint64_t>(1ULL, f.duration_ticks));
+            env = smoothstep_range(0.0f, 0.14f, u_age) * (1.0f - smoothstep_range(0.84f, 1.0f, u_age));
+        }
+
+        const float s = std::clamp(w_space * env * f.peak_intensity * inten, 0.0f, 1.0f);
+        if (s <= 1e-4f) {
+            continue;
+        }
+        if (s > best_strength) {
+            best_strength = s;
+            out.kind = f.kind;
+        }
+
+        switch (f.kind) {
+            case WeatherKind::Clear:
+                break;
+            case WeatherKind::OvercastFog:
+                out.cloud_cover += 0.80f * s;
+                out.fog += 0.88f * s;
+                out.temp_offset_c -= 2.5f * s;
+                out.wind.x += 0.22f * f.vx * s;
+                out.wind.y += 0.22f * f.vy * s;
+                break;
+            case WeatherKind::Rain:
+                out.cloud_cover += 0.88f * s;
+                out.precip += 0.78f * s;
+                out.fog += 0.30f * s;
+                out.temp_offset_c -= 3.5f * s;
+                out.wind.x += 0.45f * f.vx * s;
+                out.wind.y += 0.45f * f.vy * s;
+                break;
+            case WeatherKind::Thunderstorm: {
+                out.cloud_cover += 0.98f * s;
+                out.precip += 1.00f * s;
+                out.fog += 0.45f * s;
+                out.temp_offset_c -= 4.5f * s;
+                out.wind.x += 0.85f * f.vx * s;
+                out.wind.y += 0.85f * f.vy * s;
+                // Gentle cyclonic swirl inside storm cells.
+                const float r_swirl = std::hypot(lx, ly);
+                if (r_swirl > 1.0f) {
+                    const float sw = 12.0f * s / r_swirl;
+                    out.wind.x += -ly * sw;
+                    out.wind.y += lx * sw;
+                }
+                break;
+            }
+            case WeatherKind::DroughtHeatwave:
+                out.cloud_cover *= (1.0f - 0.80f * s);
+                out.drought += 1.00f * s;
+                out.fog += 0.10f * s;
+                out.temp_offset_c += 9.5f * s;
+                out.wind.x += 0.30f * f.vx * s;
+                out.wind.y += 0.30f * f.vy * s;
+                break;
+            case WeatherKind::SnowStorm:
+                out.cloud_cover += 0.90f * s;
+                out.precip += 0.82f * s;
+                out.snow_frac += 1.00f * s;
+                out.fog += 0.65f * s;
+                out.temp_offset_c -= 11.0f * s;
+                out.wind.x += 0.72f * f.vx * s;
+                out.wind.y += 0.72f * f.vy * s;
+                break;
+        }
+    }
+
+    // Rain falling onto freezing altitudes/biomes turns into snow smoothly.
+    const float eff_temp = local_temp_c + out.temp_offset_c;
+    if (out.precip > 0.04f && (eff_temp < 2.5f || cold_biome)) {
+        const float cold_snow = cold_biome
+            ? std::clamp((7.0f - eff_temp) / 6.0f, 0.35f, 1.0f)
+            : std::clamp((2.5f - eff_temp) / 4.5f, 0.0f, 1.0f);
+        out.snow_frac = std::max(out.snow_frac, cold_snow);
+        if (out.snow_frac > 0.65f && (out.kind == WeatherKind::Rain || out.kind == WeatherKind::Thunderstorm)) {
+            out.kind = WeatherKind::SnowStorm;
+        }
+    }
+
+    out.cloud_cover = std::clamp(out.cloud_cover, 0.02f, 1.0f);
+    out.precip = std::clamp(out.precip, 0.0f, 1.0f);
+    out.snow_frac = std::clamp(out.snow_frac, 0.0f, 1.0f);
+    out.fog = std::clamp(out.fog, 0.0f, 1.0f);
+    out.drought = std::clamp(out.drought, 0.0f, 1.0f);
+    // Cap wind speed to keep flight aerodynamics physically well-behaved even at weather_intensity = 3.0.
+    const float wspd = out.wind.length();
+    constexpr float kMaxWindSpeed = 65.0f;
+    if (wspd > kMaxWindSpeed) {
+        out.wind *= (kMaxWindSpeed / wspd);
+    }
+    return out;
 }
 
 void FieldGrid::update_cycle(uint64_t tick) noexcept {
@@ -1519,6 +2438,8 @@ void FieldGrid::update_cycle(uint64_t tick) noexcept {
         cycle_.tide_phase = 0.0f;
         cycle_.tide_offset_z = 0.0f;
     }
+
+    step_weather(tick);
 }
 
 void FieldGrid::step(uint64_t tick, float dt, ThreadPool* pool) {
@@ -1684,24 +2605,49 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
         transport_rows(0, height_);
     }
 
-    // Phase B: Update sunlight, temperature, conservative detritus decay -> nutrient,
+    // Phase B: Update weather-coupled sunlight, temperature, conservative detritus decay -> nutrient,
     // and biome-wired conservative dissolved nutrient -> plant biomass growth.
+    const bool any_active_front = config_.enable_weather && (
+        weather_.fronts[0].active != 0U ||
+        weather_.fronts[1].active != 0U ||
+        weather_.fronts[2].active != 0U
+    );
     auto biology_rows = [&](size_t y_begin, size_t y_end) {
         for (size_t yu = y_begin; yu < y_end; ++yu) {
             const size_t row = yu * width_;
+            const float cell_wy = (static_cast<float>(yu) + 0.5f) * cell_h_;
             for (uint32_t x = 0; x < width_; ++x) {
                 const size_t idx = row + x;
-                const float local_temp = base_temperature_[idx] + g_temp;
+                const BiomeType b = static_cast<BiomeType>(biome_[idx]);
+                const float base_t = base_temperature_[idx] + g_temp;
+
+                float cloud_atten = 1.0f;
+                float temp_delta_w = 0.0f;
+                float eff_moist = moisture_[idx];
+                if (any_active_front) {
+                    const float cell_wx = (static_cast<float>(x) + 0.5f) * cell_w_;
+                    const bool cold_b = (b == BiomeType::Alpine || b == BiomeType::Tundra);
+                    const LocalWeatherSample lw = evaluate_weather_at(
+                        weather_, cell_wx, cell_wy, config_.world_width, config_.world_height,
+                        config_.topology, config_.weather_intensity, config_.enable_weather,
+                        config_.weather_mode, base_t, cold_b
+                    );
+                    cloud_atten = 1.0f - 0.62f * lw.cloud_cover;
+                    temp_delta_w = lw.temp_offset_c;
+                    eff_moist = std::clamp(moisture_[idx] + 0.35f * lw.precip - 0.22f * lw.drought, 0.03f, 1.0f);
+                }
+
+                const float local_temp = std::clamp(base_t + temp_delta_w, -50.0f, 85.0f);
                 temperature_[idx] = local_temp;
 
-                const float local_sun = base_light_[idx] * g_sun;
+                const float local_sun = std::max(0.01f, base_light_[idx] * g_sun * cloud_atten);
                 sunlight_[idx] = local_sun;
 
                 float n = nutrient_back_[idx];
                 float p = plant_biomass_[idx];
                 float d = detritus_back_[idx];
 
-                const float local_moist = moisture_[idx];
+                const float local_moist = eff_moist;
                 // Exact conservative detritus -> dissolved nutrient decay.
                 if (d > 0.0f && decay_frac > 0.0f) {
                     const float eff_decay = std::clamp(decay_frac * (0.40f + 0.60f * local_moist), 0.0f, 1.0f);
@@ -1717,7 +2663,6 @@ void FieldGrid::step_nutrients_and_biology(float dt, ThreadPool* pool) {
                 // Exact conservative dissolved nutrient -> plant biomass growth wired to biomes,
                 // with Michaelis-Menten nutrient uptake, logistic carrying-capacity taper, and
                 // cell-area scaling so areal productivity scales cleanly with world size.
-                const BiomeType b = static_cast<BiomeType>(biome_[idx]);
                 const float area_scale = cell_area_scale();
                 const float local_cap = cap * biome_carrying_capacity_scale(b) * area_scale;
                 if (n > 0.0f && p < local_cap && growth_dt > 0.0f && local_sun > 0.0f && local_cap > 1e-4f) {
@@ -2064,6 +3009,10 @@ float FieldGrid::sample_temperature(float wx, float wy) const noexcept {
     return sample_bilinear(temperature_, wx, wy);
 }
 
+float FieldGrid::sample_geothermal(float wx, float wy) const noexcept {
+    return sample_bilinear(geothermal_, wx, wy);
+}
+
 float FieldGrid::sample_nutrient(float wx, float wy) const noexcept {
     return sample_bilinear(dissolved_nutrient_, wx, wy);
 }
@@ -2083,12 +3032,55 @@ Vec2 FieldGrid::sample_flow(float wx, float wy) const noexcept {
     };
 }
 
+LocalWeatherSample FieldGrid::sample_weather(float wx, float wy) const noexcept {
+    if (width_ == 0U || height_ == 0U || biome_.empty()) {
+        return LocalWeatherSample{};
+    }
+    int gx = 0;
+    int gy = 0;
+    world_to_grid(wx, wy, gx, gy);
+    const size_t idx = static_cast<size_t>(gy) * width_ + static_cast<size_t>(gx);
+    const BiomeType b = static_cast<BiomeType>(biome_[idx]);
+    const float local_base_t = base_temperature_[idx] + cycle_.global_temp_offset;
+    const bool cold_b = (b == BiomeType::Alpine || b == BiomeType::Tundra);
+    return evaluate_weather_at(
+        weather_, wx, wy, config_.world_width, config_.world_height,
+        config_.topology, config_.weather_intensity, config_.enable_weather,
+        config_.weather_mode, local_base_t, cold_b
+    );
+}
+
+Vec2 FieldGrid::sample_wind(float wx, float wy, float wz) const noexcept {
+    if (!config_.enable_weather || width_ == 0U || height_ == 0U) {
+        return {0.0f, 0.0f};
+    }
+    const LocalWeatherSample lw = sample_weather(wx, wy);
+    const float base_z = std::max(sample_height(wx, wy), effective_sea_level_z());
+    const float agl = std::max(0.0f, wz - base_z);
+    const float alt_scale = 1.0f + 0.45f * std::clamp(agl / 80.0f, 0.0f, 1.0f);
+    // Ground-level canopy/rock shelter gently reduces wind speed close to terrain.
+    const float shelter_damp = (agl < 18.0f) ? (1.0f - 0.35f * sample_shelter(wx, wy) * (1.0f - agl / 18.0f)) : 1.0f;
+    return lw.wind * (alt_scale * shelter_damp);
+}
+
+float FieldGrid::sample_vision_weather_scale(float wx, float wy, float water_depth) const noexcept {
+    if (!config_.enable_weather || width_ == 0U || height_ == 0U) {
+        return 1.0f;
+    }
+    const LocalWeatherSample lw = sample_weather(wx, wy);
+    if (water_depth > 2.0f) {
+        return std::clamp(1.0f - 0.08f * lw.cloud_cover, 0.85f, 1.0f);
+    }
+    return std::clamp(1.0f - 0.42f * lw.fog - 0.16f * lw.precip, 0.50f, 1.0f);
+}
+
 float FieldGrid::sample_updraft(float wx, float wy) const noexcept {
     if (width_ == 0U || height_ == 0U || elevation_.empty()) {
         return 0.0f;
     }
     const float wd = sample_effective_water_depth(wx, wy);
-    // Solar thermal lift over warm, dry sunlit land (strongest over Desert/Meadow in daytime).
+    const LocalWeatherSample lw = sample_weather(wx, wy);
+    // Solar thermal lift over warm, dry sunlit land (boosted in Clear/Drought, suppressed under Rain/Clouds).
     float thermal = 0.0f;
     if (wd <= 0.0f) {
         const float sun = std::clamp(cycle_.global_sunlight, 0.0f, 1.0f);
@@ -2096,25 +3088,38 @@ float FieldGrid::sample_updraft(float wx, float wy) const noexcept {
         const float moist = std::clamp(sample_moisture(wx, wy), 0.0f, 1.0f);
         const float temp_warmth = std::clamp((temp - 14.0f) / 18.0f, 0.0f, 1.35f);
         const float dryness = 1.0f - 0.65f * moist;
-        thermal = sun * temp_warmth * dryness * 0.95f;
+        const float weather_therm = (1.0f - 0.62f * lw.cloud_cover) *
+                                    (1.0f - 0.70f * lw.precip) *
+                                    (1.0f + 0.42f * lw.drought);
+        const float geo_therm = 0.35f * sample_geothermal(wx, wy);
+        thermal = sun * temp_warmth * dryness * 0.95f * std::max(0.05f, weather_therm) + geo_therm;
     } else {
         // Gentle cool downdraft over open deep ocean water
         thermal = -0.06f * std::clamp(wd / std::max(effective_sea_level_z(), 1.0f), 0.0f, 1.0f);
     }
 
-    // Orographic ridge lift on windward slopes driven by deterministic prevailing breeze.
+    // Orographic ridge lift on windward slopes driven by live weather wind (with seasonal fallback).
     float ridge = 0.0f;
     const float sl = sample_slope(wx, wy);
-    if (sl > 0.12f && config_.current_strength > 0.0f) {
+    if (sl > 0.12f) {
         const Vec3 nrm = sample_normal(wx, wy);
-        // Prevailing synoptic breeze gently rotates with season phase (unit vector in XY)
-        const float wind_ang = 0.55f + kTwoPi * cycle_.season_phase;
-        const float wind_x = std::cos(wind_ang);
-        const float wind_y = std::sin(wind_ang);
+        float wind_x = 0.0f;
+        float wind_y = 0.0f;
+        float wind_scale = 0.0f;
+        const float live_wspd = lw.wind.length();
+        if (config_.enable_weather && live_wspd > 0.5f) {
+            wind_x = lw.wind.x / live_wspd;
+            wind_y = lw.wind.y / live_wspd;
+            wind_scale = std::clamp(live_wspd / 12.0f, 0.25f, 2.0f);
+        } else if (config_.current_strength > 0.0f) {
+            const float wind_ang = 0.55f + kTwoPi * cycle_.season_phase;
+            wind_x = std::cos(wind_ang);
+            wind_y = std::sin(wind_ang);
+            wind_scale = std::clamp(config_.current_strength / 18.0f, 0.0f, 1.5f);
+        }
         // Windward slope faces into the wind: dot(normal_xy, -wind) > 0
         const float windward = -(nrm.x * wind_x + nrm.y * wind_y);
-        const float wind_scale = std::clamp(config_.current_strength / 18.0f, 0.0f, 1.5f);
-        if (windward > 0.0f) {
+        if (windward > 0.0f && wind_scale > 0.0f) {
             ridge = windward * (sl - 0.10f) * 2.2f * wind_scale;
         }
     }
@@ -2138,10 +3143,14 @@ float FieldGrid::sample_shelter(float wx, float wy) const noexcept {
     const float plant_frac = std::clamp(plant_v / local_cap, 0.0f, 1.0f);
 
     float canopy = 0.0f;
-    if (b == BiomeType::Forest) {
+    if (b == BiomeType::Forest || b == BiomeType::Swamp) {
         canopy = std::clamp(0.32f + 0.60f * plant_frac, 0.0f, 0.92f);
+    } else if (b == BiomeType::Savanna) {
+        canopy = std::clamp(0.16f + 0.40f * plant_frac, 0.0f, 0.55f);
     } else if (b == BiomeType::Meadow || b == BiomeType::BeachMarsh || b == BiomeType::ShallowsReef) {
         canopy = std::clamp(0.42f * std::max(0.0f, plant_frac - 0.20f), 0.0f, 0.45f);
+    } else if (b == BiomeType::Tundra) {
+        canopy = std::clamp(0.18f * plant_frac, 0.0f, 0.22f);
     }
 
     // 2. Rock ledge / cavern overhang cover from adjacent rock_mask cells & steep cliff faces.
@@ -2253,6 +3262,26 @@ void FieldGrid::sample_biome_color(float wx, float wy, float& r, float& g, float
             br = 0.62f * (0.45f + 0.55f * light);
             bg = 0.65f * (0.45f + 0.55f * light);
             bb = 0.70f * (0.45f + 0.55f * light);
+            break;
+        case BiomeType::Swamp:
+            br = 0.16f * (0.45f + 0.55f * light);
+            bg = 0.30f * (0.45f + 0.55f * light);
+            bb = 0.18f * (0.45f + 0.55f * light);
+            break;
+        case BiomeType::Savanna:
+            br = 0.64f * (0.45f + 0.55f * light);
+            bg = 0.54f * (0.45f + 0.55f * light);
+            bb = 0.24f * (0.45f + 0.55f * light);
+            break;
+        case BiomeType::Tundra:
+            br = 0.46f * (0.45f + 0.55f * light);
+            bg = 0.50f * (0.45f + 0.55f * light);
+            bb = 0.52f * (0.45f + 0.55f * light);
+            break;
+        case BiomeType::Volcanic:
+            br = 0.20f * (0.45f + 0.55f * light);
+            bg = 0.18f * (0.45f + 0.55f * light);
+            bb = 0.19f * (0.45f + 0.55f * light);
             break;
     }
 
@@ -2624,8 +3653,10 @@ uint32_t FieldGrid::apply_terrain_sculpt_brush(float wx, float wy, float radius,
                     if (z < sea_z) {
                         moisture_[idx] = 1.0f;
                     }
+                    const float geo = (idx < geothermal_.size()) ? geothermal_[idx] : 0.0f;
                     const BiomeType bm = classify_biome(
-                        z, sea_z, sea_span, land_span, moisture_[idx], river_flux_[idx], base_temperature_[idx]
+                        z, sea_z, sea_span, land_span, moisture_[idx], river_flux_[idx],
+                        base_temperature_[idx], slope_[idx], geo, config_.biome_target
                     );
                     biome_[idx] = static_cast<uint8_t>(bm);
 
@@ -2643,7 +3674,7 @@ uint32_t FieldGrid::apply_terrain_sculpt_brush(float wx, float wy, float radius,
                         base_light_[idx] = std::clamp(0.08f + 0.88f * std::exp(-3.2f * depth_norm), 0.10f, 0.96f);
                     } else {
                         const float aspect_light = 0.75f + 0.25f * std::clamp(nrm.z, 0.0f, 1.0f);
-                        const float canopy_scale = (bm == BiomeType::Forest) ? 0.88f : 1.0f;
+                        const float canopy_scale = (bm == BiomeType::Forest || bm == BiomeType::Swamp) ? 0.88f : 1.0f;
                         base_light_[idx] = std::clamp(aspect_light * canopy_scale, 0.50f, 1.0f);
                     }
                     sunlight_[idx] = base_light_[idx] * cycle_.global_sunlight;
@@ -2754,6 +3785,7 @@ uint32_t FieldGrid::apply_temperature_brush(float wx, float wy, float radius, fl
 void FieldGrid::sync_live_config(const WorldConfig& config, uint64_t current_tick) {
     const float temp_shift = config.base_temperature - config_.base_temperature;
     const bool flow_changed = std::abs(config.current_strength - config_.current_strength) > 1e-6f;
+    const bool was_pinned = (config_.weather_mode != WeatherMode::Dynamic);
 
     config_.base_temperature = config.base_temperature;
     config_.temp_season_amp = config.temp_season_amp;
@@ -2762,6 +3794,16 @@ void FieldGrid::sync_live_config(const WorldConfig& config, uint64_t current_tic
     config_.season_length_ticks = std::max<uint64_t>(1ULL, config.season_length_ticks);
     config_.plant_growth_rate = std::max(0.0f, config.plant_growth_rate);
     config_.current_strength = std::max(0.0f, config.current_strength);
+    config_.enable_weather = config.enable_weather;
+    config_.weather_mode = config.weather_mode;
+    config_.weather_intensity = std::clamp(config.weather_intensity, 0.0f, 3.0f);
+
+    if (was_pinned && config_.weather_mode == WeatherMode::Dynamic) {
+        for (WeatherFront& f : weather_.fronts) {
+            f.active = 0U;
+        }
+        weather_.next_spawn_tick = current_tick + 90ULL;
+    }
 
     update_cycle(current_tick);
     const size_t n = base_temperature_.size();
@@ -2796,12 +3838,41 @@ void FieldGrid::hash_state(StateHasher& hasher) const noexcept {
     hasher.mix_u32(width_);
     hasher.mix_u32(height_);
     hasher.mix_u8(static_cast<uint8_t>(config_.map_preset));
+    hasher.mix_u8(static_cast<uint8_t>(config_.biome_target));
+    hasher.mix_u8(config_.enable_weather ? 1U : 0U);
+    hasher.mix_u8(static_cast<uint8_t>(config_.weather_mode));
+    hasher.mix_f32(config_.weather_intensity);
     hasher.mix_f32(cycle_.day_phase);
     hasher.mix_f32(cycle_.season_phase);
     hasher.mix_f32(cycle_.global_sunlight);
     hasher.mix_f32(cycle_.global_temp_offset);
     hasher.mix_f32(cycle_.tide_phase);
     hasher.mix_f32(cycle_.tide_offset_z);
+
+    hasher.mix_u8(static_cast<uint8_t>(weather_.global_kind));
+    hasher.mix_f32(weather_.base_wind_vx);
+    hasher.mix_f32(weather_.base_wind_vy);
+    hasher.mix_f32(weather_.mean_cloud_cover);
+    hasher.mix_f32(weather_.mean_precip);
+    hasher.mix_f32(weather_.mean_fog);
+    hasher.mix_f32(weather_.lightning_flash);
+    hasher.mix_u64(weather_.last_tick);
+    hasher.mix_u64(weather_.next_spawn_tick);
+    hasher.mix_u32(weather_.front_serial);
+    for (const WeatherFront& f : weather_.fronts) {
+        hasher.mix_u8(static_cast<uint8_t>(f.kind));
+        hasher.mix_u8(f.active);
+        hasher.mix_f32(f.cx);
+        hasher.mix_f32(f.cy);
+        hasher.mix_f32(f.vx);
+        hasher.mix_f32(f.vy);
+        hasher.mix_f32(f.rx);
+        hasher.mix_f32(f.ry);
+        hasher.mix_f32(f.angle);
+        hasher.mix_f32(f.peak_intensity);
+        hasher.mix_u64(f.start_tick);
+        hasher.mix_u64(f.duration_ticks);
+    }
 
     const size_t n = dissolved_nutrient_.size();
     for (size_t i = 0; i < n; ++i) {
@@ -2814,6 +3885,7 @@ void FieldGrid::hash_state(StateHasher& hasher) const noexcept {
         hasher.mix_f32(slope_[i]);
         hasher.mix_f32(moisture_[i]);
         hasher.mix_f32(river_flux_[i]);
+        hasher.mix_f32(i < geothermal_.size() ? geothermal_[i] : 0.0f);
         hasher.mix_f32(flow_vx_[i]);
         hasher.mix_f32(flow_vy_[i]);
         hasher.mix_f32(sunlight_[i]);

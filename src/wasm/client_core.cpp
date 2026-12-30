@@ -1115,6 +1115,36 @@ void rebuild_flora_sites() noexcept {
                 } else if (b == 5U && r0 > 0.86f) {
                     push_site(1U, -0.1f, 4.0f + r3 * 3.5f, 0.46f, 0.50f, 0.24f, r0);
                 }
+            } else if (b == 7U && depth < 0.5f && slope < 0.65f) {
+                // Swamp: dense mossy bayou cypress trees + wetland reeds
+                if (r0 < 0.56f && depth < -0.2f) {
+                    push_site(0U, -0.35f, 12.0f + r3 * 11.0f, 0.14f + r1 * 0.08f, 0.34f + r2 * 0.12f, 0.16f + r1 * 0.05f, r0);
+                } else if (r0 < 0.88f) {
+                    push_site(1U, -0.15f, 5.5f + r3 * 5.0f, 0.22f + r1 * 0.06f, 0.42f + r2 * 0.12f, 0.18f, r0);
+                }
+            } else if (b == 8U && depth < -0.5f && slope < 0.65f) {
+                // Savanna: scattered flat-top acacias, golden grass tufts & terracotta boulders
+                if (r0 < 0.18f) {
+                    push_site(0U, -0.3f, 11.5f + r3 * 8.5f, 0.32f + r1 * 0.10f, 0.44f + r2 * 0.12f, 0.16f, r0);
+                } else if (r0 < 0.64f) {
+                    push_site(1U, -0.12f, 4.8f + r3 * 4.2f, 0.58f + r1 * 0.10f, 0.52f + r2 * 0.08f, 0.20f, r0);
+                } else if (r0 > 0.86f) {
+                    push_site(3U, -0.4f, 4.0f + r3 * 6.0f, 0.54f, 0.40f, 0.30f, r0 * 0.5f);
+                }
+            } else if (b == 9U && depth < -0.5f) {
+                // Tundra: frost-gray glacial erratic boulders & sparse rust/amber dwarf lichen scrub
+                if (r0 < 0.24f) {
+                    push_site(3U, -0.4f, 4.0f + r3 * 6.0f, 0.48f + r1 * 0.08f, 0.52f + r2 * 0.06f, 0.56f, r0);
+                } else if (r0 > 0.72f && slope < 0.55f) {
+                    push_site(1U, -0.1f, 3.8f + r3 * 3.0f, 0.46f + r1 * 0.10f, 0.38f + r2 * 0.08f, 0.24f, r0);
+                }
+            } else if (b == 10U && depth < -0.5f) {
+                // Volcanic: dark jagged basalt rock spires & sparse ash-hardy scrub
+                if (r0 < 0.36f) {
+                    push_site(3U, -0.45f, 5.0f + r3 * 8.0f, 0.22f + r1 * 0.06f, 0.20f + r2 * 0.05f, 0.21f, r0);
+                } else if (r0 > 0.90f && slope < 0.45f) {
+                    push_site(1U, -0.1f, 3.5f + r3 * 3.0f, 0.34f, 0.36f, 0.22f, r0);
+                }
             }
         }
     }
@@ -1241,8 +1271,12 @@ void remove_near_slot(uint32_t slot) noexcept {
     if (!read_f32_le_checked(data + 36, height_scale) || !(height_scale > 0.0f)) return kWasmIngestInvalid;
     const uint8_t map_preset = read_u8(data + 40);
     const uint8_t start_origin = read_u8(data + 41);
+    const uint8_t biome_target = read_u8(data + 42);
+    const uint8_t weather_mode_flags = read_u8(data + 43);
     const uint32_t wire_max_entities = read_u32_le(data + 84);
     if (!read_f32_le_checked(data + 96, max_flow)) max_flow = 1.0f;
+    float weather_intensity = 1.0f;
+    if (!read_f32_le_checked(data + 100, weather_intensity) || weather_intensity < 0.0f) weather_intensity = 1.0f;
 
     if (gw == 0U || gh == 0U || gw > 2048U || gh > 2048U) return kWasmIngestInvalid;
     const uint64_t n64 = static_cast<uint64_t>(gw) * static_cast<uint64_t>(gh);
@@ -1364,6 +1398,21 @@ void remove_near_slot(uint32_t slot) noexcept {
     g_core.desc.topology = topo;
     g_core.desc.map_preset = map_preset;
     g_core.desc.start_origin = start_origin;
+    g_core.desc.biome_target = biome_target;
+    g_core.desc.weather_kind = 0U;
+    g_core.desc.weather_mode_flags = weather_mode_flags;
+    g_core.desc.weather_intensity = weather_intensity;
+    g_core.desc.cloud_cover = 0.08f;
+    g_core.desc.precip_intensity = 0.0f;
+    g_core.desc.snow_frac = 0.0f;
+    g_core.desc.fog_density = 0.0f;
+    g_core.desc.lightning_flash = 0.0f;
+    g_core.desc.wind_vx = 0.0f;
+    g_core.desc.wind_vy = 0.0f;
+    g_core.desc.front_x = 0.5f * world_w;
+    g_core.desc.front_y = 0.5f * world_h;
+    g_core.desc.front_radius = 0.0f;
+    g_core.desc.front_kind = 255U;
     g_core.desc.tex_dirty_mask = kWasmTexDirtyEco | kWasmTexDirtyPhero | kWasmTexDirtyHeight;
     g_core.desc.terrain_chunk_cols = ccols;
     g_core.desc.terrain_chunk_rows = crows;
@@ -1456,6 +1505,22 @@ void remove_near_slot(uint32_t slot) noexcept {
     float sea_z = 0.0f;
     const bool sea_ok = read_f32_le_checked(data + 44U, sea_z);
 
+    // Live camera-local weather & primary synoptic front ([48..75])
+    const uint8_t weather_kind = read_u8(data + 48U);
+    const uint8_t weather_mode_flags = read_u8(data + 49U);
+    const float cloud_cover = static_cast<float>(read_u8(data + 50U)) * (1.0f / 255.0f);
+    const float lightning_flash = static_cast<float>(read_u8(data + 51U)) * (1.0f / 255.0f);
+    const float wind_vx = read_f32_le_safe(data + 52U);
+    const float wind_vy = read_f32_le_safe(data + 56U);
+    const float precip_intensity = cc_clampf(read_f32_le_safe(data + 60U), 0.0f, 1.0f);
+    const float fog_density = cc_clampf(read_f32_le_safe(data + 64U), 0.0f, 1.0f);
+    const float snow_frac = static_cast<float>(read_u8(data + 68U)) * (1.0f / 255.0f);
+    const uint8_t front_kind = read_u8(data + 69U);
+    const float front_x = static_cast<float>(read_u16_le(data + 70U)) * (1.0f / 65535.0f) * g_core.desc.world_width;
+    const float front_y = static_cast<float>(read_u16_le(data + 72U)) * (1.0f / 65535.0f) * g_core.desc.world_height;
+    const float max_wdim = cc_maxf(g_core.desc.world_width, g_core.desc.world_height);
+    const float front_rad = static_cast<float>(read_u16_le(data + 74U)) * (1.0f / 65535.0f) * max_wdim;
+
     if (is_keyframe || world_epoch != g_core.desc.world_epoch) {
         clear_near_entities();
     }
@@ -1471,6 +1536,19 @@ void remove_near_slot(uint32_t slot) noexcept {
     g_core.desc.day_phase = day_phase;
     g_core.desc.season_phase = season_phase;
     g_core.desc.alive_count = alive_count;
+    g_core.desc.weather_kind = weather_kind;
+    g_core.desc.weather_mode_flags = weather_mode_flags;
+    g_core.desc.cloud_cover = cloud_cover;
+    g_core.desc.precip_intensity = precip_intensity;
+    g_core.desc.snow_frac = snow_frac;
+    g_core.desc.fog_density = fog_density;
+    g_core.desc.lightning_flash = lightning_flash;
+    g_core.desc.wind_vx = wind_vx;
+    g_core.desc.wind_vy = wind_vy;
+    g_core.desc.front_x = front_x;
+    g_core.desc.front_y = front_y;
+    g_core.desc.front_radius = front_rad;
+    g_core.desc.front_kind = front_kind;
     if (sea_ok) {
         g_core.desc.sea_level_z = sea_z;
         g_core.max_z_wire = cc_maxf(sea_z, g_core.desc.terrain_height_scale) +
@@ -3259,6 +3337,107 @@ CC_WASM_EXPORT void cc_wasm_build_frame(
         push_circle_xy(line_verts, bx, by, bz, g_core.brush_radius, 32U, g_core.brush_rgba, true);
         push_line_seg(line_verts, bx - 4.0f, by, bz, g_core.brush_rgba, bx + 4.0f, by, bz, g_core.brush_rgba);
         push_line_seg(line_verts, bx, by - 4.0f, bz, g_core.brush_rgba, bx, by + 4.0f, bz, g_core.brush_rgba);
+    }
+
+    // 7g. Zero-Allocation 3D Weather Particles (Wind-tilted Rain, Snowflakes, Drought Dust)
+    {
+        const float precip = g_core.desc.precip_intensity;
+        const float snow_f = g_core.desc.snow_frac;
+        const float wvx = g_core.desc.wind_vx;
+        const float wvy = g_core.desc.wind_vy;
+        const float wspd = cc_sqrtf(wvx * wvx + wvy * wvy);
+        const bool is_dust = (g_core.desc.weather_kind == 4U && wspd > 10.0f && precip <= 0.04f);
+
+        if ((precip > 0.04f || is_dust) && line_verts + 64U < kWasmMaxLineVerts) {
+            // Compute camera ground focus from view_proj row 2 so rain/snow fills both ortho & perspective views.
+            float fx = view_proj_16[2];
+            float fy = view_proj_16[6];
+            float fz = view_proj_16[10];
+            if (fz > 0.0f) { fx = -fx; fy = -fy; fz = -fz; }
+            const float flen = cc_sqrtf(fx * fx + fy * fy + fz * fz);
+            if (flen > 1e-5f) {
+                const float inv_fl = 1.0f / flen;
+                fx *= inv_fl; fy *= inv_fl; fz *= inv_fl;
+            } else {
+                fx = 0.0f; fy = 0.0f; fz = -1.0f;
+            }
+            const float ray_t = (fz < -0.05f && cam_z > sea_z)
+                ? cc_clampf((cam_z - sea_z) / (-fz), 80.0f, 3200.0f)
+                : 600.0f;
+            const float focus_x = cc_clampf(cam_x + fx * ray_t, 0.0f, g_core.desc.world_width);
+            const float focus_y = cc_clampf(cam_y + fy * ray_t, 0.0f, g_core.desc.world_height);
+
+            const float box_span = cc_clampf(ray_t * 0.72f, 240.0f, 1500.0f);
+            const float box_h = cc_clampf(g_core.desc.terrain_height_scale * 1.45f, 160.0f, 320.0f);
+            const float z_base = sea_z - 12.0f;
+            const float t_sec = static_cast<float>(now_ms * 0.001);
+
+            const float strength = is_dust ? cc_clampf((wspd - 10.0f) / 30.0f, 0.15f, 0.70f) : precip;
+            const uint32_t max_p = (quality_mode == kWasmQualityCrisp1x) ? 680U : 460U;
+            const uint32_t p_count = cc_minu(max_p, 80U + static_cast<uint32_t>(strength * static_cast<float>(max_p - 80U)));
+            const bool is_snow = (!is_dust && snow_f >= 0.45f);
+            const float fall_spd = is_dust ? 8.0f : (is_snow ? 34.0f : (165.0f + 75.0f * precip));
+            const float wind_drift_scale = is_dust ? 3.2f : (is_snow ? 1.8f : 1.4f);
+
+            const uint8_t alpha8 = static_cast<uint8_t>(cc_clampf(
+                (is_dust ? 95.0f : (is_snow ? 185.0f : 155.0f)) * (0.45f + 0.55f * strength),
+                48.0f, 225.0f
+            ));
+            const uint32_t col_head = is_dust
+                ? pack_rgba_u32(226U, 184U, 126U, alpha8)
+                : (is_snow ? pack_rgba_u32(240U, 248U, 255U, alpha8)
+                           : pack_rgba_u32(184U, 222U, 255U, alpha8));
+            const uint32_t col_tail = is_dust
+                ? pack_rgba_u32(204U, 162U, 108U, static_cast<uint8_t>(alpha8 / 3U))
+                : (is_snow ? pack_rgba_u32(214U, 232U, 248U, static_cast<uint8_t>(alpha8 / 2U))
+                           : pack_rgba_u32(148U, 192U, 236U, static_cast<uint8_t>(alpha8 / 3U)));
+
+            const float inv_span = 1.0f / box_span;
+            const float inv_h = 1.0f / box_h;
+            for (uint32_t p = 0U; p < p_count; ++p) {
+                const float rx = hash_seed(static_cast<int32_t>(p), 17, 0x5241494E);
+                const float ry = hash_seed(static_cast<int32_t>(p), 53, 0x534E4F57);
+                const float rz = hash_seed(static_cast<int32_t>(p), 97, 0x57494E44);
+
+                float ux = rx + (wvx * wind_drift_scale * t_sec) * inv_span;
+                float uy = ry + (wvy * wind_drift_scale * t_sec) * inv_span;
+                float uz = rz - (fall_spd * t_sec) * inv_h;
+                ux -= cc_floorf(ux);
+                uy -= cc_floorf(uy);
+                uz -= cc_floorf(uz);
+
+                const float px = focus_x + (ux - 0.5f) * box_span;
+                const float py = focus_y + (uy - 0.5f) * box_span;
+                const float pz = z_base + uz * box_h;
+                if (!in_frustum_sphere(fp, px, py, pz, 24.0f)) continue;
+
+                if (is_snow) {
+                    const float flut = cc_sinf(t_sec * 3.1f + static_cast<float>(p) * 1.7f) * 3.5f;
+                    const float sx = px + flut;
+                    const float sy = py + cc_cosf(t_sec * 2.4f + static_cast<float>(p) * 2.3f) * 3.5f;
+                    const float fl_r = 2.4f + 1.4f * rx;
+                    push_line_seg(line_verts, sx - fl_r, sy, pz, col_head, sx + fl_r, sy, pz, col_tail);
+                    push_line_seg(line_verts, sx, sy, pz - fl_r, col_head, sx, sy, pz + fl_r, col_tail);
+                } else if (is_dust) {
+                    const float streak_t = 0.28f;
+                    push_line_seg(
+                        line_verts,
+                        px, py, pz, col_head,
+                        px - wvx * streak_t, py - wvy * streak_t, pz + 1.5f, col_tail
+                    );
+                } else {
+                    const float streak_t = 0.085f + 0.045f * precip;
+                    push_line_seg(
+                        line_verts,
+                        px, py, pz, col_head,
+                        px - wvx * wind_drift_scale * streak_t * 0.65f,
+                        py - wvy * wind_drift_scale * streak_t * 0.65f,
+                        pz + fall_spd * streak_t,
+                        col_tail
+                    );
+                }
+            }
+        }
     }
 
     g_core.desc.line_vert_count = line_verts;

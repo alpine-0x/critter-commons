@@ -20,6 +20,53 @@ enum class BiomeType : uint8_t {
     Forest = 4,
     Desert = 5,
     Alpine = 6,
+    Swamp = 7,
+    Savanna = 8,
+    Tundra = 9,
+    Volcanic = 10,
+};
+
+inline constexpr uint32_t kBiomeTypeCount = 11U;
+inline constexpr uint32_t kMaxWeatherFronts = 3U;
+
+struct WeatherFront {
+    WeatherKind kind = WeatherKind::Clear;
+    uint8_t active = 0;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float rx = 900.0f;
+    float ry = 700.0f;
+    float angle = 0.0f;
+    float peak_intensity = 0.0f;
+    uint64_t start_tick = 0;
+    uint64_t duration_ticks = 1800;
+};
+
+struct LocalWeatherSample {
+    WeatherKind kind = WeatherKind::Clear;
+    float cloud_cover = 0.0f;      // [0, 1] sunlight & thermal attenuation
+    float precip = 0.0f;           // [0, 1] liquid rain or snow rate
+    float snow_frac = 0.0f;        // [0, 1] 1 = snow/frost, 0 = liquid rain
+    float fog = 0.0f;              // [0, 1] 3D Eye vision range attenuation
+    float drought = 0.0f;          // [0, 1] heatwave / desiccation boost
+    float temp_offset_c = 0.0f;    // Local front thermal anomaly (degC)
+    Vec2 wind{0.0f, 0.0f};         // World XY wind velocity (world units/sec)
+};
+
+struct WeatherState {
+    WeatherKind global_kind = WeatherKind::Clear;
+    float base_wind_vx = 6.0f;
+    float base_wind_vy = 2.0f;
+    float mean_cloud_cover = 0.10f;
+    float mean_precip = 0.0f;
+    float mean_fog = 0.0f;
+    float lightning_flash = 0.0f;  // [0, 1] decays smoothly after thunderbolts
+    uint64_t last_tick = 0;
+    uint64_t next_spawn_tick = 240;
+    uint32_t front_serial = 0;
+    std::array<WeatherFront, kMaxWeatherFronts> fronts{};
 };
 
 struct MatterSummary {
@@ -80,6 +127,8 @@ public:
     }
     [[nodiscard]] Topology topology() const noexcept { return config_.topology; }
     [[nodiscard]] MapPreset map_preset() const noexcept { return config_.map_preset; }
+    [[nodiscard]] BiomeTarget biome_target() const noexcept { return config_.biome_target; }
+    [[nodiscard]] const WeatherState& weather_state() const noexcept { return weather_; }
     [[nodiscard]] float base_sea_level_z() const noexcept { return config_.sea_level * config_.terrain_height_scale; }
     // Static mean sea level (MSL) datum separating permanent aquatic bathymetry from terrestrial biomes.
     [[nodiscard]] float sea_level_z() const noexcept { return base_sea_level_z(); }
@@ -127,11 +176,29 @@ public:
 
     [[nodiscard]] float sample_sunlight(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_temperature(float wx, float wy) const noexcept;
+    [[nodiscard]] float sample_geothermal(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_nutrient(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_plant(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_detritus(float wx, float wy) const noexcept;
     [[nodiscard]] Vec2 sample_flow(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_updraft(float wx, float wy) const noexcept;
+    [[nodiscard]] LocalWeatherSample sample_weather(float wx, float wy) const noexcept;
+    [[nodiscard]] Vec2 sample_wind(float wx, float wy, float wz = 0.0f) const noexcept;
+    [[nodiscard]] float sample_vision_weather_scale(float wx, float wy, float water_depth) const noexcept;
+    void trigger_lightning_flash(float intensity = 1.0f) noexcept;
+
+    [[nodiscard]] static LocalWeatherSample evaluate_weather_at(
+        const WeatherState& ws,
+        float wx,
+        float wy,
+        float world_w,
+        float world_h,
+        Topology topology,
+        float weather_intensity,
+        bool enable_weather,
+        WeatherMode weather_mode,
+        float local_temp_c = 18.0f,
+        bool cold_biome = false) noexcept;
     // Canopy (Forest/dense flora) & rock ledge/cliff shelter cover in [0, 1].
     [[nodiscard]] float sample_shelter(float wx, float wy) const noexcept;
     [[nodiscard]] float sample_pheromone(uint32_t channel, float wx, float wy) const noexcept;
@@ -194,6 +261,7 @@ public:
     [[nodiscard]] const std::vector<uint8_t>& biome() const noexcept { return biome_; }
     [[nodiscard]] const std::vector<float>& base_light() const noexcept { return base_light_; }
     [[nodiscard]] const std::vector<float>& base_temperature() const noexcept { return base_temperature_; }
+    [[nodiscard]] const std::vector<float>& geothermal() const noexcept { return geothermal_; }
     [[nodiscard]] const std::vector<float>& sunlight() const noexcept { return sunlight_; }
     [[nodiscard]] const std::vector<float>& temperature() const noexcept { return temperature_; }
     [[nodiscard]] const std::vector<float>& dissolved_nutrient() const noexcept { return dissolved_nutrient_; }
@@ -215,7 +283,12 @@ private:
     friend struct WorldPersistenceAccess;
     [[nodiscard]] float sample_bilinear(const std::vector<float>& field, float wx, float wy) const noexcept;
     void update_cycle(uint64_t tick) noexcept;
+    void init_weather() noexcept;
+    void step_weather(uint64_t tick) noexcept;
+    void step_weather_one_tick(uint64_t tick) noexcept;
+    void update_weather_summaries() noexcept;
     void generate_preset_heightfield(std::vector<float>& norm_h, ThreadPool* pool = nullptr);
+    void compute_geothermal_field(ThreadPool* pool = nullptr);
     void apply_hydraulic_erosion(std::vector<float>& norm_h);
     void apply_thermal_relaxation(std::vector<float>& norm_h);
     void recompute_normals_and_slopes(ThreadPool* pool = nullptr);
@@ -240,6 +313,7 @@ private:
     float inv_cell_h_ = 1.0f;
     uint32_t passable_cells_ = 0;
     CycleState cycle_{};
+    WeatherState weather_{};
 
     // Static / terrain layers
     std::vector<uint8_t> rock_;
@@ -253,6 +327,7 @@ private:
     std::vector<uint8_t> biome_;
     std::vector<float> base_light_;
     std::vector<float> base_temperature_;
+    std::vector<float> geothermal_;
     std::vector<float> flow_vx_;
     std::vector<float> flow_vy_;
 

@@ -540,6 +540,77 @@ void test_micro_fauna_and_flight_determinism_and_persistence() {
     }
 }
 
+void test_weather_hydration_desiccation_fog_and_thunder() {
+    auto make_dry_arena = [](cc::WeatherMode wm) {
+        cc::WorldConfig cfg{};
+        cfg.world_width = 512.0f;
+        cfg.world_height = 512.0f;
+        cfg.grid_width = 32;
+        cfg.grid_height = 32;
+        cfg.sea_level = 0.05f;
+        cfg.map_preset = cc::MapPreset::CanyonOasis;
+        cfg.biome_target = cc::BiomeTarget::Desert;
+        cfg.enable_weather = true;
+        cfg.weather_mode = wm;
+        cfg.weather_intensity = 1.5f;
+        cfg.initial_entities = 0;
+        cfg.max_entities = 32;
+        cfg.enable_micro_fauna = false;
+        cfg.erosion_droplets = 0;
+        cfg.rock_threshold = 2.0f;
+        cfg.desiccation_rate = 0.12f;
+        cfg.num_threads = 1;
+        cfg.determinism_mode = cc::DeterminismMode::StrictBitwise;
+        cfg.seed = 31415ULL;
+        return cfg;
+    };
+
+    // 1. Rain rehydrates a thirsty terrestrial creature, while Drought desiccates it faster than Clear.
+    auto run_hydration_probe = [&](cc::WeatherMode wm) {
+        cc::Simulation sim(make_dry_arena(wm));
+        cc::EntitySpawnDesc d{};
+        d.x = 256.0f;
+        d.y = 256.0f;
+        d.z = sim.fields().sample_height(256.0f, 256.0f) + 2.0f;
+        d.flags = static_cast<uint8_t>(cc::kEntityFlagAlive | cc::kEntityFlagManualControl);
+        d.use_blueprint = true;
+        d.blueprint = cc::make_archetype_genome(5U).blueprint; // QuadrupedGrazer
+        d.traits = cc::make_archetype_genome(5U).traits;
+        d.traits.aquatic_terrestrial = 0.35f; // Amphibian skin so desiccation is clearly visible
+        d.initial_energy_ratio = 0.85f;
+        const auto h = sim.spawn_entity(d);
+        const uint32_t idx = sim.entities().resolve_dense(h);
+        sim.entities_mut().hydration[idx] = 0.50f;
+        sim.step_n(60);
+        const uint32_t idx_after = sim.entities().resolve_dense(h);
+        CC_CHECK(idx_after != cc::EntityHandle::kInvalidSlot);
+        return sim.entities().hydration[idx_after];
+    };
+
+    const float hyd_rain = run_hydration_probe(cc::WeatherMode::PinnedRain);
+    const float hyd_clear = run_hydration_probe(cc::WeatherMode::PinnedClear);
+    const float hyd_drought = run_hydration_probe(cc::WeatherMode::PinnedDroughtHeatwave);
+    CC_CHECK(hyd_rain > 0.55f);
+    CC_CHECK(hyd_drought < hyd_clear);
+
+    // 2. PinnedThunderstorm emits deterministic thunder acoustics + lightning flash without violating matter conservation.
+    {
+        cc::Simulation storm_sim(make_dry_arena(cc::WeatherMode::PinnedThunderstorm));
+        const double m0 = storm_sim.compute_stats().total_matter;
+        bool saw_flash_or_thunder = false;
+        for (int t = 0; t < 240; ++t) {
+            storm_sim.step();
+            if (storm_sim.fields().weather_state().lightning_flash > 0.1f ||
+                storm_sim.acoustics().count() > 0U) {
+                saw_flash_or_thunder = true;
+            }
+        }
+        CC_CHECK(saw_flash_or_thunder);
+        const double m1 = storm_sim.compute_stats().total_matter;
+        CC_CHECK(std::abs(m1 - m0) / std::max(m0, 1.0) < 1e-6);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -551,5 +622,6 @@ int main() {
     CC_RUN_TEST(test_all_14_archetypes_valid_and_viable);
     CC_RUN_TEST(test_micro_fauna_ecology_and_matter_conservation);
     CC_RUN_TEST(test_micro_fauna_and_flight_determinism_and_persistence);
+    CC_RUN_TEST(test_weather_hydration_desiccation_fog_and_thunder);
     return cc_test::summary("test_flight_and_microfauna");
 }

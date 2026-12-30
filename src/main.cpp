@@ -53,7 +53,39 @@ const char* preset_name(cc::MapPreset preset) {
         case cc::MapPreset::VolcanicAtoll: return "volcanic_atoll";
         case cc::MapPreset::AlpineLakes: return "alpine_lakes";
         case cc::MapPreset::CanyonOasis: return "canyon_oasis";
-        default: return "archipelago";
+        case cc::MapPreset::Continent: return "continent";
+        default: return "continent";
+    }
+}
+
+const char* biome_target_name(cc::BiomeTarget b) {
+    switch (b) {
+        case cc::BiomeTarget::Diverse: return "diverse";
+        case cc::BiomeTarget::DeepSea: return "deep_sea";
+        case cc::BiomeTarget::ShallowsReef: return "shallows_reef";
+        case cc::BiomeTarget::BeachMarsh: return "beach_marsh";
+        case cc::BiomeTarget::Meadow: return "meadow";
+        case cc::BiomeTarget::Forest: return "forest";
+        case cc::BiomeTarget::Desert: return "desert";
+        case cc::BiomeTarget::Alpine: return "alpine";
+        case cc::BiomeTarget::Swamp: return "swamp";
+        case cc::BiomeTarget::Savanna: return "savanna";
+        case cc::BiomeTarget::Tundra: return "tundra";
+        case cc::BiomeTarget::Volcanic: return "volcanic";
+        default: return "diverse";
+    }
+}
+
+const char* weather_mode_name(cc::WeatherMode m) {
+    switch (m) {
+        case cc::WeatherMode::Dynamic: return "dynamic";
+        case cc::WeatherMode::PinnedClear: return "clear";
+        case cc::WeatherMode::PinnedOvercastFog: return "fog";
+        case cc::WeatherMode::PinnedRain: return "rain";
+        case cc::WeatherMode::PinnedThunderstorm: return "storm";
+        case cc::WeatherMode::PinnedDroughtHeatwave: return "drought";
+        case cc::WeatherMode::PinnedSnowStorm: return "snow";
+        default: return "dynamic";
     }
 }
 
@@ -67,6 +99,34 @@ bool parse_preset(const std::string& s, cc::MapPreset& out) {
     if (s == "volcanic_atoll") { out = cc::MapPreset::VolcanicAtoll; return true; }
     if (s == "alpine_lakes") { out = cc::MapPreset::AlpineLakes; return true; }
     if (s == "canyon_oasis") { out = cc::MapPreset::CanyonOasis; return true; }
+    if (s == "continent") { out = cc::MapPreset::Continent; return true; }
+    return false;
+}
+
+bool parse_biome_target(const std::string& s, cc::BiomeTarget& out) {
+    if (s == "diverse" || s == "auto") { out = cc::BiomeTarget::Diverse; return true; }
+    if (s == "deep_sea") { out = cc::BiomeTarget::DeepSea; return true; }
+    if (s == "shallows_reef" || s == "reef") { out = cc::BiomeTarget::ShallowsReef; return true; }
+    if (s == "beach_marsh" || s == "marsh") { out = cc::BiomeTarget::BeachMarsh; return true; }
+    if (s == "meadow") { out = cc::BiomeTarget::Meadow; return true; }
+    if (s == "forest") { out = cc::BiomeTarget::Forest; return true; }
+    if (s == "desert") { out = cc::BiomeTarget::Desert; return true; }
+    if (s == "alpine") { out = cc::BiomeTarget::Alpine; return true; }
+    if (s == "swamp") { out = cc::BiomeTarget::Swamp; return true; }
+    if (s == "savanna") { out = cc::BiomeTarget::Savanna; return true; }
+    if (s == "tundra") { out = cc::BiomeTarget::Tundra; return true; }
+    if (s == "volcanic") { out = cc::BiomeTarget::Volcanic; return true; }
+    return false;
+}
+
+bool parse_weather_mode(const std::string& s, cc::WeatherMode& out) {
+    if (s == "dynamic") { out = cc::WeatherMode::Dynamic; return true; }
+    if (s == "clear") { out = cc::WeatherMode::PinnedClear; return true; }
+    if (s == "fog" || s == "overcast") { out = cc::WeatherMode::PinnedOvercastFog; return true; }
+    if (s == "rain") { out = cc::WeatherMode::PinnedRain; return true; }
+    if (s == "storm" || s == "thunderstorm") { out = cc::WeatherMode::PinnedThunderstorm; return true; }
+    if (s == "drought" || s == "heatwave") { out = cc::WeatherMode::PinnedDroughtHeatwave; return true; }
+    if (s == "snow" || s == "blizzard") { out = cc::WeatherMode::PinnedSnowStorm; return true; }
     return false;
 }
 
@@ -88,16 +148,20 @@ void print_usage(const char* prog) {
         << "  --paused                    Start interactive server paused\n\n"
         << "Simulation & Headless Options:\n"
         << "  --ticks <N>                 Number of simulation ticks to run in headless mode (default: 500)\n"
-        << "  --entities <N>              Initial entity count (default: 800)\n"
-        << "  --max-entities <N>          Pre-allocated pool capacity (default: max(16384, entities))\n"
+        << "  --entities <N>              Initial entity count (default: 2000)\n"
+        << "  --max-entities <N>          Pre-allocated pool capacity (default: max(65536, entities))\n"
         << "  --threads <N>               Worker thread count, 0 = auto (default: 0)\n"
         << "  --seed <U64>                Deterministic RNG seed (default: 42)\n"
-        << "  --world-size <F>            Square world width & height (default: 2048)\n"
-        << "  --grid-size <N>             Environmental field grid width & height (default: 128)\n"
+        << "  --world-size <F>            Square world width & height (default: 4096)\n"
+        << "  --grid-size <N>             Environmental field grid width & height (default: 256)\n"
         << "  --cell-size <F>             Spatial hash target cell size (default: 32)\n"
         << "  --topology <mode>           'bounded' (default) or 'toroidal'\n"
-        << "  --preset <name>             Map preset: archipelago (default), river_delta, volcanic_atoll,\n"
-        << "                              alpine_lakes, canyon_oasis\n"
+        << "  --preset <name>             Map preset: continent (default), archipelago, river_delta,\n"
+        << "                              volcanic_atoll, alpine_lakes, canyon_oasis\n"
+        << "  --biome <name>              Procedural biome target: diverse (default), deep_sea, shallows_reef,\n"
+        << "                              beach_marsh, meadow, forest, desert, alpine, swamp, savanna, tundra, volcanic\n"
+        << "  --weather <mode>            Weather mode: dynamic (default), off, clear, fog, rain, storm, drought, snow\n"
+        << "  --weather-intensity <F>     Global weather vigor multiplier in [0, 3] (default: 1.0)\n"
         << "  --origin <mode>             Start origin: 'multi' (default) or 'aquatic'\n"
         << "  --abiogenesis-floor <N>     Soft abiogenesis population floor (default: 0 = disabled)\n"
         << "  --save-world <path>         Save final world snapshot to .ccworld file (v3)\n"
@@ -110,8 +174,8 @@ void print_usage(const char* prog) {
         << "  --no-sim-lod                Disable Tier-2 adaptive 30Hz cruise / dormant simulation LOD\n"
         << "  --perception-stride <N>     Staggered perception stride ticks (default: 4 = 15Hz)\n"
         << "  --field-stride <N>          FieldGrid step interval ticks (default: 4 = 15Hz)\n"
-        << "  --micro-fauna <N>           Initial micro-fauna count (default: 900)\n"
-        << "  --max-micro-fauna <N>       Pre-allocated MicroFaunaPool capacity (default: max(2048, micro-fauna))\n"
+        << "  --micro-fauna <N>           Initial micro-fauna count (default: 2400)\n"
+        << "  --max-micro-fauna <N>       Pre-allocated MicroFaunaPool capacity (default: max(6144, micro-fauna))\n"
         << "  --verify-determinism        Compare 1-thread vs --threads final state hashes (implies --deterministic)\n"
         << "  --benchmark                 Run multi-core thread scaling benchmark\n"
         << "  -h, --help                  Show this help message\n";
@@ -235,6 +299,8 @@ int run_benchmark(const CliOptions& opts) {
               << "World: " << opts.config.world_width << "x" << opts.config.world_height
               << " (" << (opts.config.topology == cc::Topology::Toroidal ? "toroidal" : "bounded")
               << ", preset=" << preset_name(opts.config.map_preset)
+              << ", biome=" << biome_target_name(opts.config.biome_target)
+              << ", weather=" << (opts.config.enable_weather ? weather_mode_name(opts.config.weather_mode) : "off")
               << ", origin=" << origin_name(opts.config.start_origin) << ")"
               << ", FieldGrid: " << opts.config.grid_width << "x" << opts.config.grid_height
               << ", Entities: " << opts.config.initial_entities
@@ -434,7 +500,31 @@ int main(int argc, char** argv) {
         } else if (arg == "--preset") {
             const char* v = need_val("--preset");
             if (!v || !parse_preset(v, opts.config.map_preset)) {
-                std::cerr << "Invalid --preset value (expected archipelago|river_delta|volcanic_atoll|alpine_lakes|canyon_oasis)\n";
+                std::cerr << "Invalid --preset value (expected continent|archipelago|river_delta|volcanic_atoll|alpine_lakes|canyon_oasis)\n";
+                return 2;
+            }
+        } else if (arg == "--biome") {
+            const char* v = need_val("--biome");
+            if (!v || !parse_biome_target(v, opts.config.biome_target)) {
+                std::cerr << "Invalid --biome value (expected diverse|deep_sea|shallows_reef|beach_marsh|meadow|forest|desert|alpine|swamp|savanna|tundra|volcanic)\n";
+                return 2;
+            }
+        } else if (arg == "--weather") {
+            const char* v = need_val("--weather");
+            if (!v) return 2;
+            const std::string ws(v);
+            if (ws == "off" || ws == "none" || ws == "disabled") {
+                opts.config.enable_weather = false;
+            } else if (parse_weather_mode(ws, opts.config.weather_mode)) {
+                opts.config.enable_weather = true;
+            } else {
+                std::cerr << "Invalid --weather value (expected dynamic|off|clear|fog|rain|storm|drought|snow)\n";
+                return 2;
+            }
+        } else if (arg == "--weather-intensity") {
+            const char* v = need_val("--weather-intensity");
+            if (!v || !parse_f32(v, opts.config.weather_intensity)) {
+                std::cerr << "Invalid --weather-intensity value\n";
                 return 2;
             }
         } else if (arg == "--origin") {
@@ -518,7 +608,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.serve && !entities_explicit) {
-        opts.config.initial_entities = 800;
+        opts.config.initial_entities = 2000;
     }
 
     if (!opts.max_entities_explicit) {

@@ -16,6 +16,7 @@ cc::WorldConfig make_open_calm_config() {
     cfg.grid_height = 32;
     cfg.spatial_cell_size = 32.0f;
     cfg.topology = cc::Topology::Toroidal;
+    cfg.map_preset = cc::MapPreset::Archipelago;
     cfg.seed = 12345ULL;
     cfg.num_threads = 2;
     cfg.max_entities = 256;

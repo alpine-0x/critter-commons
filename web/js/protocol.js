@@ -32,6 +32,7 @@ export const FIELD_LAYER = {
 
 export const BIOME_NAMES = [
   'Deep Sea', 'Shallows Reef', 'Beach / Marsh', 'Meadow', 'Forest', 'Desert', 'Alpine',
+  'Swamp', 'Savanna', 'Tundra', 'Volcanic',
 ];
 
 export const MAP_PRESETS = [
@@ -40,6 +41,36 @@ export const MAP_PRESETS = [
   { id: 2, key: 'volcanic_atoll', label: 'Volcanic Atoll' },
   { id: 3, key: 'alpine_lakes', label: 'Alpine Lakes' },
   { id: 4, key: 'canyon_oasis', label: 'Canyon Oasis' },
+  { id: 5, key: 'continent', label: 'Continent' },
+];
+
+export const BIOME_TARGETS = [
+  { id: 0, key: 'diverse', label: 'Diverse (All Biomes)' },
+  { id: 1, key: 'deep_sea', label: 'Deep Sea' },
+  { id: 2, key: 'shallows_reef', label: 'Shallows Reef' },
+  { id: 3, key: 'beach_marsh', label: 'Beach / Marsh' },
+  { id: 4, key: 'meadow', label: 'Meadow' },
+  { id: 5, key: 'forest', label: 'Forest' },
+  { id: 6, key: 'desert', label: 'Desert' },
+  { id: 7, key: 'alpine', label: 'Alpine' },
+  { id: 8, key: 'swamp', label: 'Swamp' },
+  { id: 9, key: 'savanna', label: 'Savanna' },
+  { id: 10, key: 'tundra', label: 'Tundra' },
+  { id: 11, key: 'volcanic', label: 'Volcanic' },
+];
+
+export const WEATHER_NAMES = [
+  'Clear', 'Overcast / Fog', 'Rain', 'Thunderstorm', 'Heatwave', 'Blizzard',
+];
+
+export const WEATHER_MODES = [
+  { id: 0, key: 'dynamic', label: 'Dynamic Fronts' },
+  { id: 1, key: 'clear', label: 'Clear Skies' },
+  { id: 2, key: 'fog', label: 'Overcast / Fog' },
+  { id: 3, key: 'rain', label: 'Rain' },
+  { id: 4, key: 'storm', label: 'Thunderstorm' },
+  { id: 5, key: 'drought', label: 'Heatwave / Drought' },
+  { id: 6, key: 'snow', label: 'Snow / Blizzard' },
 ];
 
 export const START_ORIGINS = [
@@ -117,6 +148,10 @@ function parseWorldInitConfig(dv) {
   const terrainHeightScale = dv.getFloat32(36, true);
   const mapPreset = dv.getUint8(40);
   const startOrigin = dv.getUint8(41);
+  const biomeTarget = dv.getUint8(42);
+  const weatherModeFlags = dv.getUint8(43);
+  const enableWeather = (weatherModeFlags & 0x80) !== 0;
+  const weatherMode = weatherModeFlags & 0x7F;
   const eyeVisionRange = dv.getFloat32(44, true);
   const eyeHalfFov = dv.getFloat32(48, true);
   const baseTemperature = dv.getFloat32(52, true);
@@ -131,6 +166,7 @@ function parseWorldInitConfig(dv) {
   const dayLengthTicks = dv.getUint32(88, true);
   const seasonLengthTicks = dv.getUint32(92, true);
   const maxFlow = dv.getFloat32(96, true);
+  const weatherIntensity = dv.getFloat32(100, true);
 
   return {
     worldEpoch,
@@ -148,6 +184,10 @@ function parseWorldInitConfig(dv) {
     seaZ: seaLevel * terrainHeightScale,
     mapPreset,
     startOrigin,
+    biomeTarget,
+    enableWeather,
+    weatherMode,
+    weatherIntensity: Number.isFinite(weatherIntensity) ? weatherIntensity : 1.0,
     eyeVisionRange,
     eyeHalfFov,
     baseTemperature,
@@ -197,6 +237,20 @@ export class WorldClientState {
       aliveCount: 0,
       seaZ: 0,
       terrainDirty: false,
+      weatherKind: 0,
+      weatherMode: 0,
+      enableWeather: true,
+      cloudCover: 0.08,
+      precipIntensity: 0.0,
+      snowFrac: 0.0,
+      fogDensity: 0.0,
+      lightningFlash: 0.0,
+      windVx: 0.0,
+      windVy: 0.0,
+      frontX: 0.0,
+      frontY: 0.0,
+      frontRadius: 0.0,
+      frontKind: 255,
     };
     this._poseTmp = [0, 0, 0, 0, 0, 0, 0];
 
@@ -237,6 +291,21 @@ export class WorldClientState {
     this.frameMeta.aliveCount = desc.aliveCount;
     this.frameMeta.seaZ = desc.seaLevelZ;
     this.frameMeta.terrainDirty = (simFlags & 8) !== 0;
+    this.frameMeta.weatherKind = desc.weatherKind || 0;
+    const wmFlags = desc.weatherModeFlags >>> 0;
+    this.frameMeta.enableWeather = (wmFlags & 0x80) !== 0;
+    this.frameMeta.weatherMode = wmFlags & 0x7F;
+    this.frameMeta.cloudCover = desc.cloudCover || 0;
+    this.frameMeta.precipIntensity = desc.precipIntensity || 0;
+    this.frameMeta.snowFrac = desc.snowFrac || 0;
+    this.frameMeta.fogDensity = desc.fogDensity || 0;
+    this.frameMeta.lightningFlash = desc.lightningFlash || 0;
+    this.frameMeta.windVx = desc.windVx || 0;
+    this.frameMeta.windVy = desc.windVy || 0;
+    this.frameMeta.frontX = desc.frontX || 0;
+    this.frameMeta.frontY = desc.frontY || 0;
+    this.frameMeta.frontRadius = desc.frontRadius || 0;
+    this.frameMeta.frontKind = desc.frontKind !== undefined ? desc.frontKind : 255;
 
     this.fields.width = desc.gridWidth;
     this.fields.height = desc.gridHeight;
@@ -257,6 +326,9 @@ export class WorldClientState {
       this.world.topology = desc.topology;
       this.world.mapPreset = desc.mapPreset;
       this.world.startOrigin = desc.startOrigin;
+      this.world.biomeTarget = desc.biomeTarget;
+      this.world.enableWeather = this.frameMeta.enableWeather;
+      this.world.weatherMode = this.frameMeta.weatherMode;
     }
   }
 

@@ -46,7 +46,7 @@ constexpr float kWireCpgAmpMax = 1.25f;
 
 // Exact v4 wire header & record sizes (bytes).
 constexpr uint32_t kWireWorldInitHdrBytes = 104U;
-constexpr uint32_t kWireFrameDeltaHdrBytes = 48U;
+constexpr uint32_t kWireFrameDeltaHdrBytes = 76U;
 constexpr uint32_t kWireStructEntHdrBytes = 32U;
 constexpr uint32_t kWireSegBytes = 24U;
 constexpr uint32_t kWireNearKinBytes = 40U;

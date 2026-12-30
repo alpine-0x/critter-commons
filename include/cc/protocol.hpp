@@ -152,9 +152,14 @@ struct FrameSnapshot {
     float day_phase = 0.0f;
     float season_phase = 0.0f;
     float sea_level_z = 0.0f;
-    float world_width = 2048.0f;
-    float world_height = 2048.0f;
+    float world_width = 4096.0f;
+    float world_height = 4096.0f;
     float max_z_wire = 320.0f;
+    float base_temperature = 20.0f;
+    bool enable_weather = true;
+    WeatherMode weather_mode = WeatherMode::Dynamic;
+    float weather_intensity = 1.0f;
+    WeatherState weather{};
     Topology topology = Topology::Bounded;
     uint32_t slot_capacity = 0;
 

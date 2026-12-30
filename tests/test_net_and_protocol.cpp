@@ -274,6 +274,9 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK_NEAR(read_f32(init.data() + 36), 180.0f, 1e-4f);
     CC_CHECK_EQ(init[40], static_cast<uint8_t>(cc::MapPreset::VolcanicAtoll));
     CC_CHECK_EQ(init[41], static_cast<uint8_t>(cc::StartOrigin::MultiHabitat));
+    CC_CHECK_EQ(init[42], static_cast<uint8_t>(cfg.biome_target));
+    CC_CHECK_EQ(init[43], static_cast<uint8_t>(static_cast<uint8_t>(cfg.weather_mode) | (cfg.enable_weather ? 0x80U : 0U)));
+    CC_CHECK_NEAR(read_f32(init.data() + 100), cfg.weather_intensity, 1e-5f);
 
     // Verify uint16 heightfield accuracy against FieldGrid::elevation()
     const float h_decoded_0 = (static_cast<float>(read_le16(init.data() + 104)) / 65535.0f) * 180.0f;
@@ -331,10 +334,10 @@ void test_binary_delta_protocol_and_trophic_stats() {
     // Encoding identical snapshot again => 0 removed, 0 struct, 0 kin, 0 macro updates!
     const auto empty_delta = enc.encode_delta(snap0);
     CC_CHECK((empty_delta[2] & cc::kFrameFlagKeyframe) == 0U);
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 48), 0U); // removed_count
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 52), 0U); // struct_count
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 56), 0U); // kin_count
-    CC_CHECK_EQ(read_le32(empty_delta.data() + 60), 0U); // macro_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + cc::kWireFrameDeltaHdrBytes + 0U), 0U);  // removed_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + cc::kWireFrameDeltaHdrBytes + 4U), 0U);  // struct_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + cc::kWireFrameDeltaHdrBytes + 8U), 0U);  // kin_count
+    CC_CHECK_EQ(read_le32(empty_delta.data() + cc::kWireFrameDeltaHdrBytes + 12U), 0U); // macro_count
     CC_CHECK(empty_delta.size() < kf.size() / 4U);
 
     // Kill one entity, step once, verify removed_count >= 1 with victim's slot
@@ -344,11 +347,11 @@ void test_binary_delta_protocol_and_trophic_stats() {
     sim.step();
     const auto snap1 = cc::capture_frame_snapshot(sim, 3, false, false, 10, 60.0f, false);
     const auto d1 = enc.encode_delta(snap1);
-    const uint32_t rem_cnt = read_le32(d1.data() + 48);
+    const uint32_t rem_cnt = read_le32(d1.data() + cc::kWireFrameDeltaHdrBytes);
     CC_CHECK(rem_cnt >= 1U);
     bool found_victim = false;
     for (uint32_t i = 0; i < rem_cnt; ++i) {
-        if (read_le32(d1.data() + 52 + i * 4) == victim_slot) {
+        if (read_le32(d1.data() + cc::kWireFrameDeltaHdrBytes + 4U + i * 4U) == victim_slot) {
             found_victim = true;
         }
     }
@@ -722,7 +725,7 @@ void test_milestone_c_world_objects_tides_and_protocol() {
     CC_CHECK_NEAR(read_f32(pkt.data() + 44), snap.sea_level_z, 1e-4f);
 
     // Parse full FrameDelta through Section H and verify all 3 WorldObjects encoded cleanly
-    size_t off = 48;
+    size_t off = cc::kWireFrameDeltaHdrBytes;
     const uint32_t rem = read_le32(pkt.data() + off); off += 4 + rem * 4U;
     const uint32_t st_cnt = read_le32(pkt.data() + off); off += 4;
     for (uint32_t i = 0; i < st_cnt; ++i) {

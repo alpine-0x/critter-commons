@@ -22,6 +22,41 @@ enum class MapPreset : uint8_t {
     VolcanicAtoll = 2,
     AlpineLakes = 3,
     CanyonOasis = 4,
+    Continent = 5,
+};
+
+enum class BiomeTarget : uint8_t {
+    Diverse = 0,
+    DeepSea = 1,
+    ShallowsReef = 2,
+    BeachMarsh = 3,
+    Meadow = 4,
+    Forest = 5,
+    Desert = 6,
+    Alpine = 7,
+    Swamp = 8,
+    Savanna = 9,
+    Tundra = 10,
+    Volcanic = 11,
+};
+
+enum class WeatherKind : uint8_t {
+    Clear = 0,
+    OvercastFog = 1,
+    Rain = 2,
+    Thunderstorm = 3,
+    DroughtHeatwave = 4,
+    SnowStorm = 5,
+};
+
+enum class WeatherMode : uint8_t {
+    Dynamic = 0,
+    PinnedClear = 1,
+    PinnedOvercastFog = 2,
+    PinnedRain = 3,
+    PinnedThunderstorm = 4,
+    PinnedDroughtHeatwave = 5,
+    PinnedSnowStorm = 6,
 };
 
 enum class StartOrigin : uint8_t {

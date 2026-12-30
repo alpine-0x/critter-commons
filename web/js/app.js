@@ -2,7 +2,16 @@
 import { EcologyCharts } from './charts.js';
 import { CreatureInspector } from './inspector.js';
 import { lerp } from './math3d.js';
-import { FIELD_LAYER, MAP_PRESETS, START_ORIGINS, SimConnection, WorldClientState } from './protocol.js';
+import {
+  BIOME_TARGETS,
+  FIELD_LAYER,
+  MAP_PRESETS,
+  START_ORIGINS,
+  WEATHER_MODES,
+  WEATHER_NAMES,
+  SimConnection,
+  WorldClientState,
+} from './protocol.js';
 import { WorldRenderer } from './renderer.js';
 import { wasmCore } from './wasm_bridge.js';
 
@@ -139,6 +148,14 @@ function syncClimateSlidersFromWorld(w) {
   setKnob('k-flow', 'kv-flow', w.currentStrength, (v) => v.toFixed(0));
   setKnob('k-mut', 'kv-mut', w.mutationRateScale, (v) => v.toFixed(1));
   setKnob('k-abio', 'kv-abio', w.abiogenesisFloor, (v) => String(Math.round(v)));
+  setKnob('k-weather-inten', 'kv-weather-inten', w.weatherIntensity !== undefined ? w.weatherIntensity : 1.0, (v) => v.toFixed(1));
+  const kWeatherEnable = document.getElementById('k-weather-enable');
+  if (kWeatherEnable) kWeatherEnable.checked = w.enableWeather !== false;
+  const selWeatherMode = document.getElementById('k-weather-mode');
+  if (selWeatherMode) {
+    const wmMeta = WEATHER_MODES[w.weatherMode || 0] || WEATHER_MODES[0];
+    selWeatherMode.value = wmMeta.key;
+  }
   document.getElementById('k-ecology').checked = w.enableEcology;
   document.getElementById('k-repro').checked = w.enableReproduction;
   const kSocial = document.getElementById('k-social');
@@ -149,17 +166,22 @@ function syncClimateSlidersFromWorld(w) {
   document.getElementById('nw-grid').value = String(w.gridWidth);
   document.getElementById('nw-topo').value = w.topology === 1 ? 'bounded' : 'toroidal';
 
-  const presetMeta = MAP_PRESETS[w.mapPreset] || MAP_PRESETS[0];
+  const presetMeta = MAP_PRESETS[w.mapPreset] || MAP_PRESETS[5] || MAP_PRESETS[0];
+  const biomeMeta = BIOME_TARGETS[w.biomeTarget || 0] || BIOME_TARGETS[0];
   const originMeta = START_ORIGINS[w.startOrigin] || START_ORIGINS[0];
   const selPreset = document.getElementById('nw-preset');
   if (selPreset) selPreset.value = presetMeta.key;
+  const selBiome = document.getElementById('nw-biome');
+  if (selBiome) selBiome.value = biomeMeta.key;
   const selOrigin = document.getElementById('nw-origin');
   if (selOrigin) selOrigin.value = originMeta.key;
 
   const badge = document.getElementById('topo-badge');
   if (badge) {
-    badge.textContent = presetMeta.label.toUpperCase();
-    badge.title = `${presetMeta.label} • ${originMeta.label} • ${w.topology === 1 ? 'Bounded' : 'Toroidal'}`;
+    badge.textContent = (biomeMeta.id > 0)
+      ? `${presetMeta.label.toUpperCase()} • ${biomeMeta.label.toUpperCase()}`
+      : presetMeta.label.toUpperCase();
+    badge.title = `${presetMeta.label} • ${biomeMeta.label} • ${originMeta.label} • ${w.topology === 1 ? 'Bounded' : 'Toroidal'}`;
   }
 }
 
@@ -188,7 +210,16 @@ function updateTopbarMeta(meta) {
   const dayStr = meta.dayPhase < 0.5 ? 'Day' : 'Night';
   const seasonIdx = Math.floor(((meta.seasonPhase % 1) + 1) % 1 * 4);
   const seasonStr = ['Spring', 'Summer', 'Autumn', 'Winter'][seasonIdx] || 'Spring';
-  document.getElementById('hud-cycle').textContent = `${dayStr} • ${seasonStr} (${Math.round(meta.sunlight * 100)}%)`;
+  const weatherStr = meta.enableWeather === false
+    ? 'Calm'
+    : (WEATHER_NAMES[meta.weatherKind || 0] || 'Clear');
+  const windSpd = Math.round(Math.hypot(meta.windVx || 0, meta.windVy || 0));
+  const cycleEl = document.getElementById('hud-cycle');
+  cycleEl.textContent = `${dayStr} • ${seasonStr} • ${weatherStr}`;
+  const cyclePill = document.getElementById('hud-cycle-pill');
+  if (cyclePill) {
+    cyclePill.title = `Sunlight ${Math.round(meta.sunlight * 100)}% • Weather: ${weatherStr} • Wind ${windSpd} u/s • Cloud ${Math.round((meta.cloudCover || 0) * 100)}%`;
+  }
 }
 
 const charts = new EcologyCharts((speciesId) => {
@@ -517,6 +548,9 @@ function sendClimateKnobs() {
       enable_ecology: document.getElementById('k-ecology').checked,
       enable_reproduction: document.getElementById('k-repro').checked,
       enable_social: document.getElementById('k-social').checked,
+      enable_weather: document.getElementById('k-weather-enable') ? document.getElementById('k-weather-enable').checked : true,
+      weather_mode: document.getElementById('k-weather-mode') ? document.getElementById('k-weather-mode').value : 'dynamic',
+      weather_intensity: document.getElementById('k-weather-inten') ? parseFloat(document.getElementById('k-weather-inten').value) : 1.0,
     });
   }, 60);
 }
@@ -529,9 +563,11 @@ const knobPairs = [
   ['k-flow', 'kv-flow', (v) => parseFloat(v).toFixed(0)],
   ['k-mut', 'kv-mut', (v) => parseFloat(v).toFixed(1)],
   ['k-abio', 'kv-abio', (v) => String(parseInt(v, 10))],
+  ['k-weather-inten', 'kv-weather-inten', (v) => parseFloat(v).toFixed(1)],
 ];
 for (const [id, vid, fmt] of knobPairs) {
   const el = document.getElementById(id);
+  if (!el) continue;
   el.addEventListener('input', () => {
     document.getElementById(vid).textContent = fmt(el.value);
     sendClimateKnobs();
@@ -540,6 +576,12 @@ for (const [id, vid, fmt] of knobPairs) {
 document.getElementById('k-ecology').addEventListener('change', sendClimateKnobs);
 document.getElementById('k-repro').addEventListener('change', sendClimateKnobs);
 document.getElementById('k-social').addEventListener('change', sendClimateKnobs);
+if (document.getElementById('k-weather-enable')) {
+  document.getElementById('k-weather-enable').addEventListener('change', sendClimateKnobs);
+}
+if (document.getElementById('k-weather-mode')) {
+  document.getElementById('k-weather-mode').addEventListener('change', sendClimateKnobs);
+}
 
 document.getElementById('btn-cull-50').addEventListener('click', () => {
   conn.send({ cmd: 'cull_fraction', fraction: 0.5 });
@@ -550,19 +592,27 @@ document.getElementById('btn-reset-world').addEventListener('click', () => {
   const rawEnt = parseInt(document.getElementById('nw-entities').value, 10);
   const rawSize = parseFloat(document.getElementById('nw-size').value);
   const rawGrid = parseInt(document.getElementById('nw-grid').value, 10);
-  const preset = document.getElementById('nw-preset').value || 'archipelago';
+  const preset = document.getElementById('nw-preset').value || 'continent';
+  const biomeTarget = document.getElementById('nw-biome') ? (document.getElementById('nw-biome').value || 'diverse') : 'diverse';
   const origin = document.getElementById('nw-origin').value || 'multi';
+  const weatherMode = document.getElementById('k-weather-mode') ? document.getElementById('k-weather-mode').value : 'dynamic';
+  const enableWeather = document.getElementById('k-weather-enable') ? document.getElementById('k-weather-enable').checked : true;
+  const weatherIntensity = document.getElementById('k-weather-inten') ? parseFloat(document.getElementById('k-weather-inten').value) : 1.0;
   conn.send({
     cmd: 'reset_world',
     seed: Number.isFinite(rawSeed) && rawSeed >= 0 ? rawSeed : 42,
-    initial_entities: Number.isFinite(rawEnt) && rawEnt >= 0 ? rawEnt : 800,
-    world_size: Number.isFinite(rawSize) && rawSize >= 256 ? rawSize : 2048,
-    grid_size: Number.isFinite(rawGrid) && rawGrid >= 16 ? rawGrid : 128,
+    initial_entities: Number.isFinite(rawEnt) && rawEnt >= 0 ? rawEnt : 2000,
+    world_size: Number.isFinite(rawSize) && rawSize >= 256 ? rawSize : 4096,
+    grid_size: Number.isFinite(rawGrid) && rawGrid >= 16 ? rawGrid : 256,
     topology: document.getElementById('nw-topo').value || 'bounded',
     preset,
+    biome_target: biomeTarget,
     origin,
+    weather_mode: weatherMode,
+    enable_weather: enableWeather,
+    weather_intensity: Number.isFinite(weatherIntensity) ? weatherIntensity : 1.0,
   });
-  showToast(`Generating ${preset.replace('_', ' ')} (${origin})...`);
+  showToast(`Generating ${preset.replace('_', ' ')} (${biomeTarget.replace('_', ' ')})...`);
 });
 
 // --- 3D Viewport Pointer / Orbit / Pan / Touch / Wheel Interaction ---
