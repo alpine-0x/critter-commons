@@ -138,8 +138,10 @@ void MicroFaunaPool::seed_initial(const FieldGrid& fields, const WorldConfig& co
                 }
                 const float alt = rng.uniform_f32(4.0f, 26.0f);
                 const float pz = std::max(terr_z, sea_z) + alt;
-                if (spawn(g, px, py, pz, rng.uniform_f32(-kPi, kPi), kInitialBiomass,
-                          rng.uniform_f32(0.70f, 1.15f), rng.uniform_f32(-kPi, kPi))) {
+                const float heading = rng.uniform_f32(-kPi, kPi);
+                const float size = rng.uniform_f32(0.70f, 1.15f);
+                const float phase = rng.uniform_f32(-kPi, kPi);
+                if (spawn(g, px, py, pz, heading, kInitialBiomass, size, phase)) {
                     ++spawned;
                 }
             } else if (g == MicroGuild::GroundBeetle) {
@@ -147,8 +149,10 @@ void MicroFaunaPool::seed_initial(const FieldGrid& fields, const WorldConfig& co
                     continue;
                 }
                 const float pz = terr_z + 0.6f;
-                if (spawn(g, px, py, pz, rng.uniform_f32(-kPi, kPi), kInitialBiomass,
-                          rng.uniform_f32(0.70f, 1.15f), rng.uniform_f32(-kPi, kPi))) {
+                const float heading = rng.uniform_f32(-kPi, kPi);
+                const float size = rng.uniform_f32(0.70f, 1.15f);
+                const float phase = rng.uniform_f32(-kPi, kPi);
+                if (spawn(g, px, py, pz, heading, kInitialBiomass, size, phase)) {
                     ++spawned;
                 }
             } else {
@@ -158,8 +162,10 @@ void MicroFaunaPool::seed_initial(const FieldGrid& fields, const WorldConfig& co
                 const float z_lo = terr_z + 1.0f;
                 const float z_hi = std::max(z_lo + 0.5f, sea_z - 1.2f);
                 const float pz = rng.uniform_f32(z_lo, z_hi);
-                if (spawn(g, px, py, pz, rng.uniform_f32(-kPi, kPi), kInitialBiomass,
-                          rng.uniform_f32(0.70f, 1.15f), rng.uniform_f32(-kPi, kPi))) {
+                const float heading = rng.uniform_f32(-kPi, kPi);
+                const float size = rng.uniform_f32(0.70f, 1.15f);
+                const float phase = rng.uniform_f32(-kPi, kPi);
+                if (spawn(g, px, py, pz, heading, kInitialBiomass, size, phase)) {
                     ++spawned;
                 }
             }
