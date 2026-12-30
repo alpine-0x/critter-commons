@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Static cross-file invariant checker for Critter Commons 3D.
 
-Verifies mechanical invariants that frequently drift across C++, CMake, and WebGL2 JS:
-  1. All web/ assets are listed in CMakeLists.txt (CC_WEB_ASSETS) and vice versa.
+Verifies mechanical invariants that frequently drift across C++, CMake, WASM, and WebGL2 JS:
+  1. All web/ assets are listed in CMakeLists.txt (CC_WEB_ASSETS) and vice versa (and no .wasm under web/).
   2. All tests/test_*.cpp files are registered via cc_add_test() in CMakeLists.txt.
   3. Every public dense SoA vector in EntityPool is initialized in init() and copied
      in copy_dense_entry() (prevents silent swap-and-pop corruption on despawn).
-  4. C++ <-> JS binary protocol v2 constants, quantization scales, bitmasks,
-     MAX_SEGS, and enum table lengths match exactly.
+  4. C++ <-> WASM <-> JS Wire Protocol v4 constants (include/cc/wire_format.hpp),
+     WASM client core ABI (include/cc/wasm_client_core.hpp <-> web/js/wasm_bridge.js),
+     quantization scales, bitmasks, MAX_SEGS, and enum table lengths match exactly.
   5. Determinism & workspace hygiene (-ffp-contract=off, no std::rand/rand(), no
      in-source CMake artifacts).
 """
@@ -80,6 +81,12 @@ def check_web_assets(errors: list[str]) -> None:
         errors.append(
             "CMakeLists.txt CC_WEB_ASSETS references non-existent files: "
             + ", ".join(missing_on_disk)
+        )
+    wasm_in_web = sorted(p for p in disk_assets if p.endswith(".wasm"))
+    if wasm_in_web:
+        errors.append(
+            "Generated .wasm binaries must live in build dir, never under web/: "
+            + ", ".join(wasm_in_web)
         )
 
 
@@ -205,16 +212,25 @@ def parse_cpp_enum_entries(text: str, enum_name: str) -> list[tuple[str, int]]:
 
 
 def check_protocol_and_enum_parity(errors: list[str]) -> None:
+    wire_hpp = strip_cpp_comments(read_text("include/cc/wire_format.hpp"))
+    wasm_hpp = strip_cpp_comments(read_text("include/cc/wasm_client_core.hpp"))
+    client_core_cpp = strip_cpp_comments(read_text("src/wasm/client_core.cpp"))
     proto_hpp = strip_cpp_comments(read_text("include/cc/protocol.hpp"))
     proto_cpp = strip_cpp_comments(read_text("src/protocol.cpp"))
     morph_hpp = strip_cpp_comments(read_text("include/cc/morphology.hpp"))
     field_hpp = strip_cpp_comments(read_text("include/cc/field_grid.hpp"))
     types_hpp = strip_cpp_comments(read_text("include/cc/types.hpp"))
     proto_js = read_text("web/js/protocol.js")
+    wasm_bridge_js = read_text("web/js/wasm_bridge.js")
     math_js = read_text("web/js/math3d.js")
 
-    # 1. Wire protocol version
-    m_cpp_ver = re.search(r"kWireProtocolVersion\s*=\s*(\d+)U?", proto_hpp)
+    if not re.search(r'#include\s+"cc/wire_format\.hpp"', proto_hpp):
+        errors.append('include/cc/protocol.hpp must #include "cc/wire_format.hpp"')
+    if not re.search(r'#include\s+"cc/wire_format\.hpp"', wasm_hpp):
+        errors.append('include/cc/wasm_client_core.hpp must #include "cc/wire_format.hpp"')
+
+    # 1. Wire protocol version (from include/cc/wire_format.hpp)
+    m_cpp_ver = re.search(r"kWireProtocolVersion\s*=\s*(\d+)U?", wire_hpp)
     m_js_ver = re.search(r"WIRE_PROTOCOL_VERSION\s*=\s*(\d+)", proto_js)
     if not m_cpp_ver or not m_js_ver or int(m_cpp_ver.group(1)) != int(m_js_ver.group(1)):
         errors.append(
@@ -222,8 +238,8 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
             f"vs JS={m_js_ver.group(1) if m_js_ver else '?'}"
         )
 
-    # 2. WireMsgType hex IDs
-    cpp_msgs = dict(parse_cpp_enum_entries(proto_hpp, "WireMsgType"))
+    # 2. WireMsgType hex IDs (from include/cc/wire_format.hpp)
+    cpp_msgs = dict(parse_cpp_enum_entries(wire_hpp, "WireMsgType"))
     msg_map = {
         "WorldInit": "WORLD_INIT",
         "FrameDelta": "FRAME_DELTA",
@@ -239,7 +255,7 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
                 f"WireMsgType.{cpp_key} ({cpp_msgs.get(cpp_key)}) != WIRE_MSG.{js_key} ({js_val})"
             )
 
-    # 3. FIELD_LAYER bitmasks
+    # 3. FIELD_LAYER bitmasks (from include/cc/wire_format.hpp)
     layer_map = {
         "kFieldLayerPlant": "PLANT",
         "kFieldLayerNutrient": "NUTRIENT",
@@ -252,7 +268,7 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
     }
     js_layer_block = extract_brace_block(proto_js, r"FIELD_LAYER\s*=\s*\{")
     for cpp_name, js_name in layer_map.items():
-        mc = re.search(rf"{cpp_name}\s*=\s*1U?\s*<<\s*(\d+)", proto_hpp)
+        mc = re.search(rf"{cpp_name}\s*=\s*1U?\s*<<\s*(\d+)", wire_hpp)
         mj = re.search(rf"\b{js_name}\s*:\s*1\s*<<\s*(\d+)", js_layer_block)
         if not mc or not mj or int(mc.group(1)) != int(mj.group(1)):
             errors.append(
@@ -300,7 +316,7 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
         if cpp_n != js_n:
             errors.append(f"Enum table length mismatch ({label}): C++={cpp_n} vs JS={js_n}")
 
-    # 5. Wire quantization scale parity
+    # 5. Wire quantization scale parity (defined in include/cc/wire_format.hpp)
     quant_pairs = [
         ("kWireSegLenMax", "invLen"),
         ("kWireSegRadMax", "invRad"),
@@ -309,20 +325,34 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
         ("kWireCpgAmpMax", "invAmp"),
     ]
     for cpp_const, js_var in quant_pairs:
-        mc = re.search(rf"{cpp_const}\s*=\s*([0-9]+(?:\.[0-9]+)?)f?", proto_cpp)
+        mc = re.search(rf"{cpp_const}\s*=\s*([0-9]+(?:\.[0-9]+)?)f?", wire_hpp)
+        if not mc:
+            errors.append(f"include/cc/wire_format.hpp: missing quantization constant {cpp_const}")
+            continue
+        if not re.search(rf"\b{cpp_const}\b", proto_cpp):
+            errors.append(f"src/protocol.cpp does not reference shared {cpp_const} from wire_format.hpp")
+        if not re.search(rf"\b{cpp_const}\b", client_core_cpp):
+            errors.append(f"src/wasm/client_core.cpp does not reference shared {cpp_const} from wire_format.hpp")
         mj = re.search(rf"const\s+{js_var}\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*/", proto_js)
-        if not mc or not mj or abs(float(mc.group(1)) - float(mj.group(1))) > 1e-6:
+        if mj and abs(float(mc.group(1)) - float(mj.group(1))) > 1e-6:
             errors.append(
-                f"Wire quantization scale mismatch: {cpp_const}={mc.group(1) if mc else '?'} "
-                f"(src/protocol.cpp) vs {js_var}={mj.group(1) if mj else '?'} (web/js/protocol.js)"
+                f"Wire quantization scale mismatch: {cpp_const}={mc.group(1)} "
+                f"(include/cc/wire_format.hpp) vs {js_var}={mj.group(1)} (web/js/protocol.js)"
             )
 
-    # 6. kMaxBodySegments vs MAX_SEGS
+    # 6. kMaxBodySegments vs kWireMaxBodySegments vs MAX_SEGS
     mc_seg = re.search(r"kMaxBodySegments\s*=\s*(\d+)", morph_hpp)
+    mw_seg = re.search(r"kWireMaxBodySegments\s*=\s*(\d+)", wire_hpp)
     mj_seg = re.search(r"const\s+MAX_SEGS\s*=\s*(\d+)", math_js)
-    if not mc_seg or not mj_seg or int(mc_seg.group(1)) != int(mj_seg.group(1)):
+    if (
+        not mc_seg
+        or not mw_seg
+        or not mj_seg
+        or len({int(mc_seg.group(1)), int(mw_seg.group(1)), int(mj_seg.group(1))}) != 1
+    ):
         errors.append(
             f"Max segment count mismatch: kMaxBodySegments={mc_seg.group(1) if mc_seg else '?'} "
+            f"vs kWireMaxBodySegments={mw_seg.group(1) if mw_seg else '?'} "
             f"vs MAX_SEGS={mj_seg.group(1) if mj_seg else '?'}"
         )
 
@@ -355,6 +385,97 @@ def check_protocol_and_enum_parity(errors: list[str]) -> None:
             errors.append(f"CTRNN input count mismatch: expected {expected_in}, JS={mj_in.group(1) if mj_in else '?'}")
         if not mj_tot or int(mj_tot.group(1)) != expected_tot:
             errors.append(f"CTRNN total node count mismatch: expected {expected_tot}, JS={mj_tot.group(1) if mj_tot else '?'}")
+
+    # 8. WASM Client Core ABI & wasm_bridge.js parity
+    for wire_const, wasm_const in [
+        ("kMaxNearStreamEntities", "kWasmMaxNearEntities"),
+        ("kMaxStreamMicroFauna", "kWasmMaxMicroEntities"),
+    ]:
+        mw = re.search(rf"\b{wire_const}\s*=\s*(\d+)U?", wire_hpp)
+        mc = re.search(rf"\b{wasm_const}\s*=\s*(\d+)U?", wasm_hpp)
+        if not mw or not mc or int(mw.group(1)) != int(mc.group(1)):
+            errors.append(
+                f"WASM streaming cap mismatch: {wire_const}={mw.group(1) if mw else '?'} "
+                f"vs {wasm_const}={mc.group(1) if mc else '?'}"
+            )
+
+    bridge_enum_checks = [
+        (
+            "WASM_INGEST",
+            [
+                ("kWasmIngestInvalid", "INVALID"),
+                ("kWasmIngestWorldInit", "WORLD_INIT"),
+                ("kWasmIngestFrameDelta", "FRAME_DELTA"),
+                ("kWasmIngestFieldSnapshot", "FIELD_SNAPSHOT"),
+                ("kWasmIngestTerrainPatch", "TERRAIN_PATCH"),
+            ],
+            False,
+        ),
+        (
+            "WASM_QUALITY",
+            [
+                ("kWasmQualityPixel2x", "PIXEL_2X"),
+                ("kWasmQualityPixel3x", "PIXEL_3X"),
+                ("kWasmQualityCrisp1x", "CRISP_1X"),
+            ],
+            False,
+        ),
+        (
+            "WASM_OVERLAY",
+            [
+                ("kWasmOverlayBiome", "BIOME"),
+                ("kWasmOverlayNutrient", "NUTRIENT"),
+                ("kWasmOverlayTemp", "TEMP"),
+                ("kWasmOverlayFlow", "FLOW"),
+                ("kWasmOverlayPhero", "PHERO"),
+                ("kWasmOverlayVision", "VISION"),
+                ("kWasmOverlaySocial", "SOCIAL"),
+                ("kWasmOverlayAcoustics", "ACOUSTICS"),
+            ],
+            True,
+        ),
+        (
+            "WASM_TEX_DIRTY",
+            [
+                ("kWasmTexDirtyEco", "ECO"),
+                ("kWasmTexDirtyPhero", "PHERO"),
+                ("kWasmTexDirtyHeight", "HEIGHT"),
+            ],
+            True,
+        ),
+    ]
+    for js_obj, pairs, is_shift in bridge_enum_checks:
+        js_block = extract_brace_block(wasm_bridge_js, rf"{js_obj}\s*=\s*\{{")
+        for cpp_name, js_name in pairs:
+            if is_shift:
+                mc = re.search(rf"\b{cpp_name}\s*=\s*1U?\s*<<\s*(\d+)", wasm_hpp)
+                mj = re.search(rf"\b{js_name}\s*:\s*1\s*<<\s*(\d+)", js_block)
+            else:
+                mc = re.search(rf"\b{cpp_name}\s*=\s*(\d+)U?", wasm_hpp)
+                mj = re.search(rf"\b{js_name}\s*:\s*(\d+)", js_block)
+            if not mc or not mj or int(mc.group(1)) != int(mj.group(1)):
+                errors.append(
+                    f"WASM bridge constant mismatch: {cpp_name}={mc.group(1) if mc else '?'} "
+                    f"vs {js_obj}.{js_name}={mj.group(1) if mj else '?'}"
+                )
+
+    for cpp_cnt, js_field in [
+        ("kWasmOrganAtlasMeshCount", "organOffsets"),
+        ("kWasmOrganAtlasMeshCount", "organCounts"),
+        ("kWasmFloraBucketCount", "floraOffsets"),
+        ("kWasmFloraBucketCount", "floraCounts"),
+        ("kWasmWorldObjBucketCount", "worldObjOffsets"),
+        ("kWasmWorldObjBucketCount", "worldObjCounts"),
+        ("kWasmEffectBucketCount", "effectOffsets"),
+        ("kWasmEffectBucketCount", "effectCounts"),
+    ]:
+        mc = re.search(rf"\b{cpp_cnt}\s*=\s*(\d+)U?", wasm_hpp)
+        mj = re.search(rf"\b{js_field}\s*:\s*new\s+Uint32Array\((\d+)\)", wasm_bridge_js)
+        if not mc or not mj or int(mc.group(1)) != int(mj.group(1)):
+            errors.append(
+                f"WASM descriptor array length mismatch: {cpp_cnt}={mc.group(1) if mc else '?'} "
+                f"vs {js_field}=Uint32Array({mj.group(1) if mj else '?'})"
+            )
 
 
 def check_determinism_and_hygiene(errors: list[str]) -> None:

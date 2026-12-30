@@ -225,13 +225,17 @@ void test_embedded_assets_present() {
 
     for (const char* path : {
              "/index.html", "/styles.css",
-             "/js/math3d.js", "/js/meshes3d.js",
+             "/js/math3d.js", "/js/meshes3d.js", "/js/wasm_bridge.js",
              "/js/app.js", "/js/protocol.js", "/js/renderer.js", "/js/inspector.js", "/js/charts.js"
          }) {
         const auto* a = cc::find_embedded_asset(path);
         CC_CHECK(a != nullptr);
         CC_CHECK(a->size > 100U);
     }
+    const auto* wasm_a = cc::find_embedded_asset("/wasm/client_core.wasm");
+    CC_CHECK(wasm_a != nullptr);
+    CC_CHECK(wasm_a->size >= 8U);
+    CC_CHECK(std::string(wasm_a->mime_type) == "application/wasm");
     CC_CHECK(cc::find_embedded_asset("/does-not-exist.xyz") == nullptr);
 }
 
@@ -257,13 +261,13 @@ void test_binary_delta_protocol_and_trophic_stats() {
                                  st.trophic_carnivores + st.trophic_parasites + st.trophic_scavengers;
     CC_CHECK_EQ(trophic_sum, st.alive_entities);
 
-    // World init v3 payload exact size & header check (104 + 7 * n)
+    // World init v4 payload exact size & header check (104 + 7 * n)
     const size_t n_cells = 32U * 32U;
     const auto init = cc::encode_world_init(sim, 3);
     CC_CHECK_EQ(init.size(), 104U + n_cells * 7U);
     CC_CHECK_EQ(init[0], static_cast<uint8_t>(cc::WireMsgType::WorldInit));
     CC_CHECK_EQ(init[1], cc::kWireProtocolVersion);
-    CC_CHECK_EQ(cc::kWireProtocolVersion, 3U);
+    CC_CHECK_EQ(cc::kWireProtocolVersion, 4U);
     CC_CHECK((init[3] & 4U) != 0U); // enable_social flag bit set
     CC_CHECK_EQ(read_le32(init.data() + 4), 3U);
     CC_CHECK_NEAR(read_f32(init.data() + 32), 0.44f, 1e-5f);
@@ -275,7 +279,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
     const float h_decoded_0 = (static_cast<float>(read_le16(init.data() + 104)) / 65535.0f) * 180.0f;
     CC_CHECK_NEAR(h_decoded_0, sim.fields().elevation()[0], 0.02f);
 
-    // Field snapshot v3 exact size check (20 + 2*n + 4 + 7*n on <=256x256 grid)
+    // Field snapshot v4 exact size check (20 + 2*n + 4 + 7*n on <=256x256 grid)
     const uint8_t mask = static_cast<uint8_t>(cc::kFieldLayerPlant | cc::kFieldLayerNutrient | cc::kFieldLayerTerrain);
     const auto fsnap = cc::encode_field_snapshot(sim, mask);
     CC_CHECK_EQ(fsnap.size(), 20U + n_cells * 2U + 4U + n_cells * 7U);
@@ -290,9 +294,9 @@ void test_binary_delta_protocol_and_trophic_stats() {
     CC_CHECK_EQ(kf[1], cc::kWireProtocolVersion);
     CC_CHECK((kf[2] & cc::kFrameFlagKeyframe) != 0U); // is_keyframe bit set
 
-    // Validate v3 keyframe structural + slot-kinematic + macro + world-object layout parses cleanly to exact byte length
+    // Validate v4 keyframe structural + slot-kinematic (40 B) + macro (8 B) + world-object layout parses cleanly to exact byte length
     {
-        size_t off = 48;
+        size_t off = cc::kWireFrameDeltaHdrBytes;
         const uint32_t rem = read_le32(kf.data() + off); off += 4 + rem * 4U;
         CC_CHECK_EQ(rem, 0U);
         const uint32_t st_cnt = read_le32(kf.data() + off); off += 4;
@@ -300,14 +304,14 @@ void test_binary_delta_protocol_and_trophic_stats() {
         for (uint32_t i = 0; i < st_cnt; ++i) {
             const uint8_t seg_cnt = kf[off + 28];
             CC_CHECK(seg_cnt >= 1U && seg_cnt <= cc::kMaxBodySegments);
-            off += 32U + static_cast<size_t>(seg_cnt) * 24U;
+            off += cc::kWireStructEntHdrBytes + static_cast<size_t>(seg_cnt) * cc::kWireSegBytes;
         }
         const uint32_t kin_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(kin_cnt, static_cast<uint32_t>(snap0.entities.size()));
-        off += static_cast<size_t>(kin_cnt) * 48U;
+        off += static_cast<size_t>(kin_cnt) * cc::kWireNearKinBytes;
         const uint32_t macro_cnt = read_le32(kf.data() + off); off += 4;
         CC_CHECK_EQ(macro_cnt, 0U);
-        off += static_cast<size_t>(macro_cnt) * 12U;
+        off += static_cast<size_t>(macro_cnt) * cc::kWireMacroBytes;
         const uint32_t latch_cnt = read_le32(kf.data() + off); off += 4;
         off += static_cast<size_t>(latch_cnt) * 33U;
         const uint32_t sl_cnt = read_le32(kf.data() + off); off += 4;
@@ -350,7 +354,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
     }
     CC_CHECK(found_victim);
 
-    // Verify dual-tier Camera-AOI split (Near-AOI slot entities + 12-byte Section C_Macro impostors + selected override)
+    // Verify dual-tier Camera-AOI split (Near-AOI 40-byte slot entities + 8-byte Section C_Macro impostors + selected override)
     {
         uint64_t far_id = 0ULL;
         for (const auto& se : snap1.entities) {
@@ -374,7 +378,7 @@ void test_binary_delta_protocol_and_trophic_stats() {
         const auto aoi_kf = aoi_enc.encode_delta(snap1, true, view);
         CC_CHECK((aoi_kf[2] & cc::kFrameFlagHasMacro) != 0U);
 
-        size_t off = 48;
+        size_t off = cc::kWireFrameDeltaHdrBytes;
         const uint32_t rem = read_le32(aoi_kf.data() + off); off += 4 + rem * 4U;
         const uint32_t st_cnt = read_le32(aoi_kf.data() + off); off += 4;
         bool saw_selected_in_near = false;
@@ -383,11 +387,11 @@ void test_binary_delta_protocol_and_trophic_stats() {
                 saw_selected_in_near = true;
             }
             const uint8_t seg_cnt = aoi_kf[off + 28];
-            off += 32U + static_cast<size_t>(seg_cnt) * 24U;
+            off += cc::kWireStructEntHdrBytes + static_cast<size_t>(seg_cnt) * cc::kWireSegBytes;
         }
         CC_CHECK(saw_selected_in_near);
-        const uint32_t kin_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(kin_cnt) * 48U;
-        const uint32_t macro_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(macro_cnt) * 12U;
+        const uint32_t kin_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(kin_cnt) * cc::kWireNearKinBytes;
+        const uint32_t macro_cnt = read_le32(aoi_kf.data() + off); off += 4 + static_cast<size_t>(macro_cnt) * cc::kWireMacroBytes;
         CC_CHECK(macro_cnt > 0U);
         CC_CHECK_EQ(st_cnt + macro_cnt, static_cast<uint32_t>(snap1.entities.size()));
     }
@@ -604,25 +608,26 @@ void test_milestone_b_wire_effects_patterns_and_actuators() {
     cc::DeltaEncoderState enc;
     const auto pkt = enc.encode_delta(snap, true);
 
-    // Parse full v3 FrameDelta through Section H and verify exact byte parity
-    size_t off = 48;
+    // Parse full v4 FrameDelta through Section H and verify exact byte parity
+    size_t off = cc::kWireFrameDeltaHdrBytes;
     const uint32_t rem = read_le32(pkt.data() + off); off += 4 + rem * 4U;
     const uint32_t st_cnt = read_le32(pkt.data() + off); off += 4;
     CC_CHECK_EQ(st_cnt, 1U);
     const uint8_t seg_cnt = pkt[off + 28];
     const uint8_t wire_pat = pkt[off + 30];
     CC_CHECK_EQ(wire_pat, snap.entities[0].pattern_byte);
-    off += 32U + static_cast<size_t>(seg_cnt) * 24U;
+    off += cc::kWireStructEntHdrBytes + static_cast<size_t>(seg_cnt) * cc::kWireSegBytes;
 
     const uint32_t kin_cnt = read_le32(pkt.data() + off); off += 4;
     CC_CHECK_EQ(kin_cnt, 1U);
-    CC_CHECK_EQ(pkt[off + 44], snap.entities[0].ingest_u8);
-    CC_CHECK_EQ(pkt[off + 45], snap.entities[0].display_u8);
-    CC_CHECK_EQ(pkt[off + 46], snap.entities[0].vocal_u8);
-    CC_CHECK_EQ(pkt[off + 47], snap.entities[0].effect_flags);
-    off += 48U;
+    const uint8_t glow4_ef4 = pkt[off + 33];
+    const uint8_t ingest3_disp3_voc2 = pkt[off + 39];
+    CC_CHECK_EQ((glow4_ef4 >> 4) & 0x0FU, snap.entities[0].effect_flags);
+    CC_CHECK((ingest3_disp3_voc2 & 0x07U) >= 5U);
+    CC_CHECK(((ingest3_disp3_voc2 >> 3) & 0x07U) >= 6U);
+    off += cc::kWireNearKinBytes;
 
-    const uint32_t macro_cnt = read_le32(pkt.data() + off); off += 4 + macro_cnt * 12U;
+    const uint32_t macro_cnt = read_le32(pkt.data() + off); off += 4 + macro_cnt * cc::kWireMacroBytes;
     const uint32_t latch_cnt = read_le32(pkt.data() + off); off += 4 + latch_cnt * 33U;
     const uint32_t sl_cnt = read_le32(pkt.data() + off); off += 4 + sl_cnt * 33U;
     const uint32_t mf_cnt = read_le32(pkt.data() + off); off += 4 + mf_cnt * 8U;
@@ -723,8 +728,8 @@ void test_milestone_c_world_objects_tides_and_protocol() {
     for (uint32_t i = 0; i < st_cnt; ++i) {
         off += 32U + static_cast<size_t>(pkt[off + 28]) * 24U;
     }
-    const uint32_t kin_cnt = read_le32(pkt.data() + off); off += 4 + kin_cnt * 48U;
-    const uint32_t macro_cnt = read_le32(pkt.data() + off); off += 4 + macro_cnt * 12U;
+    const uint32_t kin_cnt = read_le32(pkt.data() + off); off += 4 + kin_cnt * cc::kWireNearKinBytes;
+    const uint32_t macro_cnt = read_le32(pkt.data() + off); off += 4 + macro_cnt * cc::kWireMacroBytes;
     const uint32_t latch_cnt = read_le32(pkt.data() + off); off += 4 + latch_cnt * 33U;
     const uint32_t sl_cnt = read_le32(pkt.data() + off); off += 4 + sl_cnt * 33U;
     const uint32_t mf_cnt = read_le32(pkt.data() + off); off += 4 + mf_cnt * 8U;
@@ -762,6 +767,268 @@ void test_milestone_c_world_objects_tides_and_protocol() {
     CC_CHECK(anal.find("\"mean_courtship_score\":") != std::string::npos);
 }
 
+struct ParsedV4Counts {
+    uint8_t flags = 0;
+    uint32_t rem_cnt = 0;
+    uint32_t st_cnt = 0;
+    uint32_t kin_cnt = 0;
+    uint32_t macro_cnt = 0;
+    uint32_t mf_cnt = 0;
+    std::vector<uint64_t> struct_ids;
+    std::vector<std::pair<float, float>> macro_xy;
+    std::vector<std::pair<float, float>> micro_xy;
+};
+
+ParsedV4Counts parse_v4_frame_counts(const std::vector<uint8_t>& pkt, float world_w, float world_h) {
+    ParsedV4Counts out{};
+    CC_CHECK(pkt.size() >= cc::kWireFrameDeltaHdrBytes);
+    CC_CHECK_EQ(pkt[0], static_cast<uint8_t>(cc::WireMsgType::FrameDelta));
+    CC_CHECK_EQ(pkt[1], cc::kWireProtocolVersion);
+    out.flags = pkt[2];
+
+    size_t off = cc::kWireFrameDeltaHdrBytes;
+    out.rem_cnt = read_le32(pkt.data() + off); off += 4U + out.rem_cnt * 4U;
+    out.st_cnt = read_le32(pkt.data() + off); off += 4U;
+    for (uint32_t i = 0; i < out.st_cnt; ++i) {
+        out.struct_ids.push_back(read_le64(pkt.data() + off + 4U));
+        const uint8_t seg_cnt = pkt[off + 28U];
+        off += cc::kWireStructEntHdrBytes + static_cast<size_t>(seg_cnt) * cc::kWireSegBytes;
+    }
+    out.kin_cnt = read_le32(pkt.data() + off); off += 4U + out.kin_cnt * cc::kWireNearKinBytes;
+    out.macro_cnt = read_le32(pkt.data() + off); off += 4U;
+    if ((out.flags & cc::kFrameFlagHasMacro) != 0U) {
+        for (uint32_t i = 0; i < out.macro_cnt; ++i) {
+            const float mx = (static_cast<float>(read_le16(pkt.data() + off)) / 65535.0f) * world_w;
+            const float my = (static_cast<float>(read_le16(pkt.data() + off + 2U)) / 65535.0f) * world_h;
+            out.macro_xy.emplace_back(mx, my);
+            off += cc::kWireMacroBytes;
+        }
+    }
+    const uint32_t latch_cnt = read_le32(pkt.data() + off); off += 4U + latch_cnt * cc::kWireLatchBytes;
+    const uint32_t sl_cnt = read_le32(pkt.data() + off); off += 4U + sl_cnt * cc::kWireSocialLinkBytes;
+    out.mf_cnt = read_le32(pkt.data() + off); off += 4U;
+    for (uint32_t i = 0; i < out.mf_cnt; ++i) {
+        const float fx = (static_cast<float>(read_le16(pkt.data() + off)) / 65535.0f) * world_w;
+        const float fy = (static_cast<float>(read_le16(pkt.data() + off + 2U)) / 65535.0f) * world_h;
+        out.micro_xy.emplace_back(fx, fy);
+        off += cc::kWireMicroFaunaBytes;
+    }
+    const uint32_t ef_cnt = read_le32(pkt.data() + off); off += 4U + ef_cnt * cc::kWireWorldEffectBytes;
+    const uint32_t wo_cnt = read_le32(pkt.data() + off); off += 4U + wo_cnt * cc::kWireWorldObjectBytes;
+    CC_CHECK_EQ(off, pkt.size());
+    return out;
+}
+
+void test_v4_zoom_macro_promotion_and_viewport_aabb_culling() {
+    auto make_synth_snap = [](cc::Topology topo) {
+        cc::FrameSnapshot snap{};
+        snap.tick = 10ULL;
+        snap.world_epoch = 1U;
+        snap.world_width = 512.0f;
+        snap.world_height = 512.0f;
+        snap.max_z_wire = 200.0f;
+        snap.topology = topo;
+        snap.slot_capacity = 64U;
+
+        const std::pair<float, float> ent_coords[] = {
+            {150.0f, 150.0f}, // inside Bounded [100..200]
+            {180.0f, 120.0f}, // inside Bounded [100..200]
+            {256.0f, 256.0f}, // center (outside both Bounded [100..200] and Toroidal seam [490..534])
+            {10.0f, 10.0f},   // near (0,0) seam (inside Toroidal [490..534])
+            {502.0f, 502.0f}, // near (512,512) seam (inside Toroidal [490..534])
+            {420.0f, 150.0f}, // outside
+        };
+        for (uint32_t i = 0; i < 6U; ++i) {
+            cc::SnapshotEntity se{};
+            se.slot = i;
+            se.id = 100ULL + i;
+            se.species_id = 1U;
+            se.struct_hash = 1000U + i;
+            se.x = ent_coords[i].first;
+            se.y = ent_coords[i].second;
+            se.z = 20.0f;
+            se.grown_count = 1U;
+            se.segment_offset = i;
+            snap.entities.push_back(se);
+            snap.segments.push_back(cc::SnapshotSegment{});
+        }
+
+        auto quant = [](float v, float max_v) {
+            return static_cast<uint16_t>(std::lround((v / max_v) * 65535.0f));
+        };
+        for (const auto& mc : ent_coords) {
+            cc::SnapshotMicroFauna mf{};
+            mf.x_q = quant(mc.first, 512.0f);
+            mf.y_q = quant(mc.second, 512.0f);
+            mf.z_q = 1000U;
+            snap.micro_fauna.push_back(mf);
+        }
+        return snap;
+    };
+
+    // 1. Zoom-out px_per_unit < 0.20f macro promotion (keeping selected_id in Near-AOI)
+    {
+        const auto snap = make_synth_snap(cc::Topology::Bounded);
+        cc::ClientViewState view{};
+        view.has_view = true;
+        view.cam_x = 150.0f;
+        view.cam_y = 150.0f;
+        view.aoi_radius = 1000.0f; // Large AOI, overridden by px_per_unit < 0.20f
+        view.px_per_unit = 0.15f;
+        view.selected_id = 102ULL; // (256, 256)
+        view.has_bounds = false;
+
+        cc::DeltaEncoderState enc;
+        const auto pkt = enc.encode_delta(snap, true, view);
+        const auto p = parse_v4_frame_counts(pkt, 512.0f, 512.0f);
+        CC_CHECK((p.flags & cc::kFrameFlagHasMacro) != 0U);
+        CC_CHECK_EQ(p.st_cnt, 1U);
+        CC_CHECK_EQ(p.kin_cnt, 1U);
+        CC_CHECK_EQ(p.struct_ids[0], 102ULL);
+        CC_CHECK_EQ(p.macro_cnt, 5U);
+
+        // With no selected_id at px_per_unit = 0.19f => all 6 entities promoted to Macro
+        view.selected_id = 0ULL;
+        view.px_per_unit = 0.19f;
+        const auto pkt2 = enc.encode_delta(snap, true, view);
+        const auto p2 = parse_v4_frame_counts(pkt2, 512.0f, 512.0f);
+        CC_CHECK_EQ(p2.st_cnt, 0U);
+        CC_CHECK_EQ(p2.kin_cnt, 0U);
+        CC_CHECK_EQ(p2.macro_cnt, 6U);
+
+        // At px_per_unit = 0.20f (not < 0.20f) => all 6 entities stay in Near-AOI (aoi_radius=1000)
+        view.px_per_unit = 0.20f;
+        const auto pkt3 = enc.encode_delta(snap, true, view);
+        const auto p3 = parse_v4_frame_counts(pkt3, 512.0f, 512.0f);
+        CC_CHECK_EQ(p3.st_cnt, 6U);
+        CC_CHECK_EQ(p3.macro_cnt, 0U);
+    }
+
+    // 2. Bounded viewport-AABB culling for Section C_Macro and Section F
+    {
+        const auto snap = make_synth_snap(cc::Topology::Bounded);
+        cc::ClientViewState view{};
+        view.has_view = true;
+        view.px_per_unit = 0.10f; // macro zoom
+        view.has_bounds = true;
+        view.view_min_x = 100.0f;
+        view.view_min_y = 100.0f;
+        view.view_max_x = 200.0f;
+        view.view_max_y = 200.0f;
+
+        cc::DeltaEncoderState enc;
+        const auto pkt = enc.encode_delta(snap, true, view);
+        const auto p = parse_v4_frame_counts(pkt, 512.0f, 512.0f);
+        CC_CHECK_EQ(p.st_cnt, 0U);
+        CC_CHECK_EQ(p.macro_cnt, 2U); // Only (150,150) & (180,120)
+        CC_CHECK_EQ(p.mf_cnt, 2U);    // Only (150,150) & (180,120)
+        for (const auto& xy : p.macro_xy) {
+            CC_CHECK(xy.first >= 99.5f && xy.first <= 200.5f);
+            CC_CHECK(xy.second >= 99.5f && xy.second <= 200.5f);
+        }
+        for (const auto& xy : p.micro_xy) {
+            CC_CHECK(xy.first >= 99.5f && xy.first <= 200.5f);
+            CC_CHECK(xy.second >= 99.5f && xy.second <= 200.5f);
+        }
+    }
+
+    // 3. Toroidal wrap-around viewport-AABB culling for Section C_Macro and Section F
+    {
+        const auto snap = make_synth_snap(cc::Topology::Toroidal);
+        cc::ClientViewState view{};
+        view.has_view = true;
+        view.px_per_unit = 0.10f;
+        view.has_bounds = true;
+        // Straddles 0 / 512 boundary: [490, 534] wraps to [490..512) U [0..22]
+        view.view_min_x = 490.0f;
+        view.view_min_y = 490.0f;
+        view.view_max_x = 534.0f;
+        view.view_max_y = 534.0f;
+
+        cc::DeltaEncoderState enc;
+        const auto pkt = enc.encode_delta(snap, true, view);
+        const auto p = parse_v4_frame_counts(pkt, 512.0f, 512.0f);
+        CC_CHECK_EQ(p.st_cnt, 0U);
+        CC_CHECK_EQ(p.macro_cnt, 2U); // (10,10) & (502,502)
+        CC_CHECK_EQ(p.mf_cnt, 2U);    // (10,10) & (502,502)
+        for (const auto& xy : p.macro_xy) {
+            const bool wrap_x = (xy.first <= 22.5f || xy.first >= 489.5f);
+            const bool wrap_y = (xy.second <= 22.5f || xy.second >= 489.5f);
+            CC_CHECK(wrap_x && wrap_y);
+        }
+        for (const auto& xy : p.micro_xy) {
+            const bool wrap_x = (xy.first <= 22.5f || xy.first >= 489.5f);
+            const bool wrap_y = (xy.second <= 22.5f || xy.second >= 489.5f);
+            CC_CHECK(wrap_x && wrap_y);
+        }
+    }
+}
+
+void test_v4_paused_selected_id_macro_refresh() {
+    cc::FrameSnapshot snap{};
+    snap.tick = 50ULL;
+    snap.world_epoch = 1U;
+    snap.paused = true;
+    snap.world_width = 512.0f;
+    snap.world_height = 512.0f;
+    snap.max_z_wire = 200.0f;
+    snap.topology = cc::Topology::Bounded;
+    snap.slot_capacity = 16U;
+
+    const std::pair<float, float> coords[] = {
+        {100.0f, 100.0f}, // id 100: inside AOI
+        {400.0f, 400.0f}, // id 101: outside AOI
+        {450.0f, 450.0f}, // id 102: outside AOI
+    };
+    for (uint32_t i = 0; i < 3U; ++i) {
+        cc::SnapshotEntity se{};
+        se.slot = i;
+        se.id = 100ULL + i;
+        se.species_id = 1U;
+        se.struct_hash = 500U + i;
+        se.x = coords[i].first;
+        se.y = coords[i].second;
+        se.z = 20.0f;
+        se.grown_count = 1U;
+        se.segment_offset = i;
+        snap.entities.push_back(se);
+        snap.segments.push_back(cc::SnapshotSegment{});
+    }
+
+    cc::ClientViewState view{};
+    view.has_view = true;
+    view.cam_x = 100.0f;
+    view.cam_y = 100.0f;
+    view.aoi_radius = 120.0f;
+    view.px_per_unit = 0.5f;
+    view.has_bounds = false;
+    view.selected_id = 101ULL;
+
+    cc::DeltaEncoderState enc;
+    // Frame 1 (seq = 1, keyframe): 100 & 101 in Near-AOI, 102 in Macro
+    const auto pkt1 = enc.encode_delta(snap, false, view);
+    const auto p1 = parse_v4_frame_counts(pkt1, 512.0f, 512.0f);
+    CC_CHECK((p1.flags & cc::kFrameFlagHasMacro) != 0U);
+    CC_CHECK_EQ(p1.macro_cnt, 1U);
+    CC_CHECK_NEAR(p1.macro_xy[0].first, 450.0f, 0.2f);
+    CC_CHECK_NEAR(p1.macro_xy[0].second, 450.0f, 0.2f);
+
+    // Frame 2 (seq = 2, EVEN seq, paused, identical camera position/bounds and macro_cnt == 1):
+    // Switching selected_id from 101 to 102 MUST still trigger view_changed_for_macro & emit Section C_Macro!
+    view.selected_id = 102ULL;
+    const auto pkt2 = enc.encode_delta(snap, false, view);
+    const uint32_t seq2 = read_le32(pkt2.data() + 12U);
+    CC_CHECK_EQ(seq2 % 2U, 0U);
+    const auto p2 = parse_v4_frame_counts(pkt2, 512.0f, 512.0f);
+    CC_CHECK((p2.flags & cc::kFrameFlagHasMacro) != 0U);
+    CC_CHECK_EQ(p2.macro_cnt, 1U);
+    CC_CHECK_NEAR(p2.macro_xy[0].first, 400.0f, 0.2f);
+    CC_CHECK_NEAR(p2.macro_xy[0].second, 400.0f, 0.2f);
+    CC_CHECK_EQ(p2.rem_cnt, 1U);
+    CC_CHECK_EQ(p2.st_cnt, 1U);
+    CC_CHECK_EQ(p2.struct_ids[0], 102ULL);
+}
+
 } // namespace
 
 int main() {
@@ -773,5 +1040,7 @@ int main() {
     CC_RUN_TEST(test_god_mode_brushes_and_climate);
     CC_RUN_TEST(test_milestone_b_wire_effects_patterns_and_actuators);
     CC_RUN_TEST(test_milestone_c_world_objects_tides_and_protocol);
+    CC_RUN_TEST(test_v4_zoom_macro_promotion_and_viewport_aabb_culling);
+    CC_RUN_TEST(test_v4_paused_selected_id_macro_refresh);
     return cc_test::summary("net_and_protocol");
 }

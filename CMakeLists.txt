@@ -72,6 +72,7 @@ endif()
 set(CC_WEB_ASSETS
     ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html
     ${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/js/wasm_bridge.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/math3d.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/meshes3d.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/protocol.js
@@ -81,15 +82,46 @@ set(CC_WEB_ASSETS
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/app.js
 )
 
+find_program(CC_WASM_CLANG NAMES clang++ PATHS /usr/bin NO_DEFAULT_PATH REQUIRED)
+find_program(CC_WASM_LD NAMES wasm-ld PATHS /usr/bin NO_DEFAULT_PATH REQUIRED)
+
+set(CC_CLIENT_WASM "${CMAKE_CURRENT_BINARY_DIR}/generated/wasm/client_core.wasm")
+add_custom_command(
+    OUTPUT "${CC_CLIENT_WASM}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/wasm"
+    COMMAND "${CC_WASM_CLANG}"
+        --target=wasm32-unknown-unknown
+        "-fuse-ld=${CC_WASM_LD}"
+        -std=c++20
+        -nostdlib
+        -fno-exceptions
+        -fno-rtti
+        -ffast-math
+        -msimd128
+        -O3
+        -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        -Wl,--no-entry
+        -Wl,--export-dynamic
+        -Wl,--initial-memory=20971520
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/wasm/client_core.cpp"
+        -o "${CC_CLIENT_WASM}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/wasm/client_core.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/cc/wasm_client_core.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/cc/wire_format.hpp"
+    COMMENT "Compiling freestanding C++20 WASM client core"
+    VERBATIM
+)
+
 add_executable(cc_embed_assets src/embed_assets.cpp)
 target_compile_features(cc_embed_assets PRIVATE cxx_std_20)
 
 set(CC_EMBEDDED_ASSETS_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_assets.cpp")
 add_custom_command(
     OUTPUT ${CC_EMBEDDED_ASSETS_CPP}
-    COMMAND cc_embed_assets ${CC_EMBEDDED_ASSETS_CPP} ${CMAKE_CURRENT_SOURCE_DIR}/web ${CC_WEB_ASSETS}
-    DEPENDS cc_embed_assets ${CC_WEB_ASSETS}
-    COMMENT "Embedding web frontend assets into C++20 binary"
+    COMMAND cc_embed_assets ${CC_EMBEDDED_ASSETS_CPP} ${CMAKE_CURRENT_SOURCE_DIR}/web ${CC_WEB_ASSETS} "/wasm/client_core.wasm=${CC_CLIENT_WASM}"
+    DEPENDS cc_embed_assets ${CC_WEB_ASSETS} "${CC_CLIENT_WASM}"
+    COMMENT "Embedding web frontend assets and WASM core into C++20 binary"
     VERBATIM
 )
 
@@ -155,4 +187,6 @@ if(CC_BUILD_TESTS)
     cc_add_test(test_social tests/test_social.cpp)
     cc_add_test(test_flight_and_microfauna tests/test_flight_and_microfauna.cpp)
     cc_add_test(test_high_scale_parallel tests/test_high_scale_parallel.cpp)
+    cc_add_test(test_client_core tests/test_client_core.cpp)
+    target_sources(test_client_core PRIVATE src/wasm/client_core.cpp)
 endif()

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cc/simulation.hpp"
+#include "cc/wire_format.hpp"
 
 #include <cstdint>
 #include <string>
@@ -8,38 +9,6 @@
 #include <vector>
 
 namespace cc {
-
-// Binary WebSocket wire protocol version & message types (little-endian).
-constexpr uint8_t kWireProtocolVersion = 3U;
-
-enum class WireMsgType : uint8_t {
-    WorldInit = 0x01,
-    FrameDelta = 0x02,
-    FieldSnapshot = 0x03,
-    TerrainPatch = 0x04,
-};
-
-// MSG_FRAME_DELTA v3 sim_flags bits.
-constexpr uint8_t kFrameFlagPaused = 1U << 0;
-constexpr uint8_t kFrameFlagTurbo = 1U << 1;
-constexpr uint8_t kFrameFlagKeyframe = 1U << 2;
-constexpr uint8_t kFrameFlagTerrainDirty = 1U << 3;
-constexpr uint8_t kFrameFlagHasMacro = 1U << 4;
-
-// Tier-2 continental streaming budgets.
-constexpr uint32_t kMaxNearStreamEntities = 12288U;
-constexpr uint32_t kMaxStreamMicroFauna = 16384U;
-constexpr uint32_t kMaxFieldOverlayDim = 256U;
-
-// Bitmask for MSG_FIELD_SNAPSHOT layers.
-constexpr uint8_t kFieldLayerPlant = 1U << 0;
-constexpr uint8_t kFieldLayerNutrient = 1U << 1;
-constexpr uint8_t kFieldLayerDetritus = 1U << 2;
-constexpr uint8_t kFieldLayerTemperature = 1U << 3;
-constexpr uint8_t kFieldLayerPhero0 = 1U << 4;
-constexpr uint8_t kFieldLayerPhero1 = 1U << 5;
-constexpr uint8_t kFieldLayerPhero2 = 1U << 6;
-constexpr uint8_t kFieldLayerTerrain = 1U << 7; // u16 heightfield + biome + moisture + river_flux + flow
 
 // Compact per-segment wire descriptor for 3D articulated FK (24 bytes on wire).
 struct SnapshotSegment {
@@ -209,18 +178,24 @@ struct FrameSnapshot {
     bool terrain_dirty
 );
 
-// Per-client 3D camera & selection AOI state for dual-tier MSG_FRAME_DELTA v3.
+// Per-client 3D camera, viewport AABB & selection AOI state for dual-tier MSG_FRAME_DELTA v4.
 struct ClientViewState {
     bool has_view = false;
+    bool has_bounds = false;
     float cam_x = 0.0f;
     float cam_y = 0.0f;
     float cam_z = 0.0f;
     float cam_dist = 1500.0f;
     float aoi_radius = 4500.0f;
+    float px_per_unit = 0.5f;
+    float view_min_x = 0.0f;
+    float view_min_y = 0.0f;
+    float view_max_x = 0.0f;
+    float view_max_y = 0.0f;
     uint64_t selected_id = 0;
 };
 
-// Flat slot-indexed delta compression entry for MSG_FRAME_DELTA v3 (id == 0 => slot inactive on client).
+// Flat slot-indexed delta compression entry for MSG_FRAME_DELTA v4 (id == 0 => slot inactive on client).
 struct ClientTrackedSlot {
     uint64_t id = 0;
     uint32_t struct_hash = 0;
@@ -232,14 +207,12 @@ struct ClientTrackedSlot {
     int16_t pitch_q = 0;
     int16_t roll_q = 0;
     uint32_t act_packed = 0;
-    uint32_t rgba_packed = 0;
-    uint8_t flags = 0;
+    uint32_t rgba_packed = 0; // r | (g << 8) | (b << 16) | (glow4_ef4 << 24)
+    uint8_t flags_grp_bit = 0;
     uint8_t hp_u8 = 0;
-    uint32_t group_id = 0;
+    uint16_t group_id16 = 0;
     uint8_t social_packed = 0;
-    uint8_t dominance_u8 = 0;
-    uint16_t group_size = 0;
-    uint32_t act2_packed = 0;
+    uint8_t ingest3_disp3_voc2 = 0;
     uint32_t last_seen_seq = 0;
 };
 
@@ -255,13 +228,15 @@ public:
         frame_seq_ = 0;
         last_epoch_ = 0;
         last_macro_count_ = 0;
+        has_last_view_ = false;
+        last_view_ = ClientViewState{};
         needs_keyframe_ = true;
     }
 
     void mark_needs_keyframe() noexcept { needs_keyframe_ = true; }
     [[nodiscard]] bool needs_keyframe() const noexcept { return needs_keyframe_; }
 
-    // Encodes a binary MSG_FRAME_DELTA v3 (dual-tier Near-AOI slot deltas + 12-byte continental macro impostors).
+    // Encodes a binary MSG_FRAME_DELTA v4 (dual-tier Near-AOI 40-byte deltas + 8-byte continental macro impostors).
     [[nodiscard]] std::vector<uint8_t> encode_delta(
         const FrameSnapshot& snap,
         bool force_keyframe = false,
@@ -274,16 +249,18 @@ private:
     uint32_t frame_seq_ = 0;
     uint32_t last_epoch_ = 0;
     uint32_t last_macro_count_ = 0;
+    bool has_last_view_ = false;
+    ClientViewState last_view_{};
     bool needs_keyframe_ = true;
 };
 
-// Encodes binary MSG_WORLD_INIT v3 (3D world metadata + u16 heightfield + biomes + moisture + rivers + flow).
+// Encodes binary MSG_WORLD_INIT v4 (3D world metadata + u16 heightfield + biomes + moisture + rivers + flow).
 [[nodiscard]] std::vector<uint8_t> encode_world_init(const Simulation& sim, uint32_t world_epoch);
 
-// Encodes binary MSG_FIELD_SNAPSHOT v3 (adaptive <=256x256 downsampled dynamic overlays + optional full terrain).
+// Encodes binary MSG_FIELD_SNAPSHOT v4 (adaptive <=256x256 downsampled dynamic overlays + optional full terrain).
 [[nodiscard]] std::vector<uint8_t> encode_field_snapshot(const Simulation& sim, uint8_t layer_mask);
 
-// Encodes binary MSG_TERRAIN_PATCH v3 (localized dirty sub-rectangle after live terrain sculpting).
+// Encodes binary MSG_TERRAIN_PATCH v4 (localized dirty sub-rectangle after live terrain sculpting).
 [[nodiscard]] std::vector<uint8_t> encode_terrain_patch(const Simulation& sim, const TerrainDirtyRect& rect);
 
 // Encodes JSON messages for low-frequency structured telemetry & deep 3D/GP debugging.

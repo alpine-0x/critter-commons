@@ -1674,6 +1674,7 @@ void SimServer::net_loop() {
                                         if (get_json_str(vobj, "cmd", cmd_name) && cmd_name == "set_view") {
                                             double vx = 0.0, vy = 0.0, vz = 0.0, vdist = 1500.0, vaoi = 0.0;
                                             if (get_json_num(vobj, "x", vx) && get_json_num(vobj, "y", vy)) {
+                                                const ClientViewState prev = c.view;
                                                 (void)get_json_num(vobj, "z", vz);
                                                 (void)get_json_num(vobj, "dist", vdist);
                                                 c.view.has_view = true;
@@ -1687,6 +1688,51 @@ void SimServer::net_loop() {
                                                     c.view.aoi_radius = std::clamp(
                                                         std::max(2600.0f, c.view.cam_dist * 2.25f), 2600.0f, 7500.0f
                                                     );
+                                                }
+                                                double vppu = 0.0;
+                                                if (get_json_num(vobj, "px_per_u", vppu)) {
+                                                    c.view.px_per_unit = static_cast<float>(std::clamp(vppu, 1e-4, 100.0));
+                                                }
+                                                double bminx = 0.0, bminy = 0.0, bmaxx = 0.0, bmaxy = 0.0;
+                                                if (get_json_num(vobj, "vmin_x", bminx) &&
+                                                    get_json_num(vobj, "vmin_y", bminy) &&
+                                                    get_json_num(vobj, "vmax_x", bmaxx) &&
+                                                    get_json_num(vobj, "vmax_y", bmaxy)) {
+                                                    const float fminx = static_cast<float>(bminx);
+                                                    const float fminy = static_cast<float>(bminy);
+                                                    const float fmaxx = static_cast<float>(bmaxx);
+                                                    const float fmaxy = static_cast<float>(bmaxy);
+                                                    if (std::isfinite(fminx) && std::isfinite(fminy) &&
+                                                        std::isfinite(fmaxx) && std::isfinite(fmaxy) &&
+                                                        fmaxx >= fminx && fmaxy >= fminy) {
+                                                        c.view.has_bounds = true;
+                                                        c.view.view_min_x = fminx;
+                                                        c.view.view_min_y = fminy;
+                                                        c.view.view_max_x = fmaxx;
+                                                        c.view.view_max_y = fmaxy;
+                                                    } else {
+                                                        c.view.has_bounds = false;
+                                                    }
+                                                } else {
+                                                    c.view.has_bounds = false;
+                                                }
+
+                                                const bool view_changed =
+                                                    !prev.has_view ||
+                                                    prev.has_bounds != c.view.has_bounds ||
+                                                    std::abs(prev.cam_x - c.view.cam_x) > 0.25f ||
+                                                    std::abs(prev.cam_y - c.view.cam_y) > 0.25f ||
+                                                    std::abs(prev.cam_z - c.view.cam_z) > 0.25f ||
+                                                    std::abs(prev.cam_dist - c.view.cam_dist) > 0.25f ||
+                                                    std::abs(prev.aoi_radius - c.view.aoi_radius) > 0.5f ||
+                                                    std::abs(prev.px_per_unit - c.view.px_per_unit) > 1e-4f ||
+                                                    (c.view.has_bounds && (
+                                                        std::abs(prev.view_min_x - c.view.view_min_x) > 0.5f ||
+                                                        std::abs(prev.view_min_y - c.view.view_min_y) > 0.5f ||
+                                                        std::abs(prev.view_max_x - c.view.view_max_x) > 0.5f ||
+                                                        std::abs(prev.view_max_y - c.view.view_max_y) > 0.5f));
+                                                if (view_changed) {
+                                                    wake_sim = true;
                                                 }
                                             }
                                         }

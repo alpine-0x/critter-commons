@@ -1,24 +1,39 @@
-// Main application controller for Critter Commons 3D WebGL2 Frontend.
+// Main application controller for Critter Commons 3D WASM-driven WebGL2 Frontend.
 import { EcologyCharts } from './charts.js';
 import { CreatureInspector } from './inspector.js';
 import { lerp } from './math3d.js';
 import { FIELD_LAYER, MAP_PRESETS, START_ORIGINS, SimConnection, WorldClientState } from './protocol.js';
 import { WorldRenderer } from './renderer.js';
+import { wasmCore } from './wasm_bridge.js';
 
 const state = new WorldClientState();
 const glCanvas = document.getElementById('gl-canvas');
-const hudCanvas = document.getElementById('hud-canvas');
-const renderer = new WorldRenderer(glCanvas, hudCanvas);
+const worldLabelsEl = document.getElementById('world-labels');
+const renderer = new WorldRenderer(glCanvas, worldLabelsEl);
 const inspector = new CreatureInspector((entityId) => {
   conn.send({ cmd: 'locate_entity', id: entityId });
 });
 
-let followEntityId = 0;
+let followMode = false;
+let selectedFallbackPos = null;
+let selectedDeceased = false;
 let activeTool = 'select';
 let importedGenomeBytes = null;
 let importedGenomeName = '';
 let toastTimer = null;
 const keysHeld = new Set();
+let qHoldStartMs = 0;
+let eHoldStartMs = 0;
+const QE_HOLD_THRESHOLD_MS = 180;
+
+function packRgba(r, g, b, a) {
+  return (((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255)) >>> 0;
+}
+
+const BRUSH_COL_DEFAULT = packRgba(88, 196, 114, 230);
+const BRUSH_COL_CULL = packRgba(232, 93, 86, 230);
+const BRUSH_COL_RAISE = packRgba(240, 180, 60, 235);
+const BRUSH_COL_LOWER = packRgba(76, 201, 232, 235);
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -28,22 +43,75 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
-function setFollow(entityId) {
-  followEntityId = entityId;
+function updateProjectionButton() {
+  const btn = document.getElementById('btn-proj');
+  if (!btn) return;
+  const isPersp = renderer.projectionMode === 'persp';
+  btn.textContent = isPersp ? 'Persp' : 'Ortho';
+  btn.classList.toggle('active', isPersp);
+}
+
+function isActivelyFollowing() {
+  return followMode && renderer.selectedId > 0 && !selectedDeceased;
+}
+
+function updateFollowUi() {
   const pill = document.getElementById('follow-pill');
-  const btn = document.getElementById('btn-follow');
-  if (followEntityId > 0) {
-    document.getElementById('follow-id').textContent = String(followEntityId);
-    pill.classList.remove('hidden');
-    btn.textContent = 'Unfollow';
-    // Bring camera to an engaging close 3D chase/orbit distance if far away
-    if (renderer.camera.distance > 320) {
-      renderer.camera.distance = 185;
-      renderer.camera.pitch = Math.min(renderer.camera.pitch, 0.55);
+  const statusEl = document.getElementById('follow-status');
+  const btnInsp = document.getElementById('btn-follow');
+  const btnBar = document.getElementById('btn-follow-mode');
+
+  if (btnBar) {
+    btnBar.classList.toggle('active', followMode);
+  }
+  if (btnInsp) {
+    btnInsp.classList.toggle('active', followMode);
+    btnInsp.textContent = followMode ? 'Following' : 'Follow';
+  }
+  if (!pill) return;
+
+  if (followMode) {
+    if (statusEl) {
+      if (renderer.selectedId > 0 && !selectedDeceased) {
+        statusEl.textContent = `Following #${renderer.selectedId}`;
+      } else if (renderer.selectedId > 0 && selectedDeceased) {
+        statusEl.textContent = `Follow Mode • #${renderer.selectedId} deceased (click a creature)`;
+      } else {
+        statusEl.textContent = 'Follow Mode • Click a creature';
+      }
     }
+    pill.classList.remove('hidden');
   } else {
     pill.classList.add('hidden');
-    btn.textContent = 'Follow';
+  }
+}
+
+function frameSelectedIfFar() {
+  if (renderer.camera.distance > 420) {
+    renderer.camera.distance = 220;
+    renderer.camera.pitch = Math.min(renderer.camera.pitch, 0.62);
+  }
+}
+
+function setFollowMode(enabled, { frame = true, announce = false } = {}) {
+  const next = Boolean(enabled);
+  const changed = next !== followMode;
+  followMode = next;
+  if (followMode && frame && renderer.selectedId > 0 && !selectedDeceased) {
+    frameSelectedIfFar();
+    sendCameraView(true);
+  }
+  updateFollowUi();
+  if (announce && changed) {
+    if (followMode) {
+      showToast(
+        renderer.selectedId > 0 && !selectedDeceased
+          ? `Follow Mode ON — tracking #${renderer.selectedId}`
+          : 'Follow Mode ON — click any creature to follow'
+      );
+    } else {
+      showToast('Follow Mode OFF');
+    }
   }
 }
 
@@ -137,23 +205,24 @@ const conn = new SimConnection({
     }
   },
   onBinary(buf) {
-    const ev = state.decodeBinary(buf);
+    const ev = state.decodeBinary(buf, performance.now());
     if (!ev) return;
     if (ev.type === 'world_init') {
       syncClimateSlidersFromWorld(ev.world);
+      renderer.setProjectionMode('ortho');
+      updateProjectionButton();
       renderer.fitWorld(ev.world);
       renderer.selectedId = 0;
       renderer.inspectorData = null;
-      setFollow(0);
+      selectedFallbackPos = null;
+      selectedDeceased = false;
+      setFollowMode(false);
       inspector.clear();
       charts.reset();
       conn.send({ cmd: 'set_overlays', mask: computeOverlayMask() });
       sendCameraView(true);
     } else if (ev.type === 'frame_delta') {
       updateTopbarMeta(ev.meta);
-      if (followEntityId > 0 && !state.entities.has(followEntityId)) {
-        setFollow(0);
-      }
     }
   },
   onJson(msg) {
@@ -162,29 +231,62 @@ const conn = new SimConnection({
       renderer.inspectorData = msg;
       if (msg.found && msg.id > 0) {
         renderer.selectedId = msg.id;
+        selectedDeceased = false;
+        if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+          selectedFallbackPos = {
+            id: msg.id,
+            x: msg.x,
+            y: msg.y,
+            z: Number.isFinite(msg.z) ? msg.z : (state.world ? state.world.seaZ : 60),
+          };
+        }
       } else if (!msg.found && msg.id === renderer.selectedId) {
-        if (followEntityId === msg.id) setFollow(0);
+        selectedDeceased = true;
+        selectedFallbackPos = null;
       }
+      updateFollowUi();
       inspector.update(msg);
     } else if (msg.type === 'picked') {
       if (msg.found) {
         renderer.selectedId = msg.id;
+        selectedDeceased = false;
+        if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+          selectedFallbackPos = {
+            id: msg.id,
+            x: msg.x,
+            y: msg.y,
+            z: Number.isFinite(msg.z) ? msg.z : (state.world ? state.world.seaZ : 60),
+          };
+        } else {
+          selectedFallbackPos = null;
+        }
+        if (followMode) {
+          frameSelectedIfFar();
+          sendCameraView(true);
+        }
+        updateFollowUi();
         switchTab('inspector');
       } else {
         renderer.selectedId = 0;
         renderer.inspectorData = null;
-        setFollow(0);
+        selectedFallbackPos = null;
+        selectedDeceased = false;
+        updateFollowUi();
         inspector.clear();
       }
     } else if (msg.type === 'located') {
       if (msg.found) {
+        const tz = msg.z !== undefined ? msg.z : (state.world ? state.world.seaZ : 60);
         renderer.selectedId = msg.id;
+        selectedDeceased = false;
+        selectedFallbackPos = { id: msg.id, x: msg.x, y: msg.y, z: tz };
         renderer.camera.targetX = msg.x;
         renderer.camera.targetY = msg.y;
-        renderer.camera.targetZ = msg.z !== undefined ? msg.z : (state.world ? state.world.seaZ : 60);
-        renderer.camera.distance = Math.min(renderer.camera.distance, 190);
+        renderer.camera.targetZ = tz;
+        renderer.camera.distance = Math.min(renderer.camera.distance, 210);
         renderer.camera.pitch = Math.min(renderer.camera.pitch, 0.58);
-        setFollow(msg.id);
+        setFollowMode(true, { frame: false });
+        sendCameraView(true);
         switchTab('inspector');
       } else {
         showToast('No living creature found in that species clade.');
@@ -244,18 +346,60 @@ document.getElementById('btn-turbo').addEventListener('click', () => {
   conn.send({ cmd: 'set_speed', turbo: nextTurbo });
 });
 
-document.getElementById('sel-quality').addEventListener('change', (ev) => {
-  renderer.setQuality(ev.target.value);
-  showToast(`Renderer quality: ${ev.target.value.toUpperCase()}`);
-});
+const selQuality = document.getElementById('sel-quality');
+if (selQuality) {
+  renderer.setQuality(selQuality.value || 'pixel2x');
+  selQuality.addEventListener('change', (ev) => {
+    renderer.setQuality(ev.target.value);
+    showToast(`Pixel-3D mode: ${ev.target.value.toUpperCase()}`);
+  });
+}
+
+const btnRotCcw = document.getElementById('btn-rot-ccw');
+if (btnRotCcw) {
+  btnRotCcw.addEventListener('click', () => {
+    renderer.rotateSnap(-1);
+    sendCameraView(true);
+  });
+}
+
+const btnRotCw = document.getElementById('btn-rot-cw');
+if (btnRotCw) {
+  btnRotCw.addEventListener('click', () => {
+    renderer.rotateSnap(1);
+    sendCameraView(true);
+  });
+}
+
+const btnProj = document.getElementById('btn-proj');
+if (btnProj) {
+  updateProjectionButton();
+  btnProj.addEventListener('click', () => {
+    const next = renderer.toggleProjection();
+    updateProjectionButton();
+    sendCameraView(true);
+    showToast(next === 'ortho' ? 'Orthographic Isometric Camera' : 'Perspective Chase Camera');
+  });
+}
+
+const btnFollowMode = document.getElementById('btn-follow-mode');
+if (btnFollowMode) {
+  btnFollowMode.addEventListener('click', () => {
+    setFollowMode(!followMode, { announce: true });
+  });
+}
 
 document.getElementById('btn-fit').addEventListener('click', () => {
-  setFollow(0);
+  setFollowMode(false);
+  renderer.setProjectionMode('ortho');
+  updateProjectionButton();
   renderer.fitWorld(state.world);
+  sendCameraView(true);
 });
 
 document.getElementById('btn-topdown').addEventListener('click', () => {
   renderer.setTopDown(state.world);
+  sendCameraView(true);
 });
 
 // Overlays
@@ -287,10 +431,9 @@ brushRadInput.addEventListener('input', () => {
 
 // Inspector Action Buttons
 document.getElementById('btn-follow').addEventListener('click', () => {
-  if (followEntityId > 0) setFollow(0);
-  else if (renderer.selectedId > 0) setFollow(renderer.selectedId);
+  setFollowMode(!followMode, { announce: true });
 });
-document.getElementById('btn-unfollow').addEventListener('click', () => setFollow(0));
+document.getElementById('btn-unfollow').addEventListener('click', () => setFollowMode(false));
 
 document.getElementById('btn-insp-mutate').addEventListener('click', () => {
   if (renderer.selectedId > 0) {
@@ -302,7 +445,9 @@ document.getElementById('btn-insp-mutate').addEventListener('click', () => {
 document.getElementById('btn-insp-kill').addEventListener('click', () => {
   if (renderer.selectedId > 0) {
     conn.send({ cmd: 'kill_entity', id: renderer.selectedId });
-    setFollow(0);
+    selectedDeceased = true;
+    selectedFallbackPos = null;
+    updateFollowUi();
   }
 });
 
@@ -423,7 +568,7 @@ document.getElementById('btn-reset-world').addEventListener('click', () => {
 // --- 3D Viewport Pointer / Orbit / Pan / Touch / Wheel Interaction ---
 
 let pointerDown = false;
-let dragMode = 'none'; // 'pan' | 'orbit' | 'tool'
+let dragMode = 'none'; // 'pan' | 'orbit' | 'tool' | 'pinch'
 let dragMoved = false;
 let downPt = { x: 0, y: 0 };
 let lastPt = { x: 0, y: 0 };
@@ -438,7 +583,6 @@ async function applyToolAt(sx, sy, wp, isInitialClick) {
 
   if (activeTool === 'select') {
     if (isInitialClick) {
-      // Exact 3D ray picking against all articulated creatures!
       const ray = renderer.screenToRay(sx, sy);
       const maxDist = Math.max(12, Math.min(80, renderer.camera.distance * 0.032));
       conn.send({
@@ -474,6 +618,9 @@ async function applyToolAt(sx, sy, wp, isInitialClick) {
         const j = await res.json();
         if (j.ok) {
           renderer.selectedId = j.id;
+          selectedDeceased = false;
+          selectedFallbackPos = { id: j.id, x: wp.x, y: wp.y, z: wp.z };
+          updateFollowUi();
           conn.send({ cmd: 'select_entity', id: j.id });
           showToast(`Spawned ${importedGenomeName} as #${j.id}`);
         } else {
@@ -550,7 +697,7 @@ glCanvas.addEventListener('pointerdown', (ev) => {
     dragMode = 'tool';
   }
 
-  const wp = renderer.screenToWorld(sx, sy, state);
+  const wp = renderer.pickWorld(sx, sy);
   renderer.cursorWorld = wp;
   if (dragMode === 'tool') {
     applyToolAt(sx, sy, wp, true);
@@ -561,7 +708,7 @@ glCanvas.addEventListener('pointermove', (ev) => {
   const rect = glCanvas.getBoundingClientRect();
   const sx = ev.clientX - rect.left;
   const sy = ev.clientY - rect.top;
-  const wp = renderer.screenToWorld(sx, sy, state);
+  const wp = renderer.pickWorld(sx, sy);
   renderer.cursorWorld = wp;
 
   if (activePointers.has(ev.pointerId)) {
@@ -582,10 +729,10 @@ glCanvas.addEventListener('pointermove', (ev) => {
     }
     const mdx = mid.x - pinchLastMid.x;
     const mdy = mid.y - pinchLastMid.y;
-    if (followEntityId > 0) {
+    if (isActivelyFollowing()) {
       renderer.orbitDelta(mdx, mdy);
     } else {
-      renderer.panScreenDelta(mdx, mdy, state.world, state.fields);
+      renderer.panScreenDelta(mdx, mdy, state.world);
     }
     pinchLastMid = mid;
     return;
@@ -598,11 +745,10 @@ glCanvas.addEventListener('pointermove', (ev) => {
   if (dragMode === 'orbit') {
     renderer.orbitDelta(dx, dy);
   } else if (dragMode === 'pan') {
-    if (followEntityId > 0) {
-      // Orbit smoothly around followed creature when dragging!
+    if (isActivelyFollowing()) {
       renderer.orbitDelta(dx, dy);
     } else {
-      renderer.panScreenDelta(dx, dy, state.world, state.fields);
+      renderer.panScreenDelta(dx, dy, state.world);
     }
   } else if (dragMode === 'tool') {
     applyToolAt(sx, sy, wp, false);
@@ -617,7 +763,7 @@ function onPointerEnd(ev) {
   activePointers.delete(ev.pointerId);
 
   if (ev.type === 'pointerup' && pointerDown && activeTool === 'select' && dragMode === 'pan' && !dragMoved && ev.button === 0 && activePointers.size === 0) {
-    const wp = renderer.screenToWorld(sx, sy, state);
+    const wp = renderer.pickWorld(sx, sy);
     applyToolAt(sx, sy, wp, true);
   }
   if (activePointers.size === 1) {
@@ -644,42 +790,77 @@ glCanvas.addEventListener('wheel', (ev) => {
   const rect = glCanvas.getBoundingClientRect();
   const sx = ev.clientX - rect.left;
   const sy = ev.clientY - rect.top;
-  const wp = followEntityId > 0 ? null : renderer.screenToWorld(sx, sy, state);
+  const wp = isActivelyFollowing() ? null : renderer.pickWorld(sx, sy);
   const factor = ev.deltaY < 0 ? 0.87 : 1.15;
   renderer.zoomBy(factor, wp, state.world);
 }, { passive: false });
 
-// Keyboard Shortcuts & Smooth 3D WASD/QE Camera Flight
+// Keyboard Shortcuts & Smooth 3D WASD / Q/E Snap-or-Orbit Navigation
 window.addEventListener('keydown', (ev) => {
   if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'TEXTAREA')) {
     return;
   }
+  if (ev.code === 'KeyQ' && !ev.repeat) {
+    qHoldStartMs = performance.now();
+  } else if (ev.code === 'KeyE' && !ev.repeat) {
+    eHoldStartMs = performance.now();
+  }
   keysHeld.add(ev.code);
+
   if (ev.code === 'Space') {
     ev.preventDefault();
     conn.send({ cmd: 'set_pause', paused: !state.frameMeta.paused });
   } else if (ev.key === '.') {
     conn.send({ cmd: 'step', count: 1 });
+  } else if (ev.key === 'c' || ev.key === 'C') {
+    setFollowMode(!followMode, { announce: true });
   } else if (ev.key === 'f' || ev.key === 'F') {
-    setFollow(0);
+    setFollowMode(false);
+    renderer.setProjectionMode('ortho');
+    updateProjectionButton();
     renderer.fitWorld(state.world);
+    sendCameraView(true);
   } else if (ev.key === 'v' || ev.key === 'V') {
     renderer.setTopDown(state.world);
+    sendCameraView(true);
+  } else if (ev.key === 'p' || ev.key === 'P') {
+    const next = renderer.toggleProjection();
+    updateProjectionButton();
+    sendCameraView(true);
+    showToast(next === 'ortho' ? 'Orthographic Isometric Camera' : 'Perspective Chase Camera');
   } else if (ev.key === 'Escape') {
-    setFollow(0);
+    setFollowMode(false);
     renderer.selectedId = 0;
     renderer.inspectorData = null;
+    selectedFallbackPos = null;
+    selectedDeceased = false;
     inspector.clear();
     conn.send({ cmd: 'select_entity', id: 0 });
   }
 });
 
 window.addEventListener('keyup', (ev) => {
+  const now = performance.now();
+  if (ev.code === 'KeyQ' && qHoldStartMs > 0) {
+    if (now - qHoldStartMs <= QE_HOLD_THRESHOLD_MS) {
+      renderer.rotateSnap(-1);
+      sendCameraView(true);
+    }
+    qHoldStartMs = 0;
+  } else if (ev.code === 'KeyE' && eHoldStartMs > 0) {
+    if (now - eHoldStartMs <= QE_HOLD_THRESHOLD_MS) {
+      renderer.rotateSnap(1);
+      sendCameraView(true);
+    }
+    eHoldStartMs = 0;
+  }
   keysHeld.delete(ev.code);
 });
 
 window.addEventListener('blur', () => {
   keysHeld.clear();
+  qHoldStartMs = 0;
+  eHoldStartMs = 0;
 });
 
 // --- Main 60 FPS Render Loop ---
@@ -687,18 +868,40 @@ const hudFpsEl = document.getElementById('hud-fps');
 let lastFpsDomUpdate = 0;
 let lastFrameTime = performance.now();
 let lastViewSendMs = 0;
-let lastSentX = -1e9, lastSentY = -1e9, lastSentDist = -1e9;
-const followPos = [0, 0, 0];
+let lastSentX = -1e9;
+let lastSentY = -1e9;
+let lastSentDist = -1e9;
+let lastSentYaw = -1e9;
+let lastSentPitch = -1e9;
+let lastSentProj = '';
+let lastSentPxPerU = -1e9;
+let lastSentVminX = -1e9;
+let lastSentVminY = -1e9;
+let lastSentVmaxX = -1e9;
+let lastSentVmaxY = -1e9;
+const followPos = [0, 0, 0, 0, 0, 0, 0];
 
 function sendCameraView(force = false, nowMs = performance.now()) {
   if (!state.world) return;
   if (!force && nowMs - lastViewSendMs < 100) return;
+
   const cam = renderer.camera;
+  const bounds = renderer.getViewBounds(state.world);
   const moved =
     force ||
-    Math.hypot(cam.targetX - lastSentX, cam.targetY - lastSentY) > Math.max(40, cam.distance * 0.04) ||
-    Math.abs(cam.distance - lastSentDist) > Math.max(30, lastSentDist * 0.05);
+    lastSentProj !== renderer.projectionMode ||
+    Math.hypot(cam.targetX - lastSentX, cam.targetY - lastSentY) > Math.max(20, cam.distance * 0.03) ||
+    Math.abs(cam.distance - lastSentDist) > Math.max(20, lastSentDist * 0.04) ||
+    Math.abs(cam.yaw - lastSentYaw) > 0.02 ||
+    Math.abs(cam.pitch - lastSentPitch) > 0.02 ||
+    Math.abs(bounds.px_per_u - lastSentPxPerU) > Math.max(0.01, lastSentPxPerU * 0.04) ||
+    Math.abs(bounds.vmin_x - lastSentVminX) > 25 ||
+    Math.abs(bounds.vmin_y - lastSentVminY) > 25 ||
+    Math.abs(bounds.vmax_x - lastSentVmaxX) > 25 ||
+    Math.abs(bounds.vmax_y - lastSentVmaxY) > 25;
+
   if (!moved) return;
+
   const aoi = Math.max(2600, Math.min(7500, cam.distance * 2.25));
   if (conn.send({
     cmd: 'set_view',
@@ -707,11 +910,64 @@ function sendCameraView(force = false, nowMs = performance.now()) {
     z: Math.round(cam.targetZ * 10) / 10,
     dist: Math.round(cam.distance * 10) / 10,
     aoi: Math.round(aoi),
+    px_per_u: Math.round(bounds.px_per_u * 10000) / 10000,
+    vmin_x: Math.round(bounds.vmin_x * 10) / 10,
+    vmin_y: Math.round(bounds.vmin_y * 10) / 10,
+    vmax_x: Math.round(bounds.vmax_x * 10) / 10,
+    vmax_y: Math.round(bounds.vmax_y * 10) / 10,
   })) {
     lastViewSendMs = nowMs;
     lastSentX = cam.targetX;
     lastSentY = cam.targetY;
     lastSentDist = cam.distance;
+    lastSentYaw = cam.yaw;
+    lastSentPitch = cam.pitch;
+    lastSentProj = renderer.projectionMode;
+    lastSentPxPerU = bounds.px_per_u;
+    lastSentVminX = bounds.vmin_x;
+    lastSentVminY = bounds.vmin_y;
+    lastSentVmaxX = bounds.vmax_x;
+    lastSentVmaxY = bounds.vmax_y;
+  }
+}
+
+function syncWasmInteractiveState() {
+  if (!wasmCore.ready) return;
+
+  const showBrush = Boolean(
+    renderer.cursorWorld &&
+    activeTool !== 'select' &&
+    activeTool !== 'pan' &&
+    activeTool !== 'orbit'
+  );
+  if (showBrush) {
+    const br = activeTool === 'spawn' ? 12 : renderer.brushRadius;
+    const col = activeTool === 'cull'
+      ? BRUSH_COL_CULL
+      : activeTool === 'sculpt_raise'
+        ? BRUSH_COL_RAISE
+        : activeTool === 'sculpt_lower'
+          ? BRUSH_COL_LOWER
+          : BRUSH_COL_DEFAULT;
+    wasmCore.setBrushState(1, renderer.cursorWorld.x, renderer.cursorWorld.y, br, col);
+  } else {
+    wasmCore.setBrushState(0, 0, 0, 64, BRUSH_COL_DEFAULT);
+  }
+
+  const insp = renderer.inspectorData;
+  if (renderer.selectedId > 0 && insp && insp.found && insp.id === renderer.selectedId && insp.vision) {
+    const vis = insp.vision;
+    const hitDist = (vis.target_class > 0 && vis.distance !== undefined) ? vis.distance : 1.0;
+    wasmCore.setVisionState(
+      1,
+      vis.max_range || 96,
+      vis.half_fov || 0.85,
+      hitDist,
+      vis.rel_angle || 0,
+      vis.rel_pitch || 0
+    );
+  } else {
+    wasmCore.setVisionState(0, 96, 0.85, 1.0, 0, 0);
   }
 }
 
@@ -726,28 +982,52 @@ function frameLoop(now) {
   if (keysHeld.has('KeyW') || keysHeld.has('ArrowUp')) panY += 1;
   if (keysHeld.has('KeyS') || keysHeld.has('ArrowDown')) panY -= 1;
   if (panX !== 0 || panY !== 0) {
-    setFollow(0);
+    if (isActivelyFollowing()) setFollowMode(false);
     const spd = 420 * dtSec;
-    renderer.panScreenDelta(panX * spd, panY * spd, state.world, state.fields);
+    renderer.panScreenDelta(panX * spd, panY * spd, state.world);
   }
-  if (keysHeld.has('KeyQ')) renderer.orbitDelta(-240 * dtSec, 0);
-  if (keysHeld.has('KeyE')) renderer.orbitDelta(240 * dtSec, 0);
+  if (keysHeld.has('KeyQ') && qHoldStartMs > 0 && (now - qHoldStartMs) > QE_HOLD_THRESHOLD_MS) {
+    renderer.orbitDelta(-240 * dtSec, 0);
+  }
+  if (keysHeld.has('KeyE') && eHoldStartMs > 0 && (now - eHoldStartMs) > QE_HOLD_THRESHOLD_MS) {
+    renderer.orbitDelta(240 * dtSec, 0);
+  }
   if (keysHeld.has('KeyR')) renderer.orbitDelta(0, 180 * dtSec);
   if (keysHeld.has('KeyT')) renderer.orbitDelta(0, -180 * dtSec);
 
-  // Smooth 3D Chase / Orbit Follow-Cam (tracks 60 FPS interpolated entity pose)
   const interpNow = performance.now();
-  if (followEntityId > 0) {
-    const ent = state.entities.get(followEntityId);
-    if (ent) {
-      renderer.getInterpolatedEntityPos(ent, state, interpNow, followPos);
+  if (isActivelyFollowing()) {
+    const pose = wasmCore.getEntityPose(renderer.selectedId, interpNow, followPos);
+    let tx;
+    let ty;
+    let tz;
+    if (pose) {
+      tx = pose[0];
+      ty = pose[1];
+      tz = pose[2];
+    } else if (selectedFallbackPos && selectedFallbackPos.id === renderer.selectedId) {
+      tx = selectedFallbackPos.x;
+      ty = selectedFallbackPos.y;
+      tz = selectedFallbackPos.z;
+    }
+    if (tx !== undefined) {
       const s = 1.0 - Math.exp(-dtSec * 12.0);
-      renderer.camera.targetX = lerp(renderer.camera.targetX, followPos[0], s);
-      renderer.camera.targetY = lerp(renderer.camera.targetY, followPos[1], s);
-      renderer.camera.targetZ = lerp(renderer.camera.targetZ, followPos[2], s);
+      const w = state.world;
+      if (w && w.topology === 0 && Math.abs(tx - renderer.camera.targetX) > w.worldWidth * 0.5) {
+        renderer.camera.targetX = tx;
+      } else {
+        renderer.camera.targetX = lerp(renderer.camera.targetX, tx, s);
+      }
+      if (w && w.topology === 0 && Math.abs(ty - renderer.camera.targetY) > w.worldHeight * 0.5) {
+        renderer.camera.targetY = ty;
+      } else {
+        renderer.camera.targetY = lerp(renderer.camera.targetY, ty, s);
+      }
+      renderer.camera.targetZ = lerp(renderer.camera.targetZ, tz, s);
     }
   }
 
+  syncWasmInteractiveState();
   renderer.render(state, interpNow);
   sendCameraView(false, now);
 
@@ -761,5 +1041,15 @@ function frameLoop(now) {
   requestAnimationFrame(frameLoop);
 }
 
-conn.connect();
-requestAnimationFrame(frameLoop);
+async function boot() {
+  try {
+    await wasmCore.init(262144);
+  } catch (err) {
+    showToast(`WASM core init failed: ${err && err.message ? err.message : String(err)}`);
+    throw err;
+  }
+  conn.connect();
+  requestAnimationFrame(frameLoop);
+}
+
+boot();

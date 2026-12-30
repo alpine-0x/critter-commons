@@ -721,6 +721,7 @@ const char* guess_mime_type(std::string_view path) noexcept {
     if (ends_with(path, ".svg")) return "image/svg+xml";
     if (ends_with(path, ".png")) return "image/png";
     if (ends_with(path, ".ico")) return "image/x-icon";
+    if (ends_with(path, ".wasm")) return "application/wasm";
     return "application/octet-stream";
 }
 

@@ -4,6 +4,7 @@
 #include "cc/persistence.hpp"
 #include "cc/protocol.hpp"
 #include "cc/server.hpp"
+#include "cc/wire_format.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -163,6 +165,24 @@ void test_http_static_and_persistence_endpoints() {
     CC_CHECK_EQ(r_m3d.status, 200);
     const auto r_mesh = http_request(port, "GET", "/js/meshes3d.js");
     CC_CHECK_EQ(r_mesh.status, 200);
+    const auto r_bridge = http_request(port, "GET", "/js/wasm_bridge.js");
+    CC_CHECK_EQ(r_bridge.status, 200);
+    CC_CHECK(r_bridge.headers.find("application/javascript") != std::string::npos);
+
+    const auto r_wasm = http_request(port, "GET", "/wasm/client_core.wasm");
+    CC_CHECK_EQ(r_wasm.status, 200);
+    CC_CHECK(r_wasm.headers.find("application/wasm") != std::string::npos);
+    CC_CHECK(r_wasm.body.size() >= 8U);
+    if (r_wasm.body.size() >= 8U) {
+        CC_CHECK_EQ(r_wasm.body[0], 0x00U);
+        CC_CHECK_EQ(r_wasm.body[1], static_cast<uint8_t>('a'));
+        CC_CHECK_EQ(r_wasm.body[2], static_cast<uint8_t>('s'));
+        CC_CHECK_EQ(r_wasm.body[3], static_cast<uint8_t>('m'));
+        CC_CHECK_EQ(r_wasm.body[4], 0x01U);
+        CC_CHECK_EQ(r_wasm.body[5], 0x00U);
+        CC_CHECK_EQ(r_wasm.body[6], 0x00U);
+        CC_CHECK_EQ(r_wasm.body[7], 0x00U);
+    }
 
     const auto r_404 = http_request(port, "GET", "/nonexistent");
     CC_CHECK_EQ(r_404.status, 404);
@@ -306,14 +326,18 @@ void test_websocket_binary_stream_and_commands() {
     std::vector<cc::WsFrame> frames;
     CC_CHECK(dec.feed(buf, frames) == cc::WsDecodeStatus::Ok);
 
-    // Wait for initial WORLD_INIT + FRAME_DELTA + FIELD_SNAPSHOT + phylogeny
+    // Wait for initial v4 WORLD_INIT + FRAME_DELTA + FIELD_SNAPSHOT + phylogeny
+    CC_CHECK_EQ(cc::kWireProtocolVersion, 4U);
     auto has_init_bundle = [](const std::vector<cc::WsFrame>& fs) {
         bool saw_init = false, saw_delta = false, saw_field = false, saw_phylo = false;
         for (const auto& f : fs) {
-            if (f.opcode == cc::WsOpcode::Binary && !f.payload.empty()) {
-                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit)) saw_init = true;
-                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta)) saw_delta = true;
-                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot)) saw_field = true;
+            if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 2U) {
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit) &&
+                    f.payload[1] == cc::kWireProtocolVersion) saw_init = true;
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                    f.payload[1] == cc::kWireProtocolVersion) saw_delta = true;
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FieldSnapshot) &&
+                    f.payload[1] == cc::kWireProtocolVersion) saw_field = true;
             } else if (f.opcode == cc::WsOpcode::Text) {
                 const std::string s(f.payload.begin(), f.payload.end());
                 if (s.find("\"type\":\"phylogeny\"") != std::string::npos) saw_phylo = true;
@@ -356,7 +380,7 @@ void test_websocket_binary_stream_and_commands() {
         return false;
     }));
 
-    // Send set_view AOI update + request_keyframe while paused -> must wake sim_thread and return v3 keyframe FRAME_DELTA with macro section
+    // Send set_view AOI update + request_keyframe while paused -> must wake sim_thread and return v4 keyframe FRAME_DELTA with macro section
     const size_t frames_before_kf = frames.size();
     const auto view_cmd = cc::ws_encode_text("{\"cmd\":\"set_view\",\"x\":64,\"y\":64,\"z\":50,\"dist\":180,\"aoi\":120}", true);
     const auto kf_cmd = cc::ws_encode_text("{\"cmd\":\"request_keyframe\"}", true);
@@ -424,7 +448,7 @@ void test_websocket_binary_stream_and_commands() {
     CC_CHECK(send_all(fd, climate_cmd.data(), climate_cmd.size()));
     CC_CHECK(send_all(fd, cull_cmd.data(), cull_cmd.size()));
 
-    // Verify sculpt_terrain triggers v2 FIELD_SNAPSHOT with kFieldLayerTerrain, and spawn emits picked (with z) + toast
+    // Verify sculpt_terrain triggers v4 FIELD_SNAPSHOT with kFieldLayerTerrain, and spawn emits picked (with z) + toast
     CC_CHECK(read_until_frames(fd, buf, dec, frames, 2000, [&](const std::vector<cc::WsFrame>& fs) {
         bool saw_toast = false;
         bool saw_picked = false;
@@ -475,7 +499,7 @@ void test_websocket_binary_stream_and_commands() {
         }));
     }
 
-    // Reset world with preset + origin -> expect fresh v2 WORLD_INIT with VolcanicAtoll + AquaticOrigin
+    // Reset world with preset + origin -> expect fresh v4 WORLD_INIT with VolcanicAtoll + AquaticOrigin
     const size_t frames_before_reset = frames.size();
     const auto reset_cmd = cc::ws_encode_text(
         "{\"cmd\":\"reset_world\",\"seed\":101,\"initial_entities\":30,\"world_size\":512,\"grid_size\":32,\"topology\":\"bounded\",\"preset\":\"volcanic_atoll\",\"origin\":\"aquatic\"}",
@@ -1130,6 +1154,170 @@ void test_sculpt_terrain_and_world_upload_coalescing() {
     CC_CHECK_EQ(server.client_count(), 0U);
 }
 
+uint16_t read_u16_ws(const uint8_t* p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U));
+}
+
+uint32_t read_u32_ws(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8U) |
+           (static_cast<uint32_t>(p[2]) << 16U) |
+           (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+struct WsV4DeltaSummary {
+    uint8_t flags = 0;
+    uint32_t rem_cnt = 0;
+    uint32_t st_cnt = 0;
+    uint32_t kin_cnt = 0;
+    uint32_t macro_cnt = 0;
+    std::vector<std::pair<float, float>> macro_xy;
+};
+
+WsV4DeltaSummary parse_ws_v4_delta(const std::vector<uint8_t>& pkt, float world_w, float world_h) {
+    WsV4DeltaSummary s{};
+    if (pkt.size() < cc::kWireFrameDeltaHdrBytes) return s;
+    s.flags = pkt[2];
+    size_t off = cc::kWireFrameDeltaHdrBytes;
+    s.rem_cnt = read_u32_ws(pkt.data() + off); off += 4U + s.rem_cnt * 4U;
+    s.st_cnt = read_u32_ws(pkt.data() + off); off += 4U;
+    for (uint32_t i = 0; i < s.st_cnt; ++i) {
+        const uint8_t seg_cnt = pkt[off + 28U];
+        off += cc::kWireStructEntHdrBytes + static_cast<size_t>(seg_cnt) * cc::kWireSegBytes;
+    }
+    s.kin_cnt = read_u32_ws(pkt.data() + off); off += 4U + s.kin_cnt * cc::kWireNearKinBytes;
+    s.macro_cnt = read_u32_ws(pkt.data() + off); off += 4U;
+    if ((s.flags & cc::kFrameFlagHasMacro) != 0U) {
+        for (uint32_t i = 0; i < s.macro_cnt; ++i) {
+            const float mx = (static_cast<float>(read_u16_ws(pkt.data() + off)) / 65535.0f) * world_w;
+            const float my = (static_cast<float>(read_u16_ws(pkt.data() + off + 2U)) / 65535.0f) * world_h;
+            s.macro_xy.emplace_back(mx, my);
+            off += cc::kWireMacroBytes;
+        }
+    }
+    return s;
+}
+
+void test_set_view_zoom_macro_promotion_and_paused_pan() {
+    cc::WorldConfig cfg{};
+    cfg.world_width = 512.0f;
+    cfg.world_height = 512.0f;
+    cfg.grid_width = 32;
+    cfg.grid_height = 32;
+    cfg.initial_entities = 40;
+    cfg.max_entities = 256;
+    cfg.initial_micro_fauna = 24;
+    cfg.num_threads = 2;
+    cfg.seed = 9191;
+
+    auto sim = std::make_unique<cc::Simulation>(cfg);
+    const uint64_t sel_eid = sim->entities().id[0];
+
+    cc::ServerConfig scfg{};
+    scfg.bind_host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.start_paused = true;
+
+    cc::SimServer server(std::move(sim), scfg);
+    CC_CHECK(server.start());
+    const uint16_t port = server.bound_port();
+
+    std::vector<uint8_t> buf;
+    cc::WsFrameDecoder dec(16U * 1024U * 1024U, false);
+    std::vector<cc::WsFrame> frames;
+    const int fd = connect_ws_client(port, buf, dec, frames);
+    CC_CHECK(fd >= 0);
+
+    // Wait for initial WORLD_INIT + FRAME_DELTA while paused
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 2500, [](const std::vector<cc::WsFrame>& fs) {
+        bool saw_init = false, saw_delta = false;
+        for (const auto& f : fs) {
+            if (f.opcode == cc::WsOpcode::Binary && f.payload.size() >= 2U) {
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::WorldInit)) saw_init = true;
+                if (f.payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta)) saw_delta = true;
+            }
+        }
+        return saw_init && saw_delta;
+    }));
+
+    // Select an entity so we verify it stays in Near-AOI during zoom-out macro promotion
+    const size_t idx_before_sel = frames.size();
+    const auto sel_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"select_entity\",\"id\":" + std::to_string(sel_eid) + "}", true
+    );
+    CC_CHECK(send_all(fd, sel_cmd.data(), sel_cmd.size()));
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_sel; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Text) {
+                const std::string s(fs[i].payload.begin(), fs[i].payload.end());
+                if (s.find("\"type\":\"inspector\"") != std::string::npos) return true;
+            }
+        }
+        return false;
+    }));
+
+    // Send set_view with zoom-out px_per_u=0.12 (< 0.20) & full-world bounds while PAUSED (no request_keyframe!)
+    const size_t idx_before_zoom = frames.size();
+    const auto zoom_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"set_view\",\"x\":256,\"y\":256,\"z\":100,\"dist\":2000,\"aoi\":4500,"
+        "\"px_per_u\":0.12,\"vmin_x\":0,\"vmin_y\":0,\"vmax_x\":512,\"vmax_y\":512}",
+        true
+    );
+    CC_CHECK(send_all(fd, zoom_cmd.data(), zoom_cmd.size()));
+    WsV4DeltaSummary zoom_sum{};
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_zoom; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary &&
+                fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                (fs[i].payload[2] & cc::kFrameFlagHasMacro) != 0U) {
+                zoom_sum = parse_ws_v4_delta(fs[i].payload, 512.0f, 512.0f);
+                return zoom_sum.macro_cnt > 0U;
+            }
+        }
+        return false;
+    }));
+    // Selected entity stayed in Near-AOI; remaining 39 entities were removed from Near-AOI & promoted to Macro!
+    CC_CHECK_EQ(zoom_sum.rem_cnt, 39U);
+    CC_CHECK_EQ(zoom_sum.macro_cnt, 39U);
+
+    // Pan/narrow viewport bounds while still PAUSED -> must wake sim and stream AABB-culled macro frame
+    const size_t idx_before_pan = frames.size();
+    const auto pan_cmd = cc::ws_encode_text(
+        "{\"cmd\":\"set_view\",\"x\":100,\"y\":100,\"z\":100,\"dist\":2000,\"aoi\":4500,"
+        "\"px_per_u\":0.12,\"vmin_x\":0,\"vmin_y\":0,\"vmax_x\":180,\"vmax_y\":180}",
+        true
+    );
+    CC_CHECK(send_all(fd, pan_cmd.data(), pan_cmd.size()));
+    WsV4DeltaSummary pan_sum{};
+    bool saw_pan_frame = false;
+    CC_CHECK(read_until_frames(fd, buf, dec, frames, 1500, [&](const std::vector<cc::WsFrame>& fs) {
+        for (size_t i = idx_before_pan; i < fs.size(); ++i) {
+            if (fs[i].opcode == cc::WsOpcode::Binary &&
+                fs[i].payload.size() >= cc::kWireFrameDeltaHdrBytes &&
+                fs[i].payload[0] == static_cast<uint8_t>(cc::WireMsgType::FrameDelta) &&
+                (fs[i].payload[2] & cc::kFrameFlagHasMacro) != 0U) {
+                pan_sum = parse_ws_v4_delta(fs[i].payload, 512.0f, 512.0f);
+                saw_pan_frame = true;
+                return true;
+            }
+        }
+        return false;
+    }));
+    CC_CHECK(saw_pan_frame);
+    CC_CHECK(pan_sum.macro_cnt < 39U);
+    for (const auto& xy : pan_sum.macro_xy) {
+        CC_CHECK(xy.first >= -0.5f && xy.first <= 180.5f);
+        CC_CHECK(xy.second >= -0.5f && xy.second <= 180.5f);
+    }
+
+    const auto close_fr = cc::ws_encode_frame(cc::WsOpcode::Close, nullptr, 0, true);
+    (void)send_all(fd, close_fr.data(), close_fr.size());
+    ::close(fd);
+    server.stop();
+    CC_CHECK_EQ(server.client_count(), 0U);
+}
+
 } // namespace
 
 int main() {
@@ -1137,5 +1325,6 @@ int main() {
     CC_RUN_TEST(test_websocket_binary_stream_and_commands);
     CC_RUN_TEST(test_paused_analytics_no_duplicate_spam);
     CC_RUN_TEST(test_sculpt_terrain_and_world_upload_coalescing);
+    CC_RUN_TEST(test_set_view_zoom_macro_promotion_and_paused_pan);
     return cc_test::summary("server_integration");
 }

@@ -1,6 +1,6 @@
 # Critter Commons 3D — Agent Guide
 
-Zero-dependency C++20 3D amphibious & aerial artificial-life simulator with articulated segment-tree creatures, eroded multi-biome continental heightfield terrain (up to `1024×1024` / `16384×16384`), plastic CTRNN brains, unlocked parallel multi-threading (`FastParallel` default + opt-in `StrictBitwise` determinism), v3 binary persistence/protocol, and an embedded 4-tier LOD instanced WebGL2 browser UI capable of 50,000–100,000+ living organisms.
+Zero-dependency C++20 3D amphibious & aerial artificial-life simulator with articulated segment-tree creatures, eroded multi-biome continental heightfield terrain (up to `1024×1024` / `16384×16384`), plastic CTRNN brains, unlocked parallel multi-threading (`FastParallel` default + opt-in `StrictBitwise` determinism), `.ccworld`/`.ccgenome` v3 binary persistence, Wire Protocol v4, a freestanding `wasm32` C++20 client core (`client_core.wasm`), and an embedded Isometric Pixel-3D WebGL2 browser UI (90s Maxis field-workstation theme) capable of 50,000–100,000+ living organisms.
 
 > **Current architecture note**: Milestones 5–9 upgraded the engine in-place from 2D hex-cells to **3D articulated segment trees** (`kMaxBodySegments = 24`). Some legacy aliases (`CellType = OrganType`, `kMaxBodyCells = kMaxBodySegments`, `tests/test_cells_and_physics.cpp`) and older Milestone 1–4 sections in `README.md` still use "cell" terminology — treat the headers in `include/cc/` as the source of truth.
 
@@ -37,9 +37,10 @@ Lower-level build helper (`scripts/build.sh`):
 | Morphology & Brains | `include/cc/morphology.hpp`, `brain.hpp`, `genetics.hpp` + `src/` | 24-segment 3D trees, 40 B `SegmentPose` CPG FK, Q3.12 plastic CTRNN brains, mutation/crossover, `PhylogenyTracker` |
 | Simulation Core | `include/cc/entity_pool.hpp`, `spatial_hash.hpp`, `micro_fauna.hpp`, `acoustics.hpp`, `field_grid.hpp`, `thread_pool.hpp`, `simulation.hpp` + `src/` | Zero-alloc SoA pool + O(1) ID table, sparse/parallel CSR broadphases, eroded heightfield & atomic ecology, spin-then-park `ThreadPool`, `FastParallel` / `StrictBitwise` `Simulation::step()` |
 | Persistence | `include/cc/persistence.hpp`, `src/persistence.cpp` | `.ccworld` (`CCWD` v3) and `.ccgenome` (`CCGN` v3) binary snapshots with FNV-1a checksums |
-| Server & Protocol | `include/cc/net_utils.hpp`, `protocol.hpp`, `server.hpp`, `embedded_assets.hpp` + `src/` | Built-in HTTP/1.1 + RFC 6455 WebSocket server, camera-AOI binary protocol v3 delta encoder + macro impostors + terrain patches, compile-time `web/` embedder |
-| WebGL2 Frontend | `web/index.html`, `web/styles.css`, `web/js/{app,protocol,math3d,meshes3d,renderer,inspector,charts}.js` | Zero-dependency ES-Module instanced WebGL2 renderer (frustum culling + 4-tier creature LODs + macro GPU buffer), client-side deterministic FK, inspector & charts |
-| CLI & Tests | `src/main.cpp`, `tests/test_framework.hpp`, `tests/test_*.cpp` | Headless CLI/benchmark/server entrypoint + 15 CTest suites |
+| Server & Protocol | `include/cc/wire_format.hpp`, `net_utils.hpp`, `protocol.hpp`, `server.hpp`, `embedded_assets.hpp` + `src/` | Shared v4 wire contract, HTTP/1.1 + RFC 6455 WebSocket server, zoom/viewport-filtered v4 delta encoder (`40 B` `C_Near` + `8 B` `C_Macro`) + terrain patches, compile-time `web/` + `/wasm/client_core.wasm` embedder |
+| WASM Client Core | `include/cc/wasm_client_core.hpp`, `src/wasm/client_core.cpp`, `web/js/wasm_bridge.js` | Freestanding `wasm32` (`-nostdlib -msimd128 -ffast-math`) linear-arena client engine: bounds-checked v4 packet decode, SIMD frustum culling, `64×64` terraced terrain chunks, 60 FPS CPG FK, LOD2 folding, raycasting & packed VBOs |
+| WebGL2 Frontend | `web/index.html`, `web/styles.css`, `web/js/{app,protocol,math3d,meshes3d,renderer,inspector,charts}.js` | Zero-dependency ES-Module Isometric Pixel-3D WebGL2 renderer (`pixelFbo` + 1px depth/ID ink outlines + 4×4 Bayer dithering, 11-organ faceted atlas, ortho iso + perspective toggle), 90s Maxis UI (`#world-labels`), inspector & charts |
+| CLI & Tests | `src/main.cpp`, `tests/test_framework.hpp`, `tests/test_*.cpp` | Headless CLI/benchmark/server entrypoint + 16 CTest suites (including native `test_client_core`) |
 
 ## Hard Invariants (Do Not Violate)
 
@@ -59,15 +60,15 @@ Lower-level build helper (`scripts/build.sh`):
 Before finishing any change, verify all coupled locations (and run `./scripts/check.sh --invariants-only`):
 
 - **Adding/modifying an `EntityPool` SoA field**: Update `include/cc/entity_pool.hpp` → `EntityPool::init()` → `EntityPool::spawn()` → **`EntityPool::copy_dense_entry()`** (swap-and-pop despawn silently corrupts state if missed!) → `src/persistence.cpp` (if persisted) → `Simulation::compute_state_hash()`.
-- **Changing CPG / Forward Kinematics or Euler/Quat math**: Update both `src/morphology.cpp` (`evaluate_segment_poses`) and `web/js/math3d.js` (`evaluateCreatureFK`, `quatFromEulerYXZ`, `computeWaterBlend`) identically.
-- **Changing binary wire protocol v3 or enums (`OrganType`, `BiomeType`, `MapPreset`, `StartOrigin`, `FIELD_LAYER`)**: Update `include/cc/protocol.hpp`, `src/protocol.cpp`, `web/js/protocol.js`, and `tests/test_net_and_protocol.cpp`.
-- **Adding a file under `web/`**: Add it to `CC_WEB_ASSETS` in `CMakeLists.txt` so `cc_embed_assets` compiles it into the binary.
+- **Changing CPG / Forward Kinematics or Euler/Quat math**: Update `src/morphology.cpp` (`evaluate_segment_poses`), `src/wasm/client_core.cpp` (WASM 3D CPG FK), `web/js/math3d.js` (`evaluateCreatureFK`, `quatFromEulerYXZ`, `computeWaterBlend`), and shared constants in `include/cc/wire_format.hpp` identically.
+- **Changing binary wire protocol v4 or enums (`OrganType`, `BiomeType`, `MapPreset`, `StartOrigin`, `FIELD_LAYER`)**: Update `include/cc/wire_format.hpp`, `include/cc/protocol.hpp`, `src/protocol.cpp`, `include/cc/wasm_client_core.hpp`, `src/wasm/client_core.cpp`, `web/js/wasm_bridge.js`, `web/js/protocol.js`, `tests/test_net_and_protocol.cpp`, and `tests/test_client_core.cpp`.
+- **Adding a file under `web/`**: Add it to `CC_WEB_ASSETS` in `CMakeLists.txt` so `cc_embed_assets` compiles it into the binary (and never store generated `.wasm` inside `web/`).
 - **Adding a `WorldConfig`, `SegmentGene`, `PhysiologyTraits`, or `Simulation` counter field**: Update `WorldConfig::validate()` (if config), `src/persistence.cpp` (`WorldPersistenceAccess`), `compute_state_hash()`, and `tests/test_persistence.cpp`.
 - **Adding a test file under `tests/`**: Register it with `cc_add_test(...)` in `CMakeLists.txt`.
 
 ## Detailed Docs & Skills (Read On Demand)
 
 - **Architecture, `simulation.cpp` landmarks, math & threading**: [docs/architecture.md](docs/architecture.md)
-- **Wire protocol v3, WS/REST API & WebGL2 frontend**: [docs/protocol-and-frontend.md](docs/protocol-and-frontend.md)
+- **Wire protocol v4, WS/REST API, WASM core & Pixel-3D frontend**: [docs/protocol-and-frontend.md](docs/protocol-and-frontend.md)
 - **Persistence v3 formats & subsystem change checklists**: [docs/persistence-and-invariants.md](docs/persistence-and-invariants.md)
 - **Workspace skills (`.agents/skills/`)**: `verify-change`, `edit-simulation`, `edit-protocol-and-ui`

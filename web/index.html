@@ -40,10 +40,10 @@
       </div>
 
       <div class="header-actions">
-        <select id="sel-quality" class="select" title="3D Renderer Quality">
-          <option value="high">High</option>
-          <option value="balanced" selected>Balanced</option>
-          <option value="fast">Fast</option>
+        <select id="sel-quality" class="select" title="Pixel-3D Style & Resolution">
+          <option value="pixel2x" selected>Pixel 2x</option>
+          <option value="pixel3x">Pixel 3x</option>
+          <option value="crisp1x">Crisp 1x</option>
         </select>
         <button id="btn-save-world" class="btn" title="Download .ccworld Snapshot">Save</button>
         <button id="btn-load-world" class="btn" title="Upload .ccworld Snapshot">Load</button>
@@ -58,7 +58,7 @@
       <!-- Viewport Container -->
       <main id="viewport-wrap">
         <canvas id="gl-canvas"></canvas>
-        <canvas id="hud-canvas"></canvas>
+        <div id="world-labels" class="world-labels"></div>
 
         <!-- Left Floating God-Mode Tool Palette -->
         <aside id="tool-palette" class="floating-bar">
@@ -129,14 +129,19 @@
           <button class="ov-btn" data-ov="phero" title="3-Channel Pheromone RGB Plumes">Pheromones</button>
           <button class="ov-btn active" data-ov="vision" title="Selected Creature 3D Eye Vision Cone & Ray">Vision</button>
           <button class="ov-btn active" data-ov="social" title="Alpha Crowns, Herd Halos, Family Tethers & Pack Hunt Lines">Social</button>
+          <button class="ov-btn" data-ov="acoustics" title="Expanding Vocalization &amp; Shockwave Rings (Red = Alarm, Pink = Courtship, Cyan = Rally / Shock)">Waves</button>
           <div class="tool-sep-v"></div>
+          <button id="btn-follow-mode" class="ov-btn" title="Follow Selected Creature Mode (C)">Follow</button>
+          <button id="btn-rot-ccw" class="ov-btn" title="Rotate Isometric Camera -45° (Q)">⟲ 45°</button>
+          <button id="btn-rot-cw" class="ov-btn" title="Rotate Isometric Camera +45° (E)">⟳ 45°</button>
+          <button id="btn-proj" class="ov-btn" title="Toggle Orthographic / Perspective Projection (P)">Ortho</button>
           <button id="btn-topdown" class="ov-btn" title="Snap to Top-Down Overview (V)">Top-Down</button>
-          <button id="btn-fit" class="ov-btn" title="Reset 3D Isometric World View (F)">Fit 3D</button>
+          <button id="btn-fit" class="ov-btn" title="Reset 3D Isometric World View (F)">Fit Iso</button>
         </div>
 
         <!-- Follow Camera Pill -->
         <div id="follow-pill" class="hidden">
-          <span>3D Orbit Follow #<strong id="follow-id">0</strong></span>
+          <span id="follow-status">Follow Mode</span>
           <button id="btn-unfollow" class="btn-xs">Stop</button>
         </div>
 
@@ -170,7 +175,7 @@
                 <div class="insp-sub" id="insp-sub">Age 0t • v=0.0</div>
               </div>
               <div class="insp-actions">
-                <button id="btn-follow" class="btn-xs">Follow</button>
+                <button id="btn-follow" class="btn-xs" title="Toggle Follow Selected Creature Mode (C)">Follow</button>
                 <button id="btn-insp-mutate" class="btn-xs">Mutate</button>
                 <button id="btn-insp-export" class="btn-xs">Export</button>
                 <button id="btn-insp-kill" class="btn-xs danger">Kill</button>

@@ -13,12 +13,6 @@ namespace cc {
 
 namespace {
 
-constexpr float kWireSegLenMax = 14.0f;
-constexpr float kWireSegRadMax = 5.5f;
-constexpr float kWireCpgFreqMax = 4.0f;
-constexpr float kWireCpgWaterScaleMax = 2.5f;
-constexpr float kWireCpgAmpMax = 1.25f;
-
 struct ByteWriter {
     std::vector<uint8_t> buf;
     size_t pos = 0;
@@ -135,6 +129,86 @@ void write_terrain_layers(ByteWriter& w, const FieldGrid& fg, float elev_max, fl
         max_flow = std::max(max_flow, std::max(std::abs(fvx[i]), std::abs(fvy[i])));
     }
     return (max_flow < 1e-4f) ? 1.0f : max_flow;
+}
+
+[[nodiscard]] inline bool in_view_bounds(
+    float x,
+    float y,
+    const ClientViewState& view,
+    float world_w,
+    float world_h,
+    Topology topo
+) noexcept {
+    if (!view.has_bounds) {
+        return true;
+    }
+    if (topo == Topology::Bounded) {
+        return x >= view.view_min_x && x <= view.view_max_x &&
+               y >= view.view_min_y && y <= view.view_max_y;
+    }
+    const float span_x = view.view_max_x - view.view_min_x;
+    const float span_y = view.view_max_y - view.view_min_y;
+    if (span_x < 0.0f || span_y < 0.0f) {
+        return false;
+    }
+    if (span_x < world_w) {
+        const float cx = wrap_coord(0.5f * (view.view_min_x + view.view_max_x), world_w);
+        if (std::abs(shortest_delta(cx, x, world_w, Topology::Toroidal)) > 0.5f * span_x) {
+            return false;
+        }
+    }
+    if (span_y < world_h) {
+        const float cy = wrap_coord(0.5f * (view.view_min_y + view.view_max_y), world_h);
+        if (std::abs(shortest_delta(cy, y, world_h, Topology::Toroidal)) > 0.5f * span_y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct PackedNearTail {
+    uint8_t glow4_ef4 = 0;
+    uint8_t flags_grp_bit = 0;
+    uint16_t group_id16 = 0;
+    uint8_t ingest3_disp3_voc2 = 0;
+    uint32_t rgba_packed = 0;
+    uint32_t act_packed = 0;
+};
+
+[[nodiscard]] inline PackedNearTail pack_near_tail(const SnapshotEntity& se) noexcept {
+    const uint8_t glow_q4 = static_cast<uint8_t>(std::clamp<int>(
+        static_cast<int>(std::lround((static_cast<float>(se.glow) / 255.0f) * 15.0f)), 0, 15
+    ));
+    const uint8_t glow4_ef4 = static_cast<uint8_t>(
+        (glow_q4 & 0x0FU) | ((se.effect_flags & 0x0FU) << 4)
+    );
+    const uint8_t flags_grp_bit = static_cast<uint8_t>(
+        (se.flags & 0x3FU) | ((se.group_id != 0U && se.group_size >= 2U) ? 0x40U : 0U)
+    );
+    const uint16_t group_id16 = (se.group_id == 0U)
+        ? uint16_t{0U}
+        : (((se.group_id & 0xFFFFU) == 0U) ? uint16_t{1U} : static_cast<uint16_t>(se.group_id & 0xFFFFU));
+    const uint8_t ingest_q3 = static_cast<uint8_t>(std::clamp<int>(
+        static_cast<int>(std::lround((static_cast<float>(se.ingest_u8) / 255.0f) * 7.0f)), 0, 7
+    ));
+    const uint8_t display_q3 = static_cast<uint8_t>(std::clamp<int>(
+        static_cast<int>(std::lround((static_cast<float>(se.display_u8) / 255.0f) * 7.0f)), 0, 7
+    ));
+    const uint8_t vocal_q2 = static_cast<uint8_t>(std::clamp<int>(
+        static_cast<int>(std::lround((static_cast<float>(se.vocal_u8) / 255.0f) * 3.0f)), 0, 3
+    ));
+    const uint8_t ingest3_disp3_voc2 = static_cast<uint8_t>(
+        (ingest_q3 & 0x07U) | ((display_q3 & 0x07U) << 3) | ((vocal_q2 & 0x03U) << 6)
+    );
+    const uint32_t rgba = static_cast<uint32_t>(se.r) |
+                          (static_cast<uint32_t>(se.g) << 8) |
+                          (static_cast<uint32_t>(se.b) << 16) |
+                          (static_cast<uint32_t>(glow4_ef4) << 24);
+    const uint32_t act = static_cast<uint32_t>(static_cast<uint8_t>(se.gait_drive_i8)) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(se.turn_i8)) << 8) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(se.pitch_jump_i8)) << 16) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(se.limb_action_i8)) << 24);
+    return PackedNearTail{glow4_ef4, flags_grp_bit, group_id16, ingest3_disp3_voc2, rgba, act};
 }
 
 } // namespace
@@ -575,6 +649,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         active_slots_.clear();
         last_epoch_ = snap.world_epoch;
         last_macro_count_ = 0U;
+        has_last_view_ = false;
         needs_keyframe_ = false;
     }
 
@@ -594,18 +669,19 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
     const uint32_t total_ents = static_cast<uint32_t>(snap.entities.size());
     const float cam_x = view.has_view ? view.cam_x : (snap.world_width * 0.5f);
     const float cam_y = view.has_view ? view.cam_y : (snap.world_height * 0.5f);
+    const bool macro_zoom = view.has_view && (view.px_per_unit < 0.20f);
     const bool use_aoi = view.has_view || (total_ents > kMaxNearStreamEntities);
-    const float aoi_r = view.has_view
-        ? std::max(64.0f, view.aoi_radius)
-        : 3400.0f;
-    const float aoi_r_sq = aoi_r * aoi_r;
+    const float effective_aoi_r = macro_zoom
+        ? 0.0f
+        : (view.has_view ? std::max(64.0f, view.aoi_radius) : 3400.0f);
+    const float aoi_r_sq = effective_aoi_r * effective_aoi_r;
 
     std::vector<uint32_t> removed_slots;
     std::vector<uint32_t> struct_indices;
     std::vector<uint32_t> kin_indices;
     std::vector<uint32_t> macro_indices;
 
-    const size_t est_near = std::min<size_t>(total_ents, kMaxNearStreamEntities);
+    const size_t est_near = macro_zoom ? 1U : std::min<size_t>(total_ents, kMaxNearStreamEntities);
     struct_indices.reserve(is_keyframe ? est_near : (est_near / 16U + 8U));
     kin_indices.reserve(est_near);
     if (use_aoi) {
@@ -618,7 +694,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         const bool is_selected = (view.selected_id != 0ULL && se.id == view.selected_id);
         bool in_near = true;
         if (!is_selected) {
-            if (near_count >= kMaxNearStreamEntities) {
+            if (macro_zoom || near_count >= kMaxNearStreamEntities) {
                 in_near = false;
             } else if (use_aoi) {
                 const float dx = shortest_delta(cam_x, se.x, snap.world_width, snap.topology);
@@ -630,25 +706,16 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         }
 
         if (!in_near) {
-            macro_indices.push_back(idx);
+            if (in_view_bounds(se.x, se.y, view, snap.world_width, snap.world_height, snap.topology)) {
+                macro_indices.push_back(idx);
+            }
             continue;
         }
         ++near_count;
 
         const uint32_t slot = se.slot;
         ClientTrackedSlot& tr = slots_[slot];
-        const uint32_t rgba = (static_cast<uint32_t>(se.r)) |
-                              (static_cast<uint32_t>(se.g) << 8) |
-                              (static_cast<uint32_t>(se.b) << 16) |
-                              (static_cast<uint32_t>(se.glow) << 24);
-        const uint32_t act = static_cast<uint32_t>(static_cast<uint8_t>(se.gait_drive_i8)) |
-                             (static_cast<uint32_t>(static_cast<uint8_t>(se.turn_i8)) << 8) |
-                             (static_cast<uint32_t>(static_cast<uint8_t>(se.pitch_jump_i8)) << 16) |
-                             (static_cast<uint32_t>(static_cast<uint8_t>(se.limb_action_i8)) << 24);
-        const uint32_t act2 = static_cast<uint32_t>(se.ingest_u8) |
-                              (static_cast<uint32_t>(se.display_u8) << 8) |
-                              (static_cast<uint32_t>(se.vocal_u8) << 16) |
-                              (static_cast<uint32_t>(se.effect_flags) << 24);
+        const PackedNearTail packed = pack_near_tail(se);
 
         if (tr.id == 0ULL) {
             struct_indices.push_back(idx);
@@ -656,9 +723,10 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
             tr = ClientTrackedSlot{
                 se.id, se.struct_hash, se.x, se.y, se.z, se.gait_phase,
                 se.yaw_q, se.pitch_q, se.roll_q,
-                act, rgba, se.flags, se.hp_u8,
-                se.group_id, se.social_packed, se.dominance_u8, se.group_size,
-                act2, seq
+                packed.act_packed, packed.rgba_packed,
+                packed.flags_grp_bit, se.hp_u8,
+                packed.group_id16, se.social_packed, packed.ingest3_disp3_voc2,
+                seq
             };
             active_slots_.push_back(slot);
         } else if (tr.id != se.id) {
@@ -671,9 +739,10 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
             tr = ClientTrackedSlot{
                 se.id, se.struct_hash, se.x, se.y, se.z, se.gait_phase,
                 se.yaw_q, se.pitch_q, se.roll_q,
-                act, rgba, se.flags, se.hp_u8,
-                se.group_id, se.social_packed, se.dominance_u8, se.group_size,
-                act2, seq
+                packed.act_packed, packed.rgba_packed,
+                packed.flags_grp_bit, se.hp_u8,
+                packed.group_id16, se.social_packed, packed.ingest3_disp3_voc2,
+                seq
             };
         } else {
             tr.last_seen_seq = seq;
@@ -690,15 +759,13 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                 std::abs(static_cast<int>(tr.yaw_q) - static_cast<int>(se.yaw_q)) > 12 ||
                 std::abs(static_cast<int>(tr.pitch_q) - static_cast<int>(se.pitch_q)) > 12 ||
                 std::abs(static_cast<int>(tr.roll_q) - static_cast<int>(se.roll_q)) > 12 ||
-                tr.act_packed != act ||
-                tr.rgba_packed != rgba ||
-                tr.flags != se.flags ||
+                tr.act_packed != packed.act_packed ||
+                tr.rgba_packed != packed.rgba_packed ||
+                tr.flags_grp_bit != packed.flags_grp_bit ||
                 tr.hp_u8 != se.hp_u8 ||
-                tr.group_id != se.group_id ||
+                tr.group_id16 != packed.group_id16 ||
                 tr.social_packed != se.social_packed ||
-                tr.dominance_u8 != se.dominance_u8 ||
-                tr.group_size != se.group_size ||
-                tr.act2_packed != act2;
+                tr.ingest3_disp3_voc2 != packed.ingest3_disp3_voc2;
             if (kin_changed) {
                 kin_indices.push_back(idx);
                 tr.x = se.x;
@@ -708,15 +775,13 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
                 tr.yaw_q = se.yaw_q;
                 tr.pitch_q = se.pitch_q;
                 tr.roll_q = se.roll_q;
-                tr.act_packed = act;
-                tr.rgba_packed = rgba;
-                tr.flags = se.flags;
+                tr.act_packed = packed.act_packed;
+                tr.rgba_packed = packed.rgba_packed;
+                tr.flags_grp_bit = packed.flags_grp_bit;
                 tr.hp_u8 = se.hp_u8;
-                tr.group_id = se.group_id;
+                tr.group_id16 = packed.group_id16;
                 tr.social_packed = se.social_packed;
-                tr.dominance_u8 = se.dominance_u8;
-                tr.group_size = se.group_size;
-                tr.act2_packed = act2;
+                tr.ingest3_disp3_voc2 = packed.ingest3_disp3_voc2;
             }
         }
     }
@@ -736,26 +801,73 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         }
     }
 
+    const bool view_changed_for_macro =
+        !has_last_view_ ||
+        last_view_.has_view != view.has_view ||
+        last_view_.has_bounds != view.has_bounds ||
+        last_view_.selected_id != view.selected_id ||
+        std::abs(last_view_.cam_x - view.cam_x) > 0.25f ||
+        std::abs(last_view_.cam_y - view.cam_y) > 0.25f ||
+        std::abs(last_view_.aoi_radius - view.aoi_radius) > 0.5f ||
+        std::abs(last_view_.px_per_unit - view.px_per_unit) > 1e-4f ||
+        (view.has_bounds && (
+            std::abs(last_view_.view_min_x - view.view_min_x) > 0.5f ||
+            std::abs(last_view_.view_min_y - view.view_min_y) > 0.5f ||
+            std::abs(last_view_.view_max_x - view.view_max_x) > 0.5f ||
+            std::abs(last_view_.view_max_y - view.view_max_y) > 0.5f));
+    has_last_view_ = true;
+    last_view_ = view;
+
     const uint32_t cur_macro_cnt = static_cast<uint32_t>(macro_indices.size());
     const bool emit_macro =
         is_keyframe ||
-        ((seq & 1U) == 1U) ||
         (cur_macro_cnt == 0U && last_macro_count_ > 0U) ||
-        (cur_macro_cnt > 0U && last_macro_count_ == 0U);
+        (cur_macro_cnt > 0U && (
+            last_macro_count_ == 0U ||
+            ((seq & 1U) == 1U) ||
+            view_changed_for_macro
+        ));
     if (emit_macro) {
         last_macro_count_ = cur_macro_cnt;
     }
     const uint32_t wire_macro_cnt = emit_macro ? cur_macro_cnt : 0U;
 
-    // Filter micro-fauna up to kMaxStreamMicroFauna prioritized inside camera AOI + decimated continental sample.
+    // Filter micro-fauna: apply viewport-AABB culling when view.has_bounds is set,
+    // otherwise prioritize inside camera AOI + decimated continental sample up to kMaxStreamMicroFauna.
     std::vector<uint32_t> micro_sel;
+    bool use_micro_sel = false;
     const uint32_t mf_total = static_cast<uint32_t>(snap.micro_fauna.size());
-    if (mf_total > 0U && (use_aoi && mf_total > kMaxStreamMicroFauna)) {
+    if (mf_total > 0U && view.has_bounds) {
+        use_micro_sel = true;
+        std::vector<uint32_t> micro_in_view;
+        micro_in_view.reserve(std::min<uint32_t>(mf_total, kMaxStreamMicroFauna));
+        const float inv_u16 = 1.0f / 65535.0f;
+        for (uint32_t m = 0; m < mf_total; ++m) {
+            const SnapshotMicroFauna& mf = snap.micro_fauna[m];
+            const float mx = static_cast<float>(mf.x_q) * inv_u16 * snap.world_width;
+            const float my = static_cast<float>(mf.y_q) * inv_u16 * snap.world_height;
+            if (in_view_bounds(mx, my, view, snap.world_width, snap.world_height, snap.topology)) {
+                micro_in_view.push_back(m);
+            }
+        }
+        if (micro_in_view.size() <= kMaxStreamMicroFauna) {
+            micro_sel = std::move(micro_in_view);
+        } else {
+            micro_sel.resize(kMaxStreamMicroFauna);
+            const size_t avail = micro_in_view.size();
+            for (uint32_t k = 0; k < kMaxStreamMicroFauna; ++k) {
+                const size_t idx_in_view = (static_cast<size_t>(k) * avail) / kMaxStreamMicroFauna;
+                micro_sel[k] = micro_in_view[idx_in_view];
+            }
+        }
+    } else if (mf_total > 0U && (use_aoi && mf_total > kMaxStreamMicroFauna)) {
+        use_micro_sel = true;
         micro_sel.reserve(kMaxStreamMicroFauna);
         const uint16_t cam_xq = quant_u16(cam_x, 0.0f, snap.world_width);
         const uint16_t cam_yq = quant_u16(cam_y, 0.0f, snap.world_height);
-        const int rad_xq = static_cast<int>(std::min(65535.0f, (aoi_r / std::max(snap.world_width, 1.0f)) * 65535.0f));
-        const int rad_yq = static_cast<int>(std::min(65535.0f, (aoi_r / std::max(snap.world_height, 1.0f)) * 65535.0f));
+        const float mf_aoi_r = std::max(64.0f, effective_aoi_r);
+        const int rad_xq = static_cast<int>(std::min(65535.0f, (mf_aoi_r / std::max(snap.world_width, 1.0f)) * 65535.0f));
+        const int rad_yq = static_cast<int>(std::min(65535.0f, (mf_aoi_r / std::max(snap.world_height, 1.0f)) * 65535.0f));
         const uint32_t near_budget = (kMaxStreamMicroFauna * 3U) / 4U;
         for (uint32_t m = 0; m < mf_total && micro_sel.size() < near_budget; ++m) {
             int dxq = std::abs(static_cast<int>(snap.micro_fauna[m].x_q) - static_cast<int>(cam_xq));
@@ -776,25 +888,25 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
             }
         }
     }
-    const uint32_t wire_micro_cnt = micro_sel.empty()
-        ? std::min<uint32_t>(mf_total, kMaxStreamMicroFauna)
-        : static_cast<uint32_t>(micro_sel.size());
+    const uint32_t wire_micro_cnt = use_micro_sel
+        ? static_cast<uint32_t>(micro_sel.size())
+        : std::min<uint32_t>(mf_total, kMaxStreamMicroFauna);
 
     size_t struct_bytes = 0;
     for (uint32_t idx : struct_indices) {
-        struct_bytes += 32U + static_cast<size_t>(snap.entities[idx].grown_count) * 24U;
+        struct_bytes += kWireStructEntHdrBytes + static_cast<size_t>(snap.entities[idx].grown_count) * kWireSegBytes;
     }
     const size_t total_size =
-        4U + 44U +
+        kWireFrameDeltaHdrBytes +
         4U + removed_slots.size() * 4U +
         4U + struct_bytes +
-        4U + kin_indices.size() * 48U +
-        4U + static_cast<size_t>(wire_macro_cnt) * 12U +
-        4U + snap.latches.size() * 33U +
-        4U + snap.social_links.size() * 33U +
-        4U + static_cast<size_t>(wire_micro_cnt) * 8U +
-        4U + snap.world_effects.size() * 36U +
-        4U + snap.world_objects.size() * 32U;
+        4U + kin_indices.size() * kWireNearKinBytes +
+        4U + static_cast<size_t>(wire_macro_cnt) * kWireMacroBytes +
+        4U + snap.latches.size() * kWireLatchBytes +
+        4U + snap.social_links.size() * kWireSocialLinkBytes +
+        4U + static_cast<size_t>(wire_micro_cnt) * kWireMicroFaunaBytes +
+        4U + snap.world_effects.size() * kWireWorldEffectBytes +
+        4U + snap.world_objects.size() * kWireWorldObjectBytes;
 
     ByteWriter w(total_size);
 
@@ -866,10 +978,11 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         }
     }
 
-    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (48 bytes each)
+    // Section C_Near: Slot-Addressed 3D Kinematic, Visual & Social Updates (40 bytes each)
     w.u32(static_cast<uint32_t>(kin_indices.size()));
     for (uint32_t idx : kin_indices) {
         const SnapshotEntity& se = snap.entities[idx];
+        const PackedNearTail packed = pack_near_tail(se);
         w.u32(se.slot);
         w.f32(se.x);
         w.f32(se.y);
@@ -885,45 +998,48 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
         w.u8(se.r);
         w.u8(se.g);
         w.u8(se.b);
-        w.u8(se.glow);
-        w.u8(se.flags);
+        w.u8(packed.glow4_ef4);
+        w.u8(packed.flags_grp_bit);
         w.u8(se.hp_u8);
-        w.u32(se.group_id);
+        w.u16(packed.group_id16);
         w.u8(se.social_packed);
-        w.u8(se.dominance_u8);
-        w.u16(se.group_size);
-        w.u8(se.ingest_u8);
-        w.u8(se.display_u8);
-        w.u8(se.vocal_u8);
-        w.u8(se.effect_flags);
+        w.u8(packed.ingest3_disp3_voc2);
     }
 
-    // Section C_Macro: Continental Macro-Impostor Tier (12 bytes each)
+    // Section C_Macro: Continental Macro-Impostor Tier (8 bytes each)
     w.u32(wire_macro_cnt);
     if (emit_macro) {
-        const float inv_ang_scale = 127.0f / 32767.0f;
+        const float max_z_denom = std::max(snap.max_z_wire, 1e-4f);
         for (uint32_t idx : macro_indices) {
             const SnapshotEntity& se = snap.entities[idx];
             w.u16(quant_u16(se.x, 0.0f, snap.world_width));
             w.u16(quant_u16(se.y, 0.0f, snap.world_height));
-            w.u16(quant_u16(se.z, 0.0f, snap.max_z_wire));
-            const int8_t yaw8 = static_cast<int8_t>(std::clamp<int>(
-                static_cast<int>(std::lround(static_cast<float>(se.yaw_q) * inv_ang_scale)), -127, 127
+
+            const float z_norm = std::isfinite(se.z) ? (se.z / max_z_denom) : 0.0f;
+            const uint16_t z_q11 = static_cast<uint16_t>(std::clamp<int>(
+                static_cast<int>(std::lround(z_norm * 2047.0f)), 0, 2047
             ));
-            const int8_t pitch8 = static_cast<int8_t>(std::clamp<int>(
-                static_cast<int>(std::lround(static_cast<float>(se.pitch_q) * inv_ang_scale)), -127, 127
+            const float yaw = (static_cast<float>(se.yaw_q) / 32767.0f) * kPi;
+            const float yaw_norm = (wrap_angle(yaw) + kPi) / kTwoPi;
+            const uint16_t yaw_q5 = static_cast<uint16_t>(std::clamp<int>(
+                static_cast<int>(std::lround(yaw_norm * 31.0f)), 0, 31
             ));
-            w.i8(yaw8);
-            w.i8(pitch8);
-            w.u8(se.r);
-            w.u8(se.g);
-            w.u8(se.b);
-            const uint8_t rad6 = static_cast<uint8_t>(std::clamp<int>(
-                static_cast<int>(std::lround((static_cast<float>(se.bounding_radius_x10) * 0.1f) * 2.5f)), 1, 63
+            const uint16_t z11_yaw5 = static_cast<uint16_t>((z_q11 & 0x07FFU) | ((yaw_q5 & 0x1FU) << 11));
+            w.u16(z11_yaw5);
+
+            const uint16_t rad3 = static_cast<uint16_t>(std::clamp<int>(
+                static_cast<int>(std::lround(((static_cast<float>(se.bounding_radius_x10) * 0.1f) - 1.5f) * 0.5f)),
+                0, 7
             ));
-            const uint8_t dorm_bit = ((se.flags & kEntityFlagDormant) != 0U) ? 64U : 0U;
-            const uint8_t spore_bit = ((se.flags & kEntityFlagSpore) != 0U) ? 128U : 0U;
-            w.u8(static_cast<uint8_t>(rad6 | dorm_bit | spore_bit));
+            const uint16_t dorm_bit = ((se.flags & kEntityFlagDormant) != 0U) ? 1U : 0U;
+            const uint16_t rgb444_rad3_flag1 = static_cast<uint16_t>(
+                ((static_cast<uint16_t>(se.r) >> 4) & 0x0FU) |
+                (((static_cast<uint16_t>(se.g) >> 4) & 0x0FU) << 4) |
+                (((static_cast<uint16_t>(se.b) >> 4) & 0x0FU) << 8) |
+                ((rad3 & 0x07U) << 12) |
+                (dorm_bit << 15)
+            );
+            w.u16(rgb444_rad3_flag1);
         }
     }
 
@@ -955,7 +1071,7 @@ std::vector<uint8_t> DeltaEncoderState::encode_delta(
 
     // Section F: Lightweight Micro-Fauna Swarms (8 bytes each)
     w.u32(wire_micro_cnt);
-    if (!micro_sel.empty()) {
+    if (use_micro_sel) {
         for (uint32_t m_idx : micro_sel) {
             const SnapshotMicroFauna& mf = snap.micro_fauna[m_idx];
             w.u16(mf.x_q);

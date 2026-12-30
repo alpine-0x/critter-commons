@@ -15,6 +15,7 @@ std::string mime_for_ext(const std::string& ext) {
     if (ext == ".json") return "application/json; charset=utf-8";
     if (ext == ".svg") return "image/svg+xml";
     if (ext == ".png") return "image/png";
+    if (ext == ".wasm") return "application/wasm";
     return "application/octet-stream";
 }
 
@@ -50,7 +51,22 @@ int main(int argc, char** argv) {
     std::vector<Entry> entries;
 
     for (int i = 3; i < argc; ++i) {
-        const std::filesystem::path fpath = argv[i];
+        const std::string arg = argv[i];
+        std::filesystem::path fpath;
+        std::string url;
+        const size_t eq_pos = arg.find('=');
+        if (!arg.empty() && arg[0] == '/' && eq_pos != std::string::npos) {
+            if (eq_pos == 0 || eq_pos + 1 >= arg.size()) {
+                std::cerr << "Invalid explicit asset mapping: " << arg << "\n";
+                return 1;
+            }
+            url = arg.substr(0, eq_pos);
+            fpath = arg.substr(eq_pos + 1);
+        } else {
+            fpath = arg;
+            std::filesystem::path rel = std::filesystem::relative(fpath, web_root);
+            url = "/" + rel.generic_string();
+        }
         std::ifstream in(fpath, std::ios::binary);
         if (!in) {
             std::cerr << "Failed to read asset: " << fpath << "\n";
@@ -61,8 +77,6 @@ int main(int argc, char** argv) {
             std::istreambuf_iterator<char>()
         );
 
-        std::filesystem::path rel = std::filesystem::relative(fpath, web_root);
-        std::string url = "/" + rel.generic_string();
         std::string sym = "kAssetData_" + std::to_string(i - 3);
         std::string mime = mime_for_ext(fpath.extension().string());
 

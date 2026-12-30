@@ -140,6 +140,48 @@ export function mat4Perspective(fovyRad, aspect, near, far, out = new Float32Arr
   return out;
 }
 
+export function mat4Ortho(left, right, bottom, top, near, far, out = new Float32Array(16)) {
+  const lr = 1.0 / (left - right);
+  const bt = 1.0 / (bottom - top);
+  const nf = 1.0 / (near - far);
+  out.fill(0);
+  out[0] = -2.0 * lr;
+  out[5] = -2.0 * bt;
+  out[10] = 2.0 * nf;
+  out[12] = (left + right) * lr;
+  out[13] = (top + bottom) * bt;
+  out[14] = (far + near) * nf;
+  out[15] = 1.0;
+  return out;
+}
+
+export function snapOrthoTargetSubTexel(
+  tx,
+  ty,
+  tz,
+  viewMat,
+  texelWorldW,
+  texelWorldH = texelWorldW,
+  out = [0, 0, 0]
+) {
+  if (!viewMat || texelWorldW <= 1e-8 || texelWorldH <= 1e-8) {
+    out[0] = tx;
+    out[1] = ty;
+    out[2] = tz;
+    return out;
+  }
+  const rx = viewMat[0], ry = viewMat[4], rz = viewMat[8];
+  const ux = viewMat[1], uy = viewMat[5], uz = viewMat[9];
+  const u = tx * rx + ty * ry + tz * rz;
+  const v = tx * ux + ty * uy + tz * uz;
+  const du = Math.round(u / texelWorldW) * texelWorldW - u;
+  const dv = Math.round(v / texelWorldH) * texelWorldH - v;
+  out[0] = tx + rx * du + ux * dv;
+  out[1] = ty + ry * du + uy * dv;
+  out[2] = tz + rz * du + uz * dv;
+  return out;
+}
+
 export function mat4LookAt(eye, target, up, out = new Float32Array(16)) {
   let zx = eye[0] - target[0];
   let zy = eye[1] - target[1];
@@ -409,7 +451,7 @@ export function raycastHeightfield(rayOrigin, rayDir, world, fields) {
 // Pre-allocated scratch arrays for zero per-frame GC churn.
 // ============================================================================
 
-const MAX_SEGS = 24;
+export const MAX_SEGS = 24;
 const _rawJointX = new Float32Array(MAX_SEGS);
 const _rawJointY = new Float32Array(MAX_SEGS);
 const _rawJointZ = new Float32Array(MAX_SEGS);
