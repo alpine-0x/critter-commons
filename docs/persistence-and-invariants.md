@@ -23,7 +23,7 @@ Read this document when adding or modifying fields in `EntityPool`, `WorldConfig
    - `EntityPool::spawn()`: initialize `field_name[idx]`.
    - `EntityPool::copy_dense_entry()`: **`field_name[dst] = field_name[src];`** (checked statically by `scripts/check_invariants.py`!).
    - `EntityPool::sync_body_scalars()` if derived from `BodyState`.
-3. `src/persistence.cpp`: Serialize & deserialize in `.ccworld` v2 if the field is persistent state (not Phase-1 scratch).
+3. `src/persistence.cpp`: Serialize & deserialize in `.ccworld` v3 if the field is persistent state (not Phase-1 scratch).
 4. `src/simulation.cpp`: Include in `compute_state_hash()` if persistent state.
 5. `tests/test_entity_pool.cpp` & `tests/test_persistence.cpp`: Verify swap-and-pop preservation and `.ccworld` round-trip.
 
@@ -40,11 +40,11 @@ Read this document when adding or modifying fields in `EntityPool`, `WorldConfig
 3. `src/persistence.cpp`: Update genome & world serializers.
 4. If visually relevant to 3D FK or rendering: update `SnapshotSegment` (`include/cc/protocol.hpp`, `src/protocol.cpp`), `web/js/protocol.js`, and `web/js/math3d.js::evaluateCreatureFK()`.
 
-### D. Adding a `GpOpcode` or `GpReg`
-1. `include/cc/gp_vm.hpp`: Update `GpOpcode` (before `Count`) or `GpReg` (keep total = 64: `[0..31]` read-only sensors, `[32..47]` persistent memory, `[48..63]` outputs; keep `sizeof(GpInstruction) == 8`).
-2. `src/gp_vm.cpp`: Update `execute_gp_program()`, `sanitize_program()`, `gp_opcode_name()`, `gp_register_name()`, `disassemble_instruction()`, and `actuators_from_gp_outputs()` (if output).
-3. `src/simulation.cpp`: Update `build_sensor_inputs()` (if sensor) or actuator handling in Phase 1/2 (if output).
-4. `tests/test_gp_vm.cpp`: Add unit tests for new opcode/register, NaN/Inf safety, and disassembly.
+### D. Modifying the Plastic CTRNN Brain (`include/cc/brain.hpp`)
+1. `include/cc/brain.hpp`: Update `kBrainSensorCount`, `kBrainDriveCount`, `kBrainHiddenCount`, `kBrainOutputCount`, or `BrainGenome` / `BrainRuntimeState` (keep fixed-capacity inline arrays).
+2. `src/brain.cpp`: Update `step_brain()`, `sanitize_brain()`, `disassemble_brain()`, and `actuators_from_brain_outputs()`.
+3. `src/simulation.cpp` & `web/js/inspector.js`: Update sensor/drive/output wiring and mirror bank counts in `web/js/inspector.js` (checked statically by `scripts/check_invariants.py`).
+4. `tests/test_brain.cpp` & `src/persistence.cpp`: Update unit tests and `.ccworld`/`.ccgenome` v3 serialization if genome or live weight layout changes.
 
 ### E. Changing Enums (`OrganType`, `BiomeType`, `BiomeTarget`, `MapPreset`, `WeatherKind`, `WeatherMode`, `StartOrigin`, `ArchetypeKind`)
 1. C++ definitions: `include/cc/types.hpp`, `include/cc/field_grid.hpp`, `include/cc/morphology.hpp`.

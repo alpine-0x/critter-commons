@@ -1,4 +1,4 @@
-// Zero-Dependency Isometric Pixel-3D WebGL2 Diorama Renderer for Critter Commons 3D.
+// Zero-Dependency Isometric Pixel-3D WebGL2 Diorama Renderer for Critter Commons.
 // Driven directly by WASM Client Core packed VBO buffers (7 scene passes + POST_FS ink/cel/Bayer pass).
 
 import {

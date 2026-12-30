@@ -1,5 +1,5 @@
 // Zero-dependency 3D Math (Z-up right-handed), Deterministic Creature FK,
-// Camera Projection, and Ray-Heightfield Intersection for Critter Commons 3D.
+// Camera Projection, and Ray-Heightfield Intersection for Critter Commons.
 
 export const PI = Math.PI;
 export const TWO_PI = Math.PI * 2;

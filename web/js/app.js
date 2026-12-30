@@ -1,4 +1,4 @@
-// Main application controller for Critter Commons 3D WASM-driven WebGL2 Frontend.
+// Main application controller for Critter Commons WASM-driven WebGL2 Frontend.
 import { EcologyCharts } from './charts.js';
 import { CreatureInspector } from './inspector.js';
 import { lerp } from './math3d.js';

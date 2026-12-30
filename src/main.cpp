@@ -138,7 +138,7 @@ bool parse_origin(const std::string& s, cc::StartOrigin& out) {
 
 void print_usage(const char* prog) {
     std::cout
-        << "Critter Commons 3D — 3D Amphibious Heightfield Evolutionary Artificial Life Simulator\n"
+        << "Critter Commons — 3D Amphibious Heightfield Evolutionary Artificial Life Simulator\n"
         << "Usage: " << prog << " [options]\n\n"
         << "Interactive Server Options:\n"
         << "  --serve                     Run embedded HTTP + binary WebSocket server with WebGL2 UI\n"
@@ -295,7 +295,7 @@ int run_benchmark(const CliOptions& opts) {
     const bool strict_det =
         (opts.config.determinism_mode == cc::DeterminismMode::StrictBitwise) || opts.verify_determinism;
 
-    std::cout << "=== Critter Commons 3D Headless Scaling Benchmark ===\n"
+    std::cout << "=== Critter Commons Headless Scaling Benchmark ===\n"
               << "World: " << opts.config.world_width << "x" << opts.config.world_height
               << " (" << (opts.config.topology == cc::Topology::Toroidal ? "toroidal" : "bounded")
               << ", preset=" << preset_name(opts.config.map_preset)
@@ -711,7 +711,7 @@ int main(int argc, char** argv) {
     const double ms_per_tick = opts.ticks > 0 ? (res.elapsed_sec * 1000.0) / static_cast<double>(opts.ticks) : 0.0;
     const double matter_drift = res.final_stats.total_matter - res.initial_stats.total_matter;
 
-    std::cout << "Critter Commons 3D Headless Run Complete\n"
+    std::cout << "Critter Commons Headless Run Complete\n"
               << "  World:          preset=" << preset_name(sim.config().map_preset)
               << " origin=" << origin_name(sim.config().start_origin)
               << " (" << (sim.config().topology == cc::Topology::Toroidal ? "toroidal" : "bounded") << ")\n"

@@ -123,7 +123,7 @@ class TestCritterCommonsCli(unittest.TestCase):
                 *SMALL_SIM_ARGS,
             ])
             self.assertEqual(res_save.returncode, 0, res_save.stderr)
-            self.assertIn("Critter Commons 3D Headless Run Complete", res_save.stdout)
+            self.assertIn("Critter Commons Headless Run Complete", res_save.stdout)
             self.assertIn("Ticks:          8 (world tick=8)", res_save.stdout)
             self.assertIn("Saved World:", res_save.stdout)
             self.assertIn("Exported Genome:", res_save.stdout)
@@ -236,7 +236,7 @@ class TestCritterCommonsCli(unittest.TestCase):
             "--max-micro-fauna", "64",
         ])
         self.assertEqual(res_fast.returncode, 0, res_fast.stderr)
-        self.assertIn("Critter Commons 3D Headless Scaling Benchmark", res_fast.stdout)
+        self.assertIn("Critter Commons Headless Scaling Benchmark", res_fast.stdout)
         self.assertIn("Mode: FastParallel", res_fast.stdout)
         self.assertIn(
             "FastParallel benchmark passed closed-system matter conservation across all thread counts.",

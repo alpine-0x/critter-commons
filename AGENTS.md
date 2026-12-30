@@ -1,8 +1,8 @@
-# Critter Commons 3D — Agent Guide
+# Critter Commons — Agent Guide
 
 Zero-dependency C++20 3D amphibious & aerial artificial-life simulator with articulated segment-tree creatures, eroded multi-biome continental heightfield terrain (up to `1024×1024` / `16384×16384`), plastic CTRNN brains, unlocked parallel multi-threading (`FastParallel` default + opt-in `StrictBitwise` determinism), `.ccworld`/`.ccgenome` v3 binary persistence, Wire Protocol v4, a freestanding `wasm32` C++20 client core (`client_core.wasm`), and an embedded Isometric Pixel-3D WebGL2 browser UI (90s Maxis field-workstation theme) capable of 50,000–100,000+ living organisms.
 
-> **Current architecture note**: Milestones 5–9 upgraded the engine in-place from 2D hex-cells to **3D articulated segment trees** (`kMaxBodySegments = 24`). Some legacy aliases (`CellType = OrganType`, `kMaxBodyCells = kMaxBodySegments`, `tests/test_cells_and_physics.cpp`) and older Milestone 1–4 sections in `README.md` still use "cell" terminology — treat the headers in `include/cc/` as the source of truth.
+> **Current architecture note**: Milestones 5–9 upgraded the engine in-place from 2D hex-cells to **3D articulated segment trees** (`kMaxBodySegments = 24`). Some legacy aliases (`CellType = OrganType`, `kMaxBodyCells = kMaxBodySegments`, `tests/test_cells_and_physics.cpp`) still use "cell" terminology — treat the headers in `include/cc/` as the source of truth.
 
 ## Build, Test & Verify Commands
 
@@ -40,7 +40,7 @@ Lower-level build helper (`scripts/build.sh`):
 | Server & Protocol | `include/cc/wire_format.hpp`, `net_utils.hpp`, `protocol.hpp`, `server.hpp`, `embedded_assets.hpp` + `src/` | Shared v4 wire contract, HTTP/1.1 + RFC 6455 WebSocket server, zoom/viewport-filtered v4 delta encoder (`40 B` `C_Near` + `8 B` `C_Macro`) + terrain patches, compile-time `web/` + `/wasm/client_core.wasm` embedder |
 | WASM Client Core | `include/cc/wasm_client_core.hpp`, `src/wasm/client_core.cpp`, `web/js/wasm_bridge.js` | Freestanding `wasm32` (`-nostdlib -msimd128 -ffast-math`) linear-arena client engine: bounds-checked v4 packet decode, SIMD frustum culling, `64×64` terraced terrain chunks, 60 FPS CPG FK, LOD2 folding, raycasting & packed VBOs |
 | WebGL2 Frontend | `web/index.html`, `web/styles.css`, `web/js/{app,protocol,math3d,meshes3d,renderer,inspector,charts}.js` | Zero-dependency ES-Module Isometric Pixel-3D WebGL2 renderer (`pixelFbo` + 1px depth/ID ink outlines + 4×4 Bayer dithering, 11-organ faceted atlas, ortho iso + perspective toggle), 90s Maxis UI (`#world-labels`), inspector & charts |
-| CLI & Tests | `src/main.cpp`, `tests/test_framework.hpp`, `tests/test_*.cpp` | Headless CLI/benchmark/server entrypoint + 16 CTest suites (including native `test_client_core`) |
+| CLI & Tests | `src/main.cpp`, `tests/test_framework.hpp`, `tests/test_*.cpp`, `tests/test_cli.py`, `tests/js/` | Headless CLI/benchmark/server entrypoint + 20 CTest suites (17 C++ incl. native `test_client_core`, `test_cli`, `test_js_unit`, `test_js_wasm`) |
 
 ## Hard Invariants (Do Not Violate)
 

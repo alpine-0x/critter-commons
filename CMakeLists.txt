@@ -3,7 +3,7 @@ project(critter_commons VERSION 0.1.0 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     message(FATAL_ERROR
-        "In-source builds are disabled to keep the workspace clean and avoid virtiofs build overhead.\n"
+        "In-source builds are disabled to keep the workspace clean.\n"
         "Use ./scripts/build.sh or specify an external build directory:\n"
         "  cmake -B \"$HOME/.cache/projects/$(basename \"$PWD\")-$(pwd -P | sha1sum | cut -c1-8)/cmake\" -DCMAKE_BUILD_TYPE=Release"
     )
@@ -82,8 +82,8 @@ set(CC_WEB_ASSETS
     ${CMAKE_CURRENT_SOURCE_DIR}/web/js/app.js
 )
 
-find_program(CC_WASM_CLANG NAMES clang++ PATHS /usr/bin NO_DEFAULT_PATH REQUIRED)
-find_program(CC_WASM_LD NAMES wasm-ld PATHS /usr/bin NO_DEFAULT_PATH REQUIRED)
+find_program(CC_WASM_CLANG NAMES clang++ clang++-21 clang++-20 clang++-19 clang++-18 HINTS /usr/bin /usr/local/bin /opt/homebrew/opt/llvm/bin REQUIRED)
+find_program(CC_WASM_LD NAMES wasm-ld wasm-ld-21 wasm-ld-20 wasm-ld-19 wasm-ld-18 HINTS /usr/bin /usr/local/bin /opt/homebrew/opt/llvm/bin REQUIRED)
 
 set(CC_CLIENT_WASM "${CMAKE_CURRENT_BINARY_DIR}/generated/wasm/client_core.wasm")
 add_custom_command(

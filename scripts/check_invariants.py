@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static cross-file invariant checker for Critter Commons 3D.
+"""Static cross-file invariant checker for Critter Commons.
 
 Verifies mechanical invariants that frequently drift across C++, CMake, WASM, and WebGL2 JS:
   1. All web/ assets are listed in CMakeLists.txt (CC_WEB_ASSETS) and vice versa (and no .wasm under web/).

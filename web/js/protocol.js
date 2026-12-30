@@ -1,4 +1,4 @@
-// Binary WebSocket protocol v4 WASM-backed client state & connection manager for Critter Commons 3D.
+// Binary WebSocket protocol v4 WASM-backed client state & connection manager for Critter Commons.
 import { WASM_INGEST, WASM_TEX_DIRTY, wasmCore } from './wasm_bridge.js';
 
 export const WIRE_PROTOCOL_VERSION = 4;

@@ -1,14 +1,14 @@
-# Critter Commons 3D
+# Critter Commons
 
 **An open-source 3D artificial-life sandbox where articulated creatures evolve, swim, walk, fly, hunt, herd, and learn across living continents — right in your browser.**
 
 <p align="center">
-  <img src="docs/media/gameplay.gif" alt="Critter Commons 3D live isometric gameplay showing articulated creatures crawling, swimming, and flying across a sunlit river valley" width="864" />
+  <img src="docs/media/gameplay.gif" alt="Critter Commons live isometric gameplay showing articulated creatures crawling, swimming, and flying across a sunlit river valley" width="864" />
 </p>
 
 ## Overview
 
-Critter Commons 3D is an evolutionary ecosystem simulator inspired by classic 1990s Maxis sandboxes like *SimLife* and *SimEarth*, reimagined in crisp Isometric Pixel-3D at massive scale.
+Critter Commons is an evolutionary ecosystem simulator inspired by classic 1990s Maxis sandboxes like *SimLife* and *SimEarth*, reimagined in crisp Isometric Pixel-3D at massive scale.
 
 Generate an eroded continent, archipelago, river delta, or volcanic atoll, seed it with primitive organisms — or start all life in the sea and let it conquer land and sky — and watch natural selection unfold in real time. Every creature grows a physical, multi-segmented 3D body powered by an evolving neural network that can also adapt during its lifetime. Nothing is scripted: gaits, grazing herds, cooperative hunting packs, courtship displays, flight, scavenging, and new species all emerge from physics, ecology, and competition inside a closed, matter-conserving world.
 
@@ -33,7 +33,7 @@ You can watch your world evolve like a living terrarium, click any creature to i
 
 ## Technical Overview
 
-Critter Commons 3D is built from scratch with **zero external runtime dependencies** — just C++20, POSIX threads/sockets, WebAssembly, and vanilla WebGL2 ES Modules compiled into a single self-contained binary.
+Critter Commons is built from scratch with **zero external runtime dependencies** — just C++20, POSIX threads/sockets, WebAssembly, and vanilla WebGL2 ES Modules compiled into a single self-contained binary.
 
 - **High-Scale C++20 Simulation Core** — Pre-allocated Structure-of-Arrays (SoA) entity, object, effect, and micro-fauna pools with zero hot-loop heap allocations, sparse parallel CSR spatial hashing, adaptive 3-tier simulation LOD, and a lock-free `FastParallel` stepper capable of simulating tens of thousands of living organisms. An opt-in `--deterministic` (`StrictBitwise`) mode guarantees bitwise-identical state across thread counts and compilers.
 - **Plastic CTRNN & 3D Limb-Impulse Physics** — Fixed-capacity continuous-time recurrent neural networks (64 inputs, 20 hidden neurons, 28 outputs, up to 192 synapses with 3-factor Hebbian plasticity) drive 3D segment-tree forward kinematics, limb-terrain/water impulse locomotion, aerodynamics, and line-of-sight 3D vision cones.
@@ -47,7 +47,7 @@ Critter Commons 3D is built from scratch with **zero external runtime dependenci
 - Linux / POSIX environment
 - **CMake 3.20+**
 - **GCC 14+** or **Clang 19+** (C++20)
-- **Clang + `wasm-ld`** (`/usr/bin/clang++`, `/usr/bin/wasm-ld`) to build the embedded `wasm32` client core
+- **Clang + `wasm-ld`** (`lld`) to build the embedded `wasm32` client core
 - Any modern **WebGL2-capable browser** (plus optional `python3` and `node` for CLI/JS tests)
 
 ### Quick Start

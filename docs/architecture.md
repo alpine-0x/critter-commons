@@ -1,4 +1,4 @@
-# Architecture Reference — Critter Commons 3D
+# Architecture Reference — Critter Commons
 
 Read this document when modifying core simulation logic, physics, terrain/ecology, threading, or adding tests.
 
@@ -18,7 +18,7 @@ types.hpp (Vec2, Vec3, Quat, Mat3, Topology, MapPreset, BiomeTarget, WeatherKind
       └── entity_pool.hpp (pre-allocated SoA pool + hot scalar caches + O(1) ID hash table)
            └── simulation.hpp (dual-mode engine: FastParallel default + StrictBitwise opt-in)
                 ├── persistence.hpp (.ccworld CCWD v3 / .ccgenome CCGN v3)
-                └── protocol.hpp (camera-AOI binary protocol v3 + macro impostors + terrain patches)
+                └── protocol.hpp (camera-AOI binary protocol v4 + macro impostors + terrain patches)
                      └── server.hpp + net_utils.hpp + embedded_assets.hpp (HTTP/1.1 + WS server)
                           └── main.cpp (CLI, headless benchmark, --serve)
 ```
@@ -71,14 +71,18 @@ All tests use the zero-dependency header `tests/test_framework.hpp` (`CC_CHECK`,
 | `test_entity_pool` | Generational handles, swap-and-pop despawn, SoA sync, zero-alloc invariants |
 | `test_spatial_hash` | Toroidal & Bounded CSR queries, large radii, duplicate-free determinism |
 | `test_field_grid` | 6 map presets (`Continent` default), 11 biome targets, erosion, rivers, geothermal, synoptic weather fronts, flow, matter conservation, terrain sculpt brush |
-| `test_morphology` | 24-segment sanitization, bilateral mirroring, 3D CoM/inertia, CPG FK, sever/prune, 8 archetypes |
-| `test_gp_vm` | 31 opcodes, Q8.8 immediates, read-only sensors, step budget, NaN/div0 safety, disassembler |
-| `test_genetics_and_speciation` | Blueprint/trait/GP mutation & crossover, symmetric distance, `PhylogenyTracker` clades |
-| `test_persistence` | `.ccworld` & `.ccgenome` v2 round-trip, FNV-1a corruption checks, bitwise continuation |
+| `test_morphology` | 24-segment sanitization, bilateral mirroring, 3D CoM/inertia, CPG FK, sever/prune, 14 archetypes |
+| `test_brain` | Plastic CTRNN (64 inputs, 20 hidden, 28 outputs, 192 synapses), Q3.12 weights, 3-factor Hebbian plasticity, NaN/Inf safety |
+| `test_genetics_and_speciation` | Blueprint/trait/CTRNN mutation & crossover, symmetric distance, `PhylogenyTracker` clades |
+| `test_persistence` | `.ccworld` & `.ccgenome` v3 round-trip, FNV-1a corruption checks, bitwise continuation |
 | `test_cells_and_physics` | 3D limb-impulse walking/swimming, segment combat, vision LOS, respiration/hydration, latches, spores |
 | `test_simulation` | End-to-end multi-thread determinism, closed-system matter conservation, reproduction, abiogenesis |
-| `test_net_and_protocol` | SHA-1, Base64, RFC 6455 WS codec, HTTP parser, flat JSON parser, binary protocol v3, AOI macro impostors & terrain patches |
+| `test_net_and_protocol` | SHA-1, Base64, RFC 6455 WS codec, HTTP parser, flat JSON parser, binary protocol v4, AOI macro impostors & terrain patches |
 | `test_server_integration` | Live `SimServer` HTTP static/embedded assets, REST world/genome v3 endpoints, WS `set_view` AOI & backpressure |
 | `test_social` | Herd/pack social groups, dominance ELO, alarm propagation, parental care & courtship |
 | `test_flight_and_microfauna` | 3D flapping/gliding aerodynamics, thermal/orographic updrafts, micro-fauna food web & acoustics |
 | `test_high_scale_parallel` | 8-thread `FastParallel` 12k+ race/matter verification, `StrictBitwise` 1-vs-8 large-grid parity, 3-tier Sim-LOD promotion, continental `1024×1024` localized sculpt & sparse pheromones |
+| `test_world_pools_and_acoustics` | `WorldObjectPool`, `WorldEffectPool`, acoustic field propagation, carrying & tidal shelter |
+| `test_client_core` | Native C++ tests for freestanding `src/wasm/client_core.cpp` (v4 decode, SIMD culling, FK, terrain chunk meshing) |
+| `test_cli` | Python CLI integration tests (`--help`, headless run, save/load, genome export, scaling benchmark, `--serve`) |
+| `test_js_unit` / `test_js_wasm` | Node.js unit tests (`math3d`, `meshes3d`, `protocol`, `inspector`/`charts`/`renderer`) and end-to-end `client_core.wasm` bridge tests |

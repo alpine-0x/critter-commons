@@ -1876,8 +1876,13 @@ void SimServer::net_loop() {
             if ((rev & POLLOUT) != 0 && !c.dead && c.write_off < c.write_buf.size()) {
                 while (c.write_off < c.write_buf.size()) {
                     const size_t rem = c.write_buf.size() - c.write_off;
+#ifdef MSG_NOSIGNAL
+                    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+                    constexpr int kSendFlags = 0;
+#endif
                     const ssize_t n = ::send(
-                        c.fd, c.write_buf.data() + c.write_off, rem, MSG_NOSIGNAL
+                        c.fd, c.write_buf.data() + c.write_off, rem, kSendFlags
                     );
                     if (n > 0) {
                         c.write_off += static_cast<size_t>(n);

@@ -23,7 +23,7 @@ Usage: $0 [options]
   --tsan               Enable ThreadSanitizer (implies Debug)
   --strict-fp          Enable -ffp-contract=off (CC_STRICT_FP_DETERMINISM=ON) for cross-compiler hash parity
   --no-test            Build without running ctest
-  --print-build-dir    Print resolved ext4 build directory and exit
+  --print-build-dir    Print resolved build directory and exit
   -h, --help           Show this help
 EOF
 }
