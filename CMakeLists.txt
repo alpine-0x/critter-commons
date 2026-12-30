@@ -33,7 +33,11 @@ target_compile_options(cc_compile_options INTERFACE
     -Wno-sign-conversion
 )
 if(CC_STRICT_FP_DETERMINISM)
-    target_compile_options(cc_compile_options INTERFACE -ffp-contract=off)
+    target_compile_options(cc_compile_options INTERFACE
+        -ffp-contract=off
+        -fno-builtin-sincos
+        -fno-builtin-sincosf
+    )
 else()
     target_compile_options(cc_compile_options INTERFACE -ffp-contract=fast)
 endif()

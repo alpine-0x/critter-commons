@@ -59,16 +59,16 @@ jobs:
   sanitizers:
     name: Sanitizers (${{ matrix.label }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: ASan + UBSan
-            flags: --asan --relwithdebinfo
+            flags: --clang --asan --relwithdebinfo
             disable_aslr: false
           - label: TSan
-            flags: --tsan --relwithdebinfo
+            flags: --gcc --tsan --relwithdebinfo
             disable_aslr: true
     env:
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
@@ -94,7 +94,7 @@ jobs:
   cross-compiler-determinism:
     name: Cross-Compiler Determinism
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -121,12 +121,6 @@ jobs:
           if [[ -n "$GCC_HASH" && "$GCC_HASH" == "$CLANG_HASH" ]]; then
             echo "[PASS] GCC and Clang produced identical 4-thread State Hash $GCC_HASH"
           else
-            echo "[DEBUG] Checking GCC build without -march=native and checking libmvec symbols..."
-            nm -u "$GCC_DIR/critter_commons" | grep -E '_ZGV|sin|cos|exp|pow|fma' || true
-            cmake -S . -B /tmp/gcc-nonative -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCC_STRICT_FP_DETERMINISM=ON -DCC_ENABLE_NATIVE_OPT=OFF -DCC_BUILD_TESTS=OFF
-            cmake --build /tmp/gcc-nonative --parallel "$(nproc)"
-            GCC_NONATIVE_HASH="$(/tmp/gcc-nonative/critter_commons --deterministic --entities 300 --ticks 150 --seed 12345 --threads 4 | awk '/State Hash:/ {print $3}' | tail -n 1 || true)"
-            echo "GCC (no -march=native) State Hash: $GCC_NONATIVE_HASH"
             echo "[FAIL] Cross-compiler hash mismatch: GCC='$GCC_HASH' vs Clang='$CLANG_HASH'" >&2
             exit 1
           fi
